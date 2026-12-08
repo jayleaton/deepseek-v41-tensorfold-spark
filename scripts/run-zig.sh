@@ -73,6 +73,12 @@ args=(docker run --rm --init --name "$prefix-r$rank" --gpus all --ipc=host --net
       -e TF_DSV41_ASSETS=/assets -e TF_DSV41_ENGRAM_DIR=/engram
       -e TF_TP_KERNEL_IMAGE=/opt/tensorfold/share/tp_mailbox.fatbin)
 [[ -z "${CPUSET_CPUS:-}" ]] || args+=(--cpuset-cpus "$CPUSET_CPUS")
+if [[ -n "${DOCKER_SECCOMP:-}" ]]; then
+    seccomp_path=$DOCKER_SECCOMP
+    [[ "$seccomp_path" == /* ]] || seccomp_path=$PWD/$seccomp_path
+    [[ -f "$seccomp_path" ]] || { echo "DOCKER_SECCOMP must be an existing seccomp JSON file: $DOCKER_SECCOMP" >&2; exit 2; }
+    args+=(--security-opt "seccomp=$seccomp_path")
+fi
 [[ -z "${TF_CUDA_COMPAT:-}" ]] || args+=(-e "TF_CUDA_COMPAT=$TF_CUDA_COMPAT")
 # Authentication belongs to the head server alone. The native engine reads the
 # restricted file itself; neither Docker environment nor argv carries its keys.
