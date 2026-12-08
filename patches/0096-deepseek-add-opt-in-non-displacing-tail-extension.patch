@@ -1,0 +1,451 @@
+From caf9e77e6f6c56bee7bfbd79c8bea826da046768 Mon Sep 17 00:00:00 2001
+From: micachi <78028453+micachi@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 22:41:43 +0900
+Subject: [PATCH] deepseek: add opt-in non-displacing tail extension after
+ DSpark MTP (TF_DSV41_TAIL_RECYCLE)
+
+---
+ .../deepseek_v41/draft/lane_owner.zig         |   4 +-
+ zig/src/families/deepseek_v41/draft/lanes.zig |  38 ++--
+ .../deepseek_v41/draft/lanes_test.zig         |  68 ++++++-
+ .../deepseek_v41/draft/tail_recycle.zig       | 184 ++++++++++++++++++
+ zig/src/platform/environment.zig              |   1 +
+ 5 files changed, 281 insertions(+), 14 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/draft/tail_recycle.zig
+
+diff --git a/zig/src/families/deepseek_v41/draft/lane_owner.zig b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+index f9846c9..3798ae5 100644
+--- a/zig/src/families/deepseek_v41/draft/lane_owner.zig
++++ b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+@@ -24,7 +24,9 @@ pub fn init(gpa: std.mem.Allocator, target: iface.Target, pass: iface.Pass, pric
+     const by_slot = try gpa.alloc(?*ln.St, opts.slots);
+     errdefer gpa.free(by_slot);
+     @memset(by_slot, null);
+-    x.* = .{ .gpa = gpa, .target = target, .pass = pass, .opts = opts, .policy = policy, .scratch = std.heap.ArenaAllocator.init(gpa), .drafts = drafts, .conf = conf, .cand = cand, .base = base, .by_slot = by_slot };
++    const tail_recycle: u8 = if (opts.tail_recycle > 0) @min(opts.tail_recycle, 2) else @intCast(@min(try @import("tail_recycle.zig").fromEnv(), 2));
++    if (tail_recycle > 0) std.log.info("dsv41 tail_recycle: mode {d} (non-displacing linear tail after DSpark MTP)", .{tail_recycle});
++    x.* = .{ .gpa = gpa, .target = target, .pass = pass, .opts = opts, .policy = policy, .scratch = std.heap.ArenaAllocator.init(gpa), .drafts = drafts, .conf = conf, .cand = cand, .base = base, .by_slot = by_slot, .tail_recycle = tail_recycle };
+     x.policy.owner = x;
+     if (opts.spec.on) x.spec = try Spec.init(gpa, opts.spec, opts.slots, b, c);
+     errdefer if (x.spec) |*sp| sp.deinit();
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index e078236..176a0de 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -13,6 +13,7 @@ const costs_mod = @import("costs.zig");
+ const Policy = @import("policy.zig").Policy;
+ const branches = @import("branches.zig");
+ const spec_mod = @import("spec.zig");
++pub const tail_mod = @import("tail_recycle.zig");
+ 
+ pub const max_block = 16;
+ 
+@@ -24,6 +25,7 @@ pub const Options = struct {
+     dup: tree.Dup = .{}, // sibling pricing: TF_DSV41_TREE_DUP_MS a sibling, its pending row counted
+     slots: u32 = 4, // streams at once
+     spec: spec_mod.Settings = .{}, // the speculative pass (TF_DSV41_SPEC_DRAFT / _SPEC_NUCLEUS)
++    tail_recycle: u8 = 0, // TF_DSV41_TAIL_RECYCLE: 0 off, 1 rejected, 2 rejected+context
+ };
+ 
+ /// A stream's slot and what the backend holds for it between rounds.
+@@ -42,6 +44,8 @@ pub const St = struct {
+     n_sib: u32 = 0,
+     shown: std.ArrayList(u32) = .empty, // the drafts this round's window verifies (node indices, window order)
+     shown_set: bool = false,
++    mtp_n: u32 = 0,
++    tail: tail_mod.State = .{},
+ 
+     /// Node i of the held tree: the main chain's drafts, then each sibling's rows.
+     pub fn nodes(st: *const St) u32 {
+@@ -72,6 +76,7 @@ pub const Lanes = struct {
+     by_slot: []?*St,
+     retired: [16]bool = @splat(false),
+     release_requested: [16]bool = @splat(false),
++    tail_recycle: u8 = 0,
+ 
+     pub const init = @import("lane_owner.zig").init;
+     pub const deinit = @import("lane_owner.zig").deinit;
+@@ -119,7 +124,7 @@ pub const Lanes = struct {
+         for (window, 0..) |*w, i| w.* = .{ .width = @intCast(i + 1), .ms = v[i] };
+         const shared = try arena.alloc(lanes.config.Cost, @min(v.len, batch_rows));
+         for (shared, 0..) |*w, i| w.* = .{ .width = @intCast(i + 1), .ms = v[i] };
+-        return .{ .exact_width = costs_mod.slot_rows, .mtp = true, .speculate = true, .speculate_early = false, .drafts = x.opts.shape.block, .window_costs = window, .mtp_step_ms = 0.0, .hidden_rows = true, .batch_rows = batch_rows, .max_streams = x.opts.slots, .shared_costs = shared, .draft_probabilities = true, .draft_streams = true, .join_tail = x.target.vtable.tail != null and try joinTail(), .piece_runs = try envOn("TF_DSV41_PIECE_RUNS"), .join_drafts = try envOn("TF_DSV41_JOIN_DRAFTS"), .replay_runs = try envOn("TF_DSV41_REPLAY_RUNS"), .forced_drafts = !try envOn("TF_DSV41_NO_FORCED_DRAFTS") };
++        return .{ .exact_width = costs_mod.slot_rows, .mtp = true, .speculate = true, .speculate_early = false, .drafts = if (x.tail_recycle > 0) costs_mod.slot_rows - 1 else x.opts.shape.block, .window_costs = window, .mtp_step_ms = 0.0, .hidden_rows = true, .batch_rows = batch_rows, .max_streams = x.opts.slots, .shared_costs = shared, .draft_probabilities = true, .draft_streams = true, .join_tail = x.target.vtable.tail != null and try joinTail(), .piece_runs = try envOn("TF_DSV41_PIECE_RUNS"), .join_drafts = try envOn("TF_DSV41_JOIN_DRAFTS"), .replay_runs = try envOn("TF_DSV41_REPLAY_RUNS"), .forced_drafts = !try envOn("TF_DSV41_NO_FORCED_DRAFTS") };
+     }
+ 
+     /// TF_DSV41_TAIL_JOIN=1: a prompt in pieces leaves its last token to its first round's shared window (default off).
+@@ -341,6 +346,7 @@ pub const Lanes = struct {
+             g.* = .{ .slot = st.slot, .start = st.len, .tokens = tokens, .parents = parents, .draws = w.positions, .sampling = w.stream.sampling, .masks = w.masks };
+             c.* = o.sampled;
+             @memcpy(o.drafts, tokens[1..]);
++            if (x.tail_recycle > 0) st.tail.recordWindow(tokens, parents, st.mtp_n);
+         }
+         if (x.spec != null) x.armSpec(windows, segs);
+         try x.target.window(segs, choices);
+@@ -423,6 +429,7 @@ pub const Lanes = struct {
+         const x = self(ptr);
+         for (windows, paths) |w, path| {
+             const st = try x.get(w.stream);
++            if (x.tail_recycle > 0) st.tail.consumeLast(path.len);
+             try x.target.keep(st.slot, path);
+             st.len = st.base + path.len;
+         }
+@@ -435,6 +442,7 @@ pub const Lanes = struct {
+         const a = x.scratch.allocator();
+         const asks = try a.alloc(iface.Ask, requests.len);
+         const whose = try a.alloc(*St, requests.len);
++        const req_streams = try a.alloc(*Stream, requests.len);
+         const depths = try a.alloc(u32, requests.len);
+         const row0 = try a.alloc(iface.Warm, requests.len);
+         const row0_ids = try a.alloc(u32, requests.len);
+@@ -445,6 +453,7 @@ pub const Lanes = struct {
+             var at = st.len;
+             if (r.rows) |path| {
+                 if (r.start != st.base) return error.PositionMismatch;
++                if (x.tail_recycle > 0) st.tail.consumeLast(path.len);
+                 const done = if (x.spec) |*sp| sp.ingested(st.slot, r.start, path) else false;
+                 if (!done) try x.ingest(st, r.start, path); // a shared round drafts before its keep: the path, not st.len
+                 at = r.start + path.len;
+@@ -464,6 +473,7 @@ pub const Lanes = struct {
+             if (n == x.opts.slots) return error.TooManySlots;
+             asks[n] = .{ .slot = st.slot, .anchor = anchor, .start = at, .params = dspark.Params.of(r.stream.sampling, at) };
+             whose[n] = st;
++            req_streams[n] = r.stream;
+             depths[n] = r.depth;
+             n += 1;
+         }
+@@ -481,23 +491,29 @@ pub const Lanes = struct {
+         };
+         const took = if (x.spec) |*sp| sp.take(asks[0..n], props) else false;
+         if (!took) try x.pass.propose(asks[0..n], props);
+-        // draft-end warm: the pending row and every drafted one, before the depth cuts them
++        for (props, whose[0..n], req_streams[0..n], depths[0..n], asks[0..n]) |p, st, stream, d, ask| {
++            st.n = @min(d, b);
++            st.mtp_n = st.n;
++            st.tail.last_from_ctx = false;
++            @memcpy(st.held[0..st.n], p.drafts[0..st.n]);
++            for (st.conf[0..st.n], p.conf[0..st.n]) |*q, f| q.* = f;
++            if (x.tail_recycle > 0 and x.opts.siblings == 0) {
++                const max_total: u32 = @min(d, max_block - 1);
++                st.tail.extend(x.tail_recycle, stream.context.items, ask.anchor, &st.held, &st.conf, &st.n, max_total, &x.policy.depth.cal);
++            }
++            if (markov) |m| try x.siblings(a, st, m, p, ask);
++        }
++        // draft-end warm: pending row and drafted (plus extended tail) tokens before depth cuts them
+         if (x.target.vtable.warm != null) {
+             const ws = try a.alloc(iface.Warm, n);
+-            for (ws, props, asks[0..n]) |*w, p, ask| {
+-                const ids = try a.alloc(u32, 1 + b);
++            for (ws, whose[0..n], asks[0..n]) |*w, st, ask| {
++                const ids = try a.alloc(u32, 1 + st.n);
+                 ids[0] = ask.anchor;
+-                @memcpy(ids[1..], p.drafts[0..b]);
++                @memcpy(ids[1..], st.held[0..st.n]);
+                 w.* = .{ .slot = ask.slot, .start = ask.start, .ids = ids };
+             }
+             x.target.warm(ws);
+         }
+-        for (props, whose[0..n], depths[0..n], asks[0..n]) |p, st, d, ask| {
+-            st.n = @min(d, b);
+-            @memcpy(st.held[0..st.n], p.drafts[0..st.n]);
+-            for (st.conf[0..st.n], p.conf[0..st.n]) |*q, f| q.* = f;
+-            if (markov) |m| try x.siblings(a, st, m, p, ask);
+-        }
+     }
+ 
+     /// The siblings after the pending token: the draft distribution's next first tokens and their Markov chains.
+diff --git a/zig/src/families/deepseek_v41/draft/lanes_test.zig b/zig/src/families/deepseek_v41/draft/lanes_test.zig
+index c17929a..9ca863f 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes_test.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes_test.zig
+@@ -13,7 +13,7 @@ const gpa = std.testing.allocator;
+ 
+ const Case = struct { prompt: []const u32, max_new: u32 = 60, sampling: ?lanes.Sampling = null, drafts: bool = true, copies: bool = false };
+ 
+-const Setup = struct { siblings: u32 = 0, joint: u2 = 1, skip: bool = true, costs: Prices = .served, slots: u32 = 4, dims: twin.Dims = .{}, depth: depth.Settings = .{}, spec: bool = false, no_copies: bool = false, priced: bool = false };
++const Setup = struct { siblings: u32 = 0, joint: u2 = 1, skip: bool = true, costs: Prices = .served, slots: u32 = 4, dims: twin.Dims = .{}, depth: depth.Settings = .{}, spec: bool = false, no_copies: bool = false, priced: bool = false, tail_recycle: u8 = 0 };
+ 
+ const Prices = enum { served, flat, cheap };
+ 
+@@ -64,7 +64,7 @@ fn run(cases: []const Case, setup: Setup) !Run {
+         set.joint = setup.joint;
+         set.skip = setup.skip;
+         break :d set;
+-    }, .spec = .{ .on = setup.spec } });
++    }, .spec = .{ .on = setup.spec }, .tail_recycle = setup.tail_recycle });
+     defer x.deinit();
+     var arena = std.heap.ArenaAllocator.init(gpa);
+     defer arena.deinit();
+@@ -344,3 +344,67 @@ test "copy suppression survives cancellation after speculation and reuses the sa
+     defer gpa.free(want);
+     try std.testing.expectEqualSlices(u32, want, reused.emitted());
+ }
++
++test "tail recycle state tracks ring buffer, geometric-survival EMA, and idempotent consume" {
++    var st: ln.tail_mod.State = .{};
++    // Ring buffer wraps cleanly past 32 entries and ignores len < 2
++    st.addRejected(&.{99});
++    try std.testing.expectEqual(@as(usize, 0), st.recycle_count);
++    for (0..40) |i| {
++        const base: u32 = @intCast(100 + i);
++        st.addRejected(&.{ base, base + 1, base + 2 });
++    }
++    try std.testing.expectEqual(@as(usize, 32), st.recycle_count);
++    try std.testing.expectEqual(@as(usize, 8), st.recycle_head);
++
++    // Geometric-survival EMA: 5 MTP + 3 context tail rows (9 total), 8 kept => 2 of 3 tail kept
++    for (0..9) |i| st.last_tokens[i] = @intCast(10 + i);
++    st.last_len = 9;
++    st.last_mtp = 5;
++    st.last_from_ctx = true;
++    const p_before = st.tailProb(true);
++    st.consumeLast(8);
++    try std.testing.expectEqual(@as(u32, 0), st.last_len);
++    try std.testing.expectApproxEqAbs(@as(f64, 2.0), st.ctx_kept, 1e-9);
++    try std.testing.expectApproxEqAbs(@as(f64, 3.0), st.ctx_tried, 1e-9);
++    st.consumeLast(8);
++    try std.testing.expectApproxEqAbs(@as(f64, 3.0), st.ctx_tried, 1e-9);
++    const p_after = st.tailProb(true);
++    try std.testing.expect(p_after > 0.0 and p_after <= 0.95 and p_after < p_before);
++}
++
++test "non-displacing tail extension (modes 1 and 2) preserves serial parity with no_copies and speculation" {
++    // Keep prompt <= 64 tokens (twin.zig prefill cap) while embedding p1's serial continuation
++    const base_case: Case = .{ .prompt = &p1, .max_new = 24 };
++    const want_p1 = try serial(base_case, .{});
++    defer gpa.free(want_p1);
++    const want_p2 = try serial(.{ .prompt = &p2, .max_new = 32 }, .{});
++    defer gpa.free(want_p2);
++
++    var verbatim_prompt: std.ArrayList(u32) = .empty;
++    defer verbatim_prompt.deinit(gpa);
++    try verbatim_prompt.appendSlice(gpa, &p1);
++    try verbatim_prompt.appendSlice(gpa, want_p1);
++    try verbatim_prompt.appendSlice(gpa, &p1);
++    const vp_case: Case = .{ .prompt = verbatim_prompt.items, .max_new = 32 };
++    const want_vp = try serial(vp_case, .{});
++    defer gpa.free(want_vp);
++
++    for ([_]u8{ 1, 2 }) |mode| {
++        const cases = [_]Case{ vp_case, .{ .prompt = &p2, .max_new = 32 } };
++        const r = try run(&cases, .{
++            .tail_recycle = mode,
++            .no_copies = true,
++            .spec = true,
++            .costs = .cheap,
++            .depth = .{ .cap = 15 },
++        });
++        defer r.deinit();
++        try std.testing.expectEqualSlices(u32, want_vp, r.out[0]);
++        try std.testing.expectEqualSlices(u32, want_p2, r.out[1]);
++        try std.testing.expect(r.spec.launched > 0);
++        if (mode == 2) {
++            try std.testing.expect(r.widest > 6);
++        }
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/draft/tail_recycle.zig b/zig/src/families/deepseek_v41/draft/tail_recycle.zig
+new file mode 100644
+index 0000000..a84036f
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft/tail_recycle.zig
+@@ -0,0 +1,184 @@
++//! Non-displacing linear tail extension appended after DSpark MTP drafts (TF_DSV41_TAIL_RECYCLE).
++const std = @import("std");
++const calib = @import("calib.zig");
++
++pub const max_block = 16;
++pub const ring_slots = 32;
++
++pub fn fromEnv() !u32 {
++    return @import("sys").environment.read(u32, "TF_DSV41_TAIL_RECYCLE", 0);
++}
++
++pub const State = struct {
++    last_tokens: [max_block]u32 = undefined,
++    last_len: u32 = 0,
++    last_mtp: u32 = 0,
++    last_from_ctx: bool = false,
++    recycle_buf: [ring_slots][max_block]u32 = undefined,
++    recycle_len: [ring_slots]u8 = @splat(0),
++    recycle_head: usize = 0,
++    recycle_count: usize = 0,
++    rec_kept: f64 = 0.0,
++    rec_tried: f64 = 0.0,
++    ctx_kept: f64 = 0.0,
++    ctx_tried: f64 = 0.0,
++
++    pub fn recordWindow(s: *State, tokens: []const u32, parents: ?[]const i32, mtp_n: u32) void {
++        if (parents == null and tokens.len <= max_block) {
++            @memcpy(s.last_tokens[0..tokens.len], tokens);
++            s.last_len = @intCast(tokens.len);
++            s.last_mtp = mtp_n;
++        } else {
++            s.last_len = 0;
++        }
++    }
++
++    pub fn addRejected(s: *State, rejected: []const u32) void {
++        if (rejected.len < 2) return;
++        const slot = s.recycle_head;
++        const n = @min(rejected.len, max_block);
++        @memcpy(s.recycle_buf[slot][0..n], rejected[0..n]);
++        s.recycle_len[slot] = @intCast(n);
++        s.recycle_head = (slot + 1) % ring_slots;
++        if (s.recycle_count < ring_slots) s.recycle_count += 1;
++    }
++
++    pub fn consumeLast(s: *State, kept_rows: usize) void {
++        if (s.last_len == 0) return;
++        const total: usize = s.last_len;
++        const mtp: usize = s.last_mtp;
++        const from_ctx = s.last_from_ctx;
++        s.last_len = 0;
++        if (kept_rows < total) s.addRejected(s.last_tokens[kept_rows..total]);
++        if (total > 1 + mtp and kept_rows >= 1 + mtp) {
++            const tail_total = total - (1 + mtp);
++            const tail_kept = kept_rows - (1 + mtp);
++            const tail_obs = @min(tail_total, tail_kept + 1);
++            if (from_ctx) {
++                s.ctx_kept = s.ctx_kept * 0.85 + @as(f64, @floatFromInt(tail_kept));
++                s.ctx_tried = s.ctx_tried * 0.85 + @as(f64, @floatFromInt(tail_obs));
++            } else {
++                s.rec_kept = s.rec_kept * 0.85 + @as(f64, @floatFromInt(tail_kept));
++                s.rec_tried = s.rec_tried * 0.85 + @as(f64, @floatFromInt(tail_obs));
++            }
++        }
++    }
++
++    pub fn tailProb(s: *const State, from_ctx: bool) f64 {
++        const prior_w: f64 = 2.0;
++        const prior_p: f64 = if (from_ctx) 0.78 else 0.65;
++        const k = if (from_ctx) s.ctx_kept else s.rec_kept;
++        const t = if (from_ctx) s.ctx_tried else s.rec_tried;
++        return @min(0.95, (k + prior_w * prior_p) / (t + prior_w));
++    }
++
++    /// Append matched suffix tokens after DSpark's MTP drafts without displacing them.
++    pub fn extend(
++        s: *State,
++        mode: u8,
++        ctx_all: []const u32,
++        anchor: u32,
++        held: *[max_block]u32,
++        conf: *[max_block]f64,
++        n_held: *u32,
++        max_total: u32,
++        cal: *const calib.Calibration,
++    ) void {
++        const base_n = n_held.*;
++        if (mode == 0 or base_n == 0 or max_total <= base_n) return;
++        const room: usize = max_total - base_n;
++        var qbuf: [max_block]u32 = undefined;
++        var qlen: usize = 0;
++        const tail_need: usize = 1 + base_n;
++        const ctx = if (ctx_all.len > 0 and ctx_all[ctx_all.len - 1] == anchor)
++            ctx_all[0 .. ctx_all.len - 1]
++        else
++            ctx_all;
++        const ctx_take: usize = @min(ctx.len, max_block -| tail_need);
++        if (ctx_take > 0) {
++            @memcpy(qbuf[0..ctx_take], ctx[ctx.len - ctx_take ..]);
++            qlen += ctx_take;
++        }
++        qbuf[qlen] = anchor;
++        qlen += 1;
++        @memcpy(qbuf[qlen .. qlen + base_n], held[0..base_n]);
++        qlen += base_n;
++        const query = qbuf[0..qlen];
++
++        var ext_buf: [max_block]u32 = undefined;
++        var ext_len: usize = 0;
++        var from_ctx = false;
++
++        // Mode >= 1: match recently rejected draft suffixes (newest first)
++        if (s.recycle_count > 0) {
++            var best_mlen: usize = 0;
++            var best_slot: usize = 0;
++            var best_pos: usize = 0;
++            var best_rem: usize = 0;
++            for (0..s.recycle_count) |age| {
++                const slot = (s.recycle_head + ring_slots - 1 - age) % ring_slots;
++                const slen: usize = s.recycle_len[slot];
++                if (slen < 2) continue;
++                const span = s.recycle_buf[slot][0..slen];
++                for (0..slen - 1) |pos| {
++                    if (span[pos] != query[qlen - 1]) continue;
++                    var mlen: usize = 1;
++                    while (mlen <= pos and mlen < qlen and span[pos - mlen] == query[qlen - 1 - mlen]) : (mlen += 1) {}
++                    const rem = slen - 1 - pos;
++                    if (mlen >= 2 or (pos == 0 and rem >= 2)) {
++                        if (mlen > best_mlen or (mlen == best_mlen and rem > best_rem)) {
++                            best_mlen = mlen;
++                            best_slot = slot;
++                            best_pos = pos + 1;
++                            best_rem = rem;
++                        }
++                    }
++                }
++            }
++            if (best_mlen > 0 and best_rem > 0) {
++                ext_len = @min(room, best_rem);
++                @memcpy(ext_buf[0..ext_len], s.recycle_buf[best_slot][best_pos .. best_pos + ext_len]);
++                from_ctx = false;
++            }
++        }
++
++        // Mode >= 2: context history suffix match fallback (min match >= 3, last 4096 tokens)
++        if (ext_len == 0 and mode >= 2 and ctx.len >= 4 and qlen >= 3) {
++            const scan_start: usize = if (ctx.len > 4096) ctx.len - 4096 else 0;
++            const last0 = query[qlen - 1];
++            const last1 = query[qlen - 2];
++            const last2 = query[qlen - 3];
++            var best_mlen: usize = 0;
++            var best_idx: usize = 0;
++            var i: usize = ctx.len - 1;
++            while (i > scan_start + 1) {
++                i -= 1;
++                if (ctx[i] != last0 or ctx[i - 1] != last1 or ctx[i - 2] != last2) continue;
++                var mlen: usize = 3;
++                const max_m = @min(@as(usize, 12), @min(qlen, i + 1));
++                while (mlen < max_m and ctx[i - mlen] == query[qlen - 1 - mlen]) : (mlen += 1) {}
++                if (mlen > best_mlen) {
++                    best_mlen = mlen;
++                    best_idx = i + 1;
++                    if (best_mlen >= 12) break;
++                }
++            }
++            if (best_mlen >= 3 and best_idx < ctx.len) {
++                ext_len = @min(room, ctx.len - best_idx);
++                @memcpy(ext_buf[0..ext_len], ctx[best_idx .. best_idx + ext_len]);
++                from_ctx = true;
++            }
++        }
++
++        if (ext_len == 0) return;
++        const q_tail = s.tailProb(from_ctx);
++        for (0..ext_len) |j| {
++            const idx = base_n + @as(u32, @intCast(j));
++            held[idx] = ext_buf[j];
++            const fac = @max(cal.factor(idx), 0.05);
++            conf[idx] = @min(0.95, q_tail / fac);
++        }
++        n_held.* = base_n + @as(u32, @intCast(ext_len));
++        s.last_from_ctx = from_ctx;
++    }
++};
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index c207986..b049d46 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -67,6 +67,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_COEF_LATE", .scope = .dsv41, .kind = .toggle, .trim = " \t", .no_word = false, .forms = "0, 1, true, false, on, off or yes (any case)" },
+     .{ .name = "TF_DSV41_LOOKUP", .scope = .dsv41, .kind = .toggle, .trim = " \t", .forms = "0, 1, true, false, on, off, yes or no (any case); blank turns lookup drafts off" },
+     .{ .name = "TF_DSV41_LOOKUP_PLAN", .scope = .dsv41, .kind = .toggle, .trim = " \t", .forms = "0, 1, true, false, on, off, yes or no (any case)" },
++    .{ .name = "TF_DSV41_TAIL_RECYCLE", .scope = .dsv41, .kind = .u32, .trim = " \t", .forms = "0 (off), 1 (rejection-recycled tail after MTP), or 2 (rejection-recycled + context suffix tail after MTP)" },
+     .{ .name = "TF_DSV41_GM_V3", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_OWN_PREFILL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFTS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+-- 
+2.43.0
+
