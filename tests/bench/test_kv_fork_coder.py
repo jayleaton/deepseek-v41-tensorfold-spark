@@ -322,7 +322,8 @@ def test_bwrap_sandbox_command_enforces_network_pid_and_filesystem_isolation(mon
     assert "--die-with-parent" in cmd
     assert "--new-session" in cmd
     assert "--clearenv" in cmd
-    assert "--tmpfs" in cmd and "/tmp" in cmd
+    tmpfs_idx = cmd.index("--tmpfs")
+    assert cmd[tmpfs_idx - 2 : tmpfs_idx + 2] == ["--size", str(KF.SANDBOX_TMPFS_MB * 1024 * 1024), "--tmpfs", "/tmp"]
     assert "--ro-bind" in cmd and "/work/solution_check.py" in cmd
     assert "/work/_launcher.py" in cmd
     assert "--chdir" in cmd and "/work" in cmd
@@ -331,16 +332,31 @@ def test_bwrap_sandbox_command_enforces_network_pid_and_filesystem_isolation(mon
     assert "OPENAI_API_KEY" not in captured["env"]
     assert captured["mode"] == 0o444
 
-    # Sandbox infrastructure failures must fail closed (never fed back to model as a code failure).
+    # Older bwrap fallback cleanly omits --size when tmpfs_size_bytes=None.
+    no_size_cmd = KF.build_bwrap_command(tmp_path / "x.py", tmpfs_size_bytes=None)
+    assert "--size" not in no_size_cmd and "--tmpfs" in no_size_cmd
+
+    # Sandbox infrastructure failures must fail closed and redact secrets BEFORE slicing at 300 chars.
+    boundary_secret = "kvfBoundaryPrefix" + "BoundarySuffix987654321"
+    padded_bwrap_err = "bwrap: " + ("x" * 280) + boundary_secret + " trailing"
+
     def fake_bwrap_infra_fail(cmd, **kwargs):
-        return _FakeProc(kwargs["stderr"], "bwrap: setting up uid map: Permission denied")
+        return _FakeProc(kwargs["stderr"], padded_bwrap_err)
 
     with (
         mock.patch.object(KF.subprocess, "Popen", side_effect=fake_bwrap_infra_fail),
         mock.patch.object(KF, "_kill_process_group"),
-        pytest.raises(KF.SandboxUnavailableError, match="bwrap sandbox infrastructure failure"),
+        pytest.raises(KF.SandboxUnavailableError, match="bwrap sandbox infrastructure failure") as bwrap_exc,
     ):
-        KF.run_python_verifier("def f(): return 1", "def check(fn): assert fn() == 1", "f", sandbox="bwrap")
+        KF.run_python_verifier(
+            "def f(): return 1",
+            "def check(fn): assert fn() == 1",
+            "f",
+            sandbox="bwrap",
+            secrets=[boundary_secret],
+        )
+    assert boundary_secret[:10] not in str(bwrap_exc.value)
+    assert "<redacted>" in str(bwrap_exc.value)
 
     # Reject non-system python paths and path traversal so bwrap never binds host home/repo trees.
     with pytest.raises(ValueError, match="/usr/ or /bin/"):
@@ -393,6 +409,7 @@ def test_docker_sandbox_command_and_timeout_container_cleanup(monkeypatch):
     def fake_popen(cmd, **kwargs):
         captured["cmd"] = list(cmd)
         captured["env"] = dict(kwargs["env"])
+        captured["tmp_mode"] = os.stat(kwargs["cwd"]).st_mode & 0o777
         cid_path = Path(cmd[cmd.index("--cidfile") + 1])
         return _TimeoutProc(cid_path)
 
@@ -417,6 +434,7 @@ def test_docker_sandbox_command_and_timeout_container_cleanup(monkeypatch):
     assert ok is False
     assert "TimeoutExpired" in err
     assert captured.get("killed") is True
+    assert captured["tmp_mode"] == 0o711
     assert any(call == ["/usr/bin/docker", "rm", "--force", fake_cid] for call in rm_calls)
 
     cmd = captured["cmd"]
@@ -434,6 +452,140 @@ def test_docker_sandbox_command_and_timeout_container_cleanup(monkeypatch):
     assert mount_val.endswith(",dst=/work/solution_check.py,readonly")
     assert "API_KEY" not in captured["env"]
 
+    # Clean rc=0 Docker exit skips redundant `docker rm --force` since `--rm` already removed the container.
+    class _DoneProc:
+        pid = 51516
+
+        def __init__(self, rc: int, err_f, stderr_msg: str = ""):
+            self.returncode = rc
+            self._err_f = err_f
+            self._stderr_msg = stderr_msg
+
+        def wait(self, timeout=None):
+            if self._stderr_msg:
+                self._err_f.write(self._stderr_msg.encode("utf-8"))
+                self._err_f.flush()
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            pass
+
+    rm_calls.clear()
+    with (
+        mock.patch.object(KF.subprocess, "Popen", side_effect=lambda _c, **kw: _DoneProc(0, kw["stderr"])),
+        mock.patch.object(KF.subprocess, "run", side_effect=fake_run),
+    ):
+        ok_clean, err_clean = KF.run_python_verifier(
+            "def f(): return 1",
+            "def check(fn): assert fn() == 1",
+            "f",
+            sandbox="docker",
+            sandbox_image="tensorfold-local-python:test",
+        )
+    assert ok_clean is True and err_clean == ""
+    assert rm_calls == []
+
+    # Docker infrastructure failures (rc=125 or daemon/image errors) must fail closed and redact before slicing.
+    boundary_secret = "kvfDockerBoundaryHead" + "DockerBoundaryTail12345"
+    for rc_code, msg in (
+        (125, "docker: Error response from daemon: " + ("z" * 250) + boundary_secret),
+        (1, "Cannot connect to the Docker daemon at unix:///var/run/docker.sock " + boundary_secret),
+        (1, "Unable to find image 'missing:latest' locally " + boundary_secret),
+    ):
+        with (
+            mock.patch.object(
+                KF.subprocess,
+                "Popen",
+                side_effect=lambda _c, _rc=rc_code, _m=msg, **kw: _DoneProc(_rc, kw["stderr"], _m),
+            ),
+            mock.patch.object(KF.subprocess, "run", side_effect=fake_run),
+            pytest.raises(KF.SandboxUnavailableError, match="docker sandbox infrastructure failure") as exc_info,
+        ):
+            KF.run_python_verifier(
+                "def f(): return 1",
+                "def check(fn): assert fn() == 1",
+                "f",
+                sandbox="docker",
+                sandbox_image="tensorfold-local-python:test",
+                secrets=[boundary_secret],
+            )
+        assert boundary_secret[:10] not in str(exc_info.value)
+        assert "<redacted>" in str(exc_info.value)
+
+    # Normal failing user test inside Docker (rc=1, AssertionError) still returns (False, err), not SandboxUnavailableError.
+    with (
+        mock.patch.object(
+            KF.subprocess,
+            "Popen",
+            side_effect=lambda _c, **kw: _DoneProc(1, kw["stderr"], "AssertionError: wrong answer"),
+        ),
+        mock.patch.object(KF.subprocess, "run", side_effect=fake_run),
+    ):
+        ok_fail, err_fail = KF.run_python_verifier(
+            "def f(): return 2",
+            "def check(fn): assert fn() == 1",
+            "f",
+            sandbox="docker",
+            sandbox_image="tensorfold-local-python:test",
+        )
+    assert ok_fail is False and "AssertionError" in err_fail
+
+
+def test_make_tree_removable_restores_chmod_000_dirs_without_following_symlinks(tmp_path):
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("keep-mode", encoding="utf-8")
+    os.chmod(outside_file, 0o444)
+
+    tree = tmp_path / "sandbox_tree"
+    nested = tree / "work" / "locked_sub"
+    nested.mkdir(parents=True)
+    locked_file = nested / "f.txt"
+    locked_file.write_text("secret", encoding="utf-8")
+    (tree / "work" / "outside_link").symlink_to(outside_file)
+
+    os.chmod(locked_file, 0o000)
+    os.chmod(nested, 0o000)
+    os.chmod(tree / "work", 0o000)
+
+    KF._make_tree_removable(tree)
+    shutil.rmtree(tree)
+
+    assert not tree.exists()
+    assert (os.stat(outside_file).st_mode & 0o777) == 0o444
+
+
+def test_macos_seatbelt_profile_denies_broad_roots_and_preserves_utf8_paths(tmp_path):
+    home = Path.home().resolve()
+    assert KF._is_forbidden_allow_root(home / ".local") is True
+    assert KF._is_forbidden_allow_root(home / ".local" / "share") is True
+    assert KF._is_forbidden_allow_root(Path.cwd()) is True
+    assert KF._is_forbidden_allow_root(Path("/Users")) is True
+    assert KF._is_forbidden_allow_root(Path("/Volumes")) is True
+    assert KF._is_forbidden_allow_root(Path("/private/var/folders")) is True
+
+    # A Python binary path under ~/.local/bin/python3 must never wholesale-allow ~/.local.
+    roots = KF._validate_python_allow_roots(str(home / ".local" / "bin" / "python3"))
+    assert str(home / ".local") not in roots
+    assert str(home) not in roots
+
+    utf8_dir = tmp_path / "café_dir"
+    ro_dir = utf8_dir / "ro"
+    work_dir = utf8_dir / "work"
+    ro_dir.mkdir(parents=True)
+    work_dir.mkdir(parents=True)
+    profile = KF._mac_sandbox_profile(ro_dir, work_dir, sys.executable)
+
+    assert "(deny process-fork)" in profile
+    assert f'(deny file-read-data (subpath {json.dumps(str(Path.cwd().resolve()), ensure_ascii=False)}))' in profile
+    assert '(deny file-read-data (subpath "/Users"))' in profile
+    assert '(deny file-read-data (subpath "/Volumes"))' in profile
+    assert '(deny file-read-data (subpath "/private/var/folders"))' in profile
+    assert "café_dir" in profile
+    assert "\\u00e9" not in profile
+
 
 @pytest.mark.skipif(not _macos_sandbox_exec_usable(), reason="macOS /usr/bin/sandbox-exec not available on this host")
 def test_live_macos_sandbox_exec_blocks_network_reads_writes_and_secrets(monkeypatch, tmp_path):
@@ -443,6 +595,7 @@ def test_live_macos_sandbox_exec_blocks_network_reads_writes_and_secrets(monkeyp
     host_canary.write_text("do-not-read-host-canary", encoding="utf-8")
     escape_target = tmp_path / "escape_write.txt"
     home_dir = str(Path.home().resolve())
+    repo_readme = str((ROOT / "README.md").resolve())
 
     # Bind a live localhost TCP listener to prove (deny network*) blocks localhost and outbound TCP alike.
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -454,18 +607,20 @@ def test_live_macos_sandbox_exec_blocks_network_reads_writes_and_secrets(monkeyp
             "import os, socket, subprocess\n"
             "def probe():\n"
             "    assert 'OPENAI_API_KEY' not in os.environ\n"
-            "    # 1. Host temp canary outside isolated sandbox dir must be unreadable\n"
-            "    try:\n"
-            f"        open({str(host_canary)!r}).read()\n"
-            "        raise AssertionError('host temp canary readable from sandbox!')\n"
-            "    except OSError:\n"
-            "        pass\n"
-            "    # 2. $HOME user directory listing must be denied\n"
-            "    try:\n"
-            f"        os.listdir({home_dir!r})\n"
-            "        raise AssertionError('$HOME directory readable from sandbox!')\n"
-            "    except OSError:\n"
-            "        pass\n"
+            "    # 1. Host temp canary and repo README (cwd) outside isolated sandbox dir must be unreadable\n"
+            f"    for secret_path in ({str(host_canary)!r}, {repo_readme!r}):\n"
+            "        try:\n"
+            "            open(secret_path).read()\n"
+            "            raise AssertionError(f'host file readable from sandbox: {secret_path}')\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "    # 2. $HOME and /Users directory listings must be denied\n"
+            f"    for secret_dir in ({home_dir!r}, '/Users'):\n"
+            "        try:\n"
+            "            os.listdir(secret_dir)\n"
+            "            raise AssertionError(f'directory readable from sandbox: {secret_dir}')\n"
+            "        except OSError:\n"
+            "            pass\n"
             "    # 3. Writes outside isolated work dir (and to read-only solution script) must be denied\n"
             "    for bad_path in (" + repr(str(escape_target)) + ", '../ro/solution_check.py'):\n"
             "        try:\n"
@@ -473,9 +628,20 @@ def test_live_macos_sandbox_exec_blocks_network_reads_writes_and_secrets(monkeyp
             "            raise AssertionError(f'write succeeded outside work dir: {bad_path}')\n"
             "        except OSError:\n"
             "            pass\n"
-            "    # 4. Scratch writes inside isolated work dir work\n"
-            "    open('local_scratch.txt', 'w').write('ok')\n"
-            "    # 5. Spawning /bin/sh must be denied by process-exec* rule\n"
+            "    # 4. Scratch writes and chmod 000 inside isolated work dir must clean up without crashing host\n"
+            "    os.mkdir('locked_dir')\n"
+            "    open('locked_dir/f.txt', 'w').write('ok')\n"
+            "    os.chmod('locked_dir/f.txt', 0)\n"
+            "    os.chmod('locked_dir', 0)\n"
+            "    # 5. os.fork() and /bin/sh exec must both be denied (blocks orphan-daemon escape)\n"
+            "    try:\n"
+            "        pid = os.fork()\n"
+            "        if pid == 0:\n"
+            "            os._exit(0)\n"
+            "        os.waitpid(pid, 0)\n"
+            "        raise AssertionError('os.fork() succeeded inside sandbox!')\n"
+            "    except OSError:\n"
+            "        pass\n"
             "    try:\n"
             "        subprocess.run(['/bin/sh', '-c', 'true'], check=True)\n"
             "        raise AssertionError('/bin/sh exec succeeded inside sandbox!')\n"
@@ -491,8 +657,10 @@ def test_live_macos_sandbox_exec_blocks_network_reads_writes_and_secrets(monkeyp
             "        pass\n"
             "    finally:\n"
             "        s.close()\n"
+            "    os.chmod('.', 0)\n"
             "    return 42\n"
         )
+        before_dirs = set(Path(tempfile.gettempdir()).glob("kv_fork_verify_*"))
         ok, err = KF.run_python_verifier(
             code,
             "def check(fn): assert fn() == 42",
@@ -502,6 +670,7 @@ def test_live_macos_sandbox_exec_blocks_network_reads_writes_and_secrets(monkeyp
         )
         assert ok is True, err
         assert not escape_target.exists()
+        assert set(Path(tempfile.gettempdir()).glob("kv_fork_verify_*")) == before_dirs
 
         # Verify timeout kills infinite loop cleanly inside sandbox-exec.
         ok_t, err_t = KF.run_python_verifier(
@@ -661,14 +830,26 @@ def test_stream_chat_completion_sanitizes_sse_errors_and_handles_optional_api_ke
     assert secret not in str(exc_info.value)
     assert "<redacted>" in str(exc_info.value)
 
-    bad_sse = f'data: {{not-json api_key="{secret}"}}\n\n'.encode()
+    # Secret spanning the 240-char truncation boundary in malformed SSE JSON must be redacted BEFORE slicing.
+    boundary_secret = "kvfSseBoundaryHead" + "SseBoundaryTail99999"
+    bad_sse = f'data: {{not-json {"x" * 140} {boundary_secret} trailing}}\n\n'.encode()
     with (
         mock.patch.object(KF, "urlopen", return_value=_FakeResp(bad_sse)),
         pytest.raises(KF.StreamError) as bad_info,
     ):
-        KF.stream_chat_completion("http://127.0.0.1:8000/v1", secret, {"model": "test", "messages": []})
-    assert secret not in str(bad_info.value)
+        KF.stream_chat_completion("http://127.0.0.1:8000/v1", boundary_secret, {"model": "test", "messages": []})
+    assert boundary_secret[:10] not in str(bad_info.value)
     assert "<redacted>" in str(bad_info.value)
+
+    # Non-dict JSON SSE event must raise redacted StreamError (never AttributeError).
+    non_dict_sse = f'data: ["unexpected", "{secret}"]\n\n'.encode()
+    with (
+        mock.patch.object(KF, "urlopen", return_value=_FakeResp(non_dict_sse)),
+        pytest.raises(KF.StreamError, match="non-object SSE JSON") as non_dict_info,
+    ):
+        KF.stream_chat_completion("http://127.0.0.1:8000/v1", secret, {"model": "test", "messages": []})
+    assert secret not in str(non_dict_info.value)
+    assert "<redacted>" in str(non_dict_info.value)
 
     sse_ok = (
         b'data: {"choices": [{"delta": {"reasoning": "plan"}}]}\n\n'

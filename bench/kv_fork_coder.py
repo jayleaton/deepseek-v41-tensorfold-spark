@@ -37,6 +37,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -271,8 +272,28 @@ def _clean_launcher_env(
     return env
 
 
+def _sbpl_str(value: str) -> str:
+    """Encode a string literal for macOS Seatbelt TinyScheme without ASCII \\uXXXX escapes."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _is_python_prefix_root(rc: Path) -> bool:
+    """Return True iff `rc` looks like a dedicated Python venv or installation prefix."""
+    if (rc / "pyvenv.cfg").is_file():
+        return True
+    if (rc / "Resources" / "Python.app").is_dir():
+        return True
+    lib_dir = rc / "lib"
+    if lib_dir.is_dir():
+        try:
+            return any(entry.name.startswith("python") for entry in lib_dir.iterdir())
+        except OSError:
+            return False
+    return False
+
+
 def _is_forbidden_allow_root(cand: Path) -> bool:
-    """Reject overly broad host roots (`/`, `$HOME`, `cwd`, `/tmp`, `/usr`, `/Users`, etc.)."""
+    """Reject overly broad host roots (`/`, `$HOME`, `$HOME/.local`, `cwd`, `/tmp`, `/Users`, `/Volumes`, etc.)."""
     rc = cand.resolve()
     home = Path.home().resolve()
     cwd = Path.cwd().resolve()
@@ -280,15 +301,26 @@ def _is_forbidden_allow_root(cand: Path) -> bool:
     forbidden_exact = {
         Path("/"),
         home,
+        home / ".local",
+        home / ".local" / "share",
+        home / ".cache",
+        home / ".config",
+        home / "Library",
+        home / "Desktop",
+        home / "Documents",
+        home / "Downloads",
+        home / "Developer",
         cwd,
         tmpdir,
         Path("/tmp"),
         Path("/private/tmp"),
         Path("/var/tmp"),
         Path("/private/var/tmp"),
+        Path("/private/var/folders"),
         Path("/usr"),
         Path("/usr/local"),
         Path("/Users"),
+        Path("/Volumes"),
         Path("/home"),
         Path("/bin"),
         Path("/sbin"),
@@ -301,14 +333,24 @@ def _is_forbidden_allow_root(cand: Path) -> bool:
         return True
     if rc in home.parents or rc in cwd.parents or rc in tmpdir.parents:
         return True
-    return any(
+    if any(
         t in rc.parents
-        for t in (Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"), Path("/private/var/tmp"))
-    )
+        for t in (
+            Path("/tmp"),
+            Path("/private/tmp"),
+            Path("/var/tmp"),
+            Path("/private/var/tmp"),
+            Path("/private/var/folders"),
+            tmpdir,
+        )
+    ):
+        return True
+    # Under $HOME, allow ONLY a dedicated Python venv/installation prefix (never broad user subtrees).
+    return bool(home in rc.parents and not _is_python_prefix_root(rc))
 
 
 def _validate_python_allow_roots(python_exe: str) -> list[str]:
-    """Collect strictly-scoped Python runtime/venv roots (never `/`, `$HOME`, `cwd`, or `/tmp`)."""
+    """Collect strictly-scoped Python runtime/venv roots (never `/`, `$HOME`, `$HOME/.local`, `cwd`, or `/tmp`)."""
     py_path = Path(python_exe).expanduser()
     candidates = [
         py_path.parent.parent,
@@ -343,13 +385,14 @@ def _mac_sandbox_profile(ro_dir: Path, work_dir: Path, python_exe: str) -> str:
     - Denies all network* access (outbound and localhost)
     - Denies all file-write* outside isolated `work_dir` and `/dev/null` (scripts in `ro_dir` stay read-only)
     - Denies mach-lookup except minimal libinfo/logger (blocks pasteboard/keychain/launchd IPC)
-    - Denies process-exec* except literal Python runtime binaries (blocks /bin/sh, curl, pbpaste, etc.)
-    - Denies file-read-data and file-read-metadata on $HOME and temp roots, allowing only literal ancestor
-      metadata for realpath() traversal + validated Python runtime roots + isolated ro_dir/work_dir.
+    - Denies process-fork and process-exec* except literal Python runtime binaries (blocks orphan daemons & /bin/sh)
+    - Denies file-read-data and file-read-metadata on $HOME, cwd, /Users, /Volumes, and temp roots, allowing only
+      literal ancestor metadata for realpath() traversal + validated Python runtime roots + isolated ro_dir/work_dir.
     """
     real_ro = str(ro_dir.resolve())
     real_work = str(work_dir.resolve())
     home = Path.home().resolve()
+    cwd = Path.cwd().resolve()
     py_path = Path(python_exe).expanduser()
     py_real = str(py_path.resolve())
     py_abs = str(py_path.absolute())
@@ -382,41 +425,47 @@ def _mac_sandbox_profile(ro_dir: Path, work_dir: Path, python_exe: str) -> str:
         "(version 1)(allow default)"
         "(deny network*)"
         "(deny file-write*)"
-        f'(allow file-write* (subpath {json.dumps(real_work)}) (literal "/dev/null"))'
+        f'(allow file-write* (subpath {_sbpl_str(real_work)}) (literal "/dev/null"))'
         "(deny mach-lookup)"
         '(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo")'
         ' (global-name "com.apple.system.logger"))'
+        "(deny process-fork)"
         "(deny process-exec*)"
     )
     for lit in exec_literals:
-        rules += f"(allow process-exec* (literal {json.dumps(lit)}))"
+        rules += f"(allow process-exec* (literal {_sbpl_str(lit)}))"
 
     protected_paths = list(
         dict.fromkeys(
             [
                 str(home),
+                str(cwd),
+                "/Users",
+                "/Volumes",
                 "/tmp",
                 "/private/tmp",
                 "/var/tmp",
                 "/private/var/tmp",
+                "/var/folders",
+                "/private/var/folders",
                 str(Path(tempfile.gettempdir()).resolve()),
             ]
         )
     )
     for prot in protected_paths:
-        rules += f"(deny file-read-data (subpath {json.dumps(prot)}))"
-        rules += f"(deny file-read-metadata (subpath {json.dumps(prot)}))"
+        rules += f"(deny file-read-data (subpath {_sbpl_str(prot)}))"
+        rules += f"(deny file-read-metadata (subpath {_sbpl_str(prot)}))"
 
     for anc in ancestors:
-        rules += f"(allow file-read-metadata (literal {json.dumps(anc)}))"
+        rules += f"(allow file-read-metadata (literal {_sbpl_str(anc)}))"
     if py_abs != py_real:
-        rules += f"(allow file-read-metadata (literal {json.dumps(py_abs)}))"
+        rules += f"(allow file-read-metadata (literal {_sbpl_str(py_abs)}))"
     for root in allow_roots:
-        rules += f"(allow file-read-data (subpath {json.dumps(root)}))"
-        rules += f"(allow file-read-metadata (subpath {json.dumps(root)}))"
+        rules += f"(allow file-read-data (subpath {_sbpl_str(root)}))"
+        rules += f"(allow file-read-metadata (subpath {_sbpl_str(root)}))"
     for allowed_dir in (real_ro, real_work):
-        rules += f"(allow file-read-data (subpath {json.dumps(allowed_dir)}))"
-        rules += f"(allow file-read-metadata (subpath {json.dumps(allowed_dir)}))"
+        rules += f"(allow file-read-data (subpath {_sbpl_str(allowed_dir)}))"
+        rules += f"(allow file-read-metadata (subpath {_sbpl_str(allowed_dir)}))"
     return rules
 
 
@@ -507,12 +556,33 @@ def build_sandbox_exec_command(
     ]
 
 
+@lru_cache(maxsize=8)
+def _bwrap_supports_tmpfs_size(bwrap_bin: str) -> bool:
+    """Return True unless `bwrap --help` runs and does not advertise `--size` (older bwrap < 0.7.0)."""
+    if not Path(bwrap_bin).is_file():
+        return True
+    try:
+        res = subprocess.run(
+            [bwrap_bin, "--help"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=_clean_launcher_env("bwrap"),
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return "--size" in (res.stdout + res.stderr)
+
+
 def build_bwrap_command(
     script_path: Path,
     *,
     launcher_path: Path | None = None,
     bwrap_bin: str = "bwrap",
     sandbox_python: str = DEFAULT_SANDBOX_PYTHON,
+    tmpfs_size_bytes: int | None = SANDBOX_TMPFS_MB * 1024 * 1024,
 ) -> list[str]:
     """Construct a network-, PID-, and filesystem-isolated bubblewrap command for untrusted Python."""
     real_script = os.path.realpath(str(script_path))
@@ -547,6 +617,10 @@ def build_bwrap_command(
     cmd.extend([
         "--proc", "/proc",
         "--dev", "/dev",
+    ])
+    if tmpfs_size_bytes is not None and tmpfs_size_bytes > 0:
+        cmd.extend(["--size", str(int(tmpfs_size_bytes))])
+    cmd.extend([
         "--tmpfs", "/tmp",
         "--dir", "/work",
         "--ro-bind", real_script, "/work/solution_check.py",
@@ -692,6 +766,50 @@ def _read_bounded_head_tail(fh: Any, max_bytes: int = MAX_CAPTURE_BYTES) -> str:
     return f"{head}\n...[truncated {omitted} bytes]...\n{tail}"
 
 
+def _make_tree_removable(root: Path) -> None:
+    """Restore owner RWX/RW permissions inside a sandbox temp tree (never following symlinks) before rmtree."""
+    if not root.exists() or root.is_symlink():
+        return
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        if not dp.is_symlink():
+            try:
+                os.chmod(dp, 0o700)
+            except OSError:
+                pass
+        for dname in dirnames:
+            child = dp / dname
+            if not child.is_symlink():
+                try:
+                    os.chmod(child, 0o700)
+                except OSError:
+                    pass
+        for fname in filenames:
+            child = dp / fname
+            if not child.is_symlink():
+                try:
+                    os.chmod(child, 0o600)
+                except OSError:
+                    pass
+
+
+_DOCKER_INFRA_MARKERS = (
+    "docker:",
+    "Error response from daemon",
+    "Cannot connect to the Docker daemon",
+    "Unable to find image",
+)
+
+
+def _is_docker_infra_failure(rc: int, stderr_txt: str) -> bool:
+    """Detect Docker CLI/daemon infrastructure errors (distinct from non-zero code exits inside the container)."""
+    return rc == 125 or any(marker in stderr_txt for marker in _DOCKER_INFRA_MARKERS)
+
+
 def run_python_verifier(
     full_code: str,
     test_code: str,
@@ -723,91 +841,100 @@ def run_python_verifier(
 
     with tempfile.TemporaryDirectory(prefix="kv_fork_verify_") as tmpdir:
         real_tmp = Path(os.path.realpath(tmpdir))
-        ro_dir = real_tmp / "ro"
-        work_dir = real_tmp / "work"
-        ro_dir.mkdir(mode=0o755)
-        work_dir.mkdir(mode=0o700)
+        try:
+            ro_dir = real_tmp / "ro"
+            work_dir = real_tmp / "work"
+            ro_dir.mkdir(mode=0o711)
+            work_dir.mkdir(mode=0o700)
 
-        script_path = ro_dir / "solution_check.py"
-        script_path.write_text(script, encoding="utf-8")
-        os.chmod(script_path, 0o444)
+            script_path = ro_dir / "solution_check.py"
+            script_path.write_text(script, encoding="utf-8")
+            os.chmod(script_path, 0o444)
 
-        launcher_path = ro_dir / "_launcher.py"
-        launcher_path.write_text(_build_launcher_source(cpu_limit, mem_bytes), encoding="utf-8")
-        os.chmod(launcher_path, 0o444)
+            launcher_path = ro_dir / "_launcher.py"
+            launcher_path.write_text(_build_launcher_source(cpu_limit, mem_bytes), encoding="utf-8")
+            os.chmod(launcher_path, 0o444)
 
-        launcher_env = _clean_launcher_env(backend, active_secrets, scratch_dir=str(work_dir))
-        container_name = ""
-        cidfile = real_tmp / "cid"
-        if backend == "bwrap":
-            cmd = build_bwrap_command(
-                script_path,
-                launcher_path=launcher_path,
-                bwrap_bin=launcher_bin,
-                sandbox_python=sandbox_python or DEFAULT_SANDBOX_PYTHON,
-            )
-            cwd = str(work_dir)
-        elif backend == "sandbox-exec":
-            cmd = build_sandbox_exec_command(
-                launcher_path,
-                script_path,
-                work_dir,
-                sandbox_exec_bin=launcher_bin,
-                sandbox_python=sandbox_python,
-            )
-            cwd = str(work_dir)
-        elif backend == "docker":
-            os.chmod(real_tmp, 0o755)
-            container_name = "kv-fork-verify-" + uuid.uuid4().hex[:16]
-            cmd = build_docker_command(
-                script_path,
-                docker_bin=launcher_bin,
-                image=sandbox_image,
-                container_name=container_name,
-                cidfile=cidfile,
-                sandbox_python=sandbox_python or DEFAULT_SANDBOX_PYTHON,
-                mem_bytes=mem_bytes,
-            )
-            cwd = str(real_tmp)
-        else:
-            py = (sandbox_python or "").strip() or sys.executable
-            cmd = [py, "-I", str(launcher_path), str(script_path)]
-            cwd = str(work_dir)
+            launcher_env = _clean_launcher_env(backend, active_secrets, scratch_dir=str(work_dir))
+            container_name = ""
+            cidfile = real_tmp / "cid"
+            if backend == "bwrap":
+                tmpfs_bytes = (
+                    SANDBOX_TMPFS_MB * 1024 * 1024 if _bwrap_supports_tmpfs_size(launcher_bin) else None
+                )
+                cmd = build_bwrap_command(
+                    script_path,
+                    launcher_path=launcher_path,
+                    bwrap_bin=launcher_bin,
+                    sandbox_python=sandbox_python or DEFAULT_SANDBOX_PYTHON,
+                    tmpfs_size_bytes=tmpfs_bytes,
+                )
+                cwd = str(work_dir)
+            elif backend == "sandbox-exec":
+                cmd = build_sandbox_exec_command(
+                    launcher_path,
+                    script_path,
+                    work_dir,
+                    sandbox_exec_bin=launcher_bin,
+                    sandbox_python=sandbox_python,
+                )
+                cwd = str(work_dir)
+            elif backend == "docker":
+                os.chmod(real_tmp, 0o711)
+                container_name = "kv-fork-verify-" + uuid.uuid4().hex[:16]
+                cmd = build_docker_command(
+                    script_path,
+                    docker_bin=launcher_bin,
+                    image=sandbox_image,
+                    container_name=container_name,
+                    cidfile=cidfile,
+                    sandbox_python=sandbox_python or DEFAULT_SANDBOX_PYTHON,
+                    mem_bytes=mem_bytes,
+                )
+                cwd = str(real_tmp)
+            else:
+                py = (sandbox_python or "").strip() or sys.executable
+                cmd = [py, "-I", str(launcher_path), str(script_path)]
+                cwd = str(work_dir)
 
-        check_argv(cmd, active_secrets)
-        with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=cwd,
-                env=launcher_env,
-                stdin=subprocess.DEVNULL,
-                stdout=out_f,
-                stderr=err_f,
-                start_new_session=True,
-            )
-            timed_out = False
-            try:
+            check_argv(cmd, active_secrets)
+            with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=cwd,
+                    env=launcher_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out_f,
+                    stderr=err_f,
+                    start_new_session=True,
+                )
+                timed_out = False
                 try:
-                    proc.wait(timeout=timeout_s)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-            finally:
-                if backend == "docker":
-                    if proc.poll() is None:
-                        proc.kill()
-                    _remove_docker_container(launcher_bin, container_name, cidfile, launcher_env)
-                else:
-                    _kill_process_group(proc)
-                if proc.poll() is None:
                     try:
-                        proc.wait(timeout=5)
+                        proc.wait(timeout=timeout_s)
                     except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=5)
+                        timed_out = True
+                finally:
+                    if backend == "docker":
+                        still_running = proc.poll() is None
+                        if still_running:
+                            proc.kill()
+                        if timed_out or still_running or (proc.returncode != 0 and cidfile.exists()):
+                            _remove_docker_container(launcher_bin, container_name, cidfile, launcher_env)
+                    else:
+                        _kill_process_group(proc)
+                    if proc.poll() is None:
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=5)
 
-            stdout_txt = _read_bounded_head_tail(out_f, MAX_CAPTURE_BYTES)
-            stderr_txt = _read_bounded_head_tail(err_f, MAX_CAPTURE_BYTES)
-            rc = int(proc.returncode if proc.returncode is not None else -9)
+                stdout_txt = _read_bounded_head_tail(out_f, MAX_CAPTURE_BYTES)
+                stderr_txt = _read_bounded_head_tail(err_f, MAX_CAPTURE_BYTES)
+                rc = int(proc.returncode if proc.returncode is not None else -9)
+        finally:
+            _make_tree_removable(real_tmp)
 
     if timed_out:
         return (
@@ -815,15 +942,16 @@ def run_python_verifier(
             f"TimeoutExpired: execution exceeded {timeout_s:.1f}s (likely infinite loop or excessive complexity)",
         )
 
-    # Fail closed on OS-sandbox infrastructure failures instead of feeding host errors to the model.
+    # Fail closed on OS-sandbox infrastructure failures (always redact full text before slicing).
     if rc != 0:
+        safe_stderr = redact_text(stderr_txt, active_secrets).strip()
         if backend == "bwrap" and "bwrap:" in stderr_txt:
-            raise SandboxUnavailableError(
-                redact_text(f"bwrap sandbox infrastructure failure: {stderr_txt.strip()[:300]}", active_secrets)
-            )
+            raise SandboxUnavailableError(f"bwrap sandbox infrastructure failure: {safe_stderr[:300]}")
         if backend == "sandbox-exec" and "sandbox-exec:" in stderr_txt:
+            raise SandboxUnavailableError(f"sandbox-exec infrastructure failure: {safe_stderr[:300]}")
+        if backend == "docker" and _is_docker_infra_failure(rc, stderr_txt):
             raise SandboxUnavailableError(
-                redact_text(f"sandbox-exec infrastructure failure: {stderr_txt.strip()[:300]}", active_secrets)
+                f"docker sandbox infrastructure failure (exit {rc}): {safe_stderr[:300]}"
             )
 
     if rc == 0:
@@ -1005,8 +1133,11 @@ def stream_chat_completion(
             try:
                 ev = json.loads(data_str)
             except json.JSONDecodeError as exc:
-                safe_msg = redact_text(f"{exc}: {data_str[:240]}", active_secrets)
+                safe_msg = redact_text(f"{exc}: {data_str}", active_secrets)[:240]
                 raise StreamError(f"Malformed SSE JSON from server: {safe_msg}") from None
+            if not isinstance(ev, dict):
+                safe_ev = redact_text(data_str, active_secrets)[:240]
+                raise StreamError(f"Unexpected non-object SSE JSON event from server: {safe_ev}")
             if ev.get("error") is not None:
                 safe_obj = redact(ev["error"], active_secrets)
                 safe_err = redact_text(
@@ -1016,10 +1147,10 @@ def stream_chat_completion(
                     active_secrets,
                 )
                 raise StreamError(f"SSE error event from server: {safe_err}")
-            if ev.get("usage"):
+            if isinstance(ev.get("usage"), dict):
                 usage = ev["usage"]
             choices = ev.get("choices") or []
-            if choices:
+            if isinstance(choices, list) and choices and isinstance(choices[0], dict):
                 ch = choices[0]
                 if ch.get("finish_reason"):
                     finish_reason = ch["finish_reason"]
