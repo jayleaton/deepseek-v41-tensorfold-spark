@@ -273,3 +273,34 @@ Check the answer to the quick-start canary (391) and, if you kept them, your sav
 Engram shards and prepared folders on disk if you want a quick rollback; rebuilding the prepared folders takes several
 minutes. On the test nodes every flash17 evaluation ended by restoring q28-v2 on the same engine, with the saved
 replies, long-context hashes, image probe and health checks passing.
+
+## Long-context agent opt-in
+
+The default profile sets `TF_DSV41_KV_MIRROR=4096` (~24 MiB across 4 slots) and uses the engine default
+`TF_DSV41_GRAPHS_MAX=48` (96 split row graphs). In `block_attn.zig`, `mirrorReads()` skips split-KV RoCE
+exchanges only while `end() <= mirror`, so prompts longer than 4K fall back to full split-KV exchange on every
+sparse-attention layer. Likewise, agent harnesses that alternate across several context buckets (e.g. 8K–70K)
+can thrash the 96-graph LRU cache mid-decode.
+
+On 4-slot / 2.1M-pool deployments with ~8 GiB worst-case serving headroom (4.0 GiB hard floor), operators
+running 30K–128K agent workloads can opt into five existing, strictly lossless engine settings (both ranks must
+set identical values; keep `TF_DSV41_KV_MIRROR=4096` on `TF_DSV41_SLOTS=8` or larger pools):
+
+```sh
+TF_DSV41_KV_MIRROR=131072        # ~767 MiB across 4 slots; skips split-KV RoCE exchange up to 128K
+TF_DSV41_KV_SPLIT_DEDUP=1        # ~16 MiB; deduplicates multi-row draft KV exchange past the mirror
+TF_DSV41_KV_SPLIT_EARLY=1        # overlaps split-KV exchange with Q-projection past the mirror
+TF_DSV41_KV_SPLIT_HISTORY=1      # removes prefill union host sync on split-KV prefill
+TF_DSV41_GRAPHS_MAX=128          # 256 split graphs; prevents multi-context LRU graph recapture stalls
+```
+
+Same-host 40K-context comparison on 2× GB10 (`TF_DSV41_POOL_TOKENS=2100000`, `TF_DSV41_SLOTS=4`, `worst serving
+point 7.45 GiB` vs `8.00 GiB` baseline, all token SHA-256 hashes bit-identical):
+
+| Cell (~40.5K–40.8K prompt) | Baseline (`KV_MIRROR=4096`) | Opt-in (`KV_MIRROR=131072` + `KV_SPLIT_*`) | Delta |
+| --- | ---: | ---: | ---: |
+| 40.8K verbatim edit decode | 126.52 tok/s (`82.56 ms/rnd`) | **138.46 tok/s** (`75.10 ms/rnd`) | **+9.4%** |
+| 40.7K thinking (`T=0.8`, `top_p=0.95`) decode | 76.63 tok/s (`44.88 ms/rnd`) | **79.60 tok/s** (`43.16 ms/rnd`) | **+3.9%** |
+| 40.5K greedy code decode | 88.25 tok/s (`44.08 ms/rnd`) | **90.93 tok/s** (`42.75 ms/rnd`) | **+3.0%** |
+| 40.5K cold prefill throughput | 2,614 tok/s | **2,660 tok/s** | **+1.8%** |
+| Short cells (`greedy_code` / `ja_chat` / `verbatim_edit`) | 95.11 / 64.53 / 168.73 | 96.04 / 64.43 / 168.82 | +1.0% / flat |
