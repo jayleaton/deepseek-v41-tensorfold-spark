@@ -1,53 +1,51 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
-Date: Fri, 30 Oct 2026 20:22:39 +0700
-Subject: [PATCH 58/72] deepseek: skip index scores whose top-k takes every
- entry (TF_DSV41_IDX_IOTA)
+From b10f246d056bf72f41d9cfcc824fe1cfbf8c2744 Mon Sep 17 00:00:00 2001
+From: JJ Eaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 03:37:37 +0700
+Subject: [PATCH 6/9] deepseek: skip index scores whose top-k takes every entry
+ (TF_DSV41_IDX_IOTA)
 
-An index layer whose dense top-k reads at most index_topk entries selects
-every valid one whatever the scores, so with TF_DSV41_IDX_IOTA=1 its query
-projection, rope and score launches are not emitted. The top-k launch stays
-with the same arguments, so its selection and counts are byte-identical.
-Reindex layers qualify when their candidate source does and the gathered
-blocks fit the top-k. The decision is static (config, rows, window end).
-
-Only windows ending at or below 1025 (ratio-2 layers) or 512 (ratio 1 and
-reindex) qualify, so at the default TF_DSV41_GRAPH_BUCKET=2048 no graph or
-row program changes. Off by default; unset or 0 emits what H emits.
-
-Mechanism after Bertholomus's dsv41 idx_all / iotaVis (round.zig),
-re-implemented here; credited in docs/credits.md.
-
-Co-authored-by: bertholomus <311723197+bertholomus@users.noreply.github.com>
 ---
- docs/credits.md                               |   3 +
+ docs/credits.md                               |  13 +
  zig/src/families/deepseek_v41/block.zig       |   2 +
- zig/src/families/deepseek_v41/block_index.zig |  39 +-
+ zig/src/families/deepseek_v41/block_index.zig |  57 ++-
+ .../deepseek_v41/env_validate_test.zig        |   4 +-
  .../families/deepseek_v41/idx_iota_test.zig   | 381 ++++++++++++++++++
  zig/src/families/deepseek_v41/serve_knobs.zig |   9 +
  .../deepseek_v41/serve_knobs_apply.zig        |   3 +
  .../deepseek_v41/serve_knobs_test.zig         |   1 +
- 7 files changed, 435 insertions(+), 3 deletions(-)
+ .../environment_dsv41_folds_valid.zig         |  13 +
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ zig/src/platform/environment_valid_cases.zig  |   2 +-
+ 11 files changed, 472 insertions(+), 14 deletions(-)
  create mode 100644 zig/src/families/deepseek_v41/idx_iota_test.zig
+ create mode 100644 zig/src/platform/environment_dsv41_folds_valid.zig
 
 diff --git a/docs/credits.md b/docs/credits.md
-index 5481e5e2abc592778bc6047497fc10586aa8c210..f81846f727da77adb05bf8e634cdf4c907941467 100644
+index c180007f2f..9648a3726c 100644
 --- a/docs/credits.md
 +++ b/docs/credits.md
-@@ -247,5 +247,8 @@ Some opt-in DeepSeek-V4.1 decode settings follow mechanisms in Bertholomus's (Al
+@@ -246,3 +246,16 @@ credited here.
+ ## Fluid Subgraph Residency
  
- - `TF_DSV41_DEPTH_OVERHEAD_MS` prices a fixed round overhead into the draft depth's rate, as his lane allocator
-   divides expected tokens by a round's table cost plus its observed overhead (`zig/src/core/lanes/allocate.zig`).
+ TensorFold's exact residency implementation follows published techniques: EdgeMoE's storage-backed weights and memory index, MoE-Infinity and Fiddler's expert locality/popularity caching and prefetch, and Fate's cross-layer gate prefetch. These are re-implementations of proven techniques, with no novelty claim. The frozen TensorFold Python engine provides the implementation ancestry for native expert slots and PLE row streaming. Slotstream is an outside comparison for published SSD streaming memory/speed trade-offs, not the design or code source. See [the exact residency design](design/fluid-subgraph-residency.md) for scope and qualification.
++
++## DeepSeek-V4.1 decode
++
++Some opt-in DeepSeek-V4.1 decode settings follow mechanisms in Bertholomus's (Albert Lee, @bertholomus) native
++`families/dsv41` family on [bertholomus/TensorFold](https://github.com/bertholomus/TensorFold) branch
++`deepseek-v41-zig-tp2` at [a57deb9d4][bert-dsv41] (Apache-2.0). They are re-implemented in
++`zig/src/families/deepseek_v41`, off unless set, and their commits name him as co-author.
++
 +- `TF_DSV41_IDX_IOTA` skips an index layer's query and scores when its top-k must take every entry it reads, as
 +  his round selects all visible entries without scoring them (`idx_all` and `iotaVis` in
 +  `zig/src/families/dsv41/round.zig`). Here the existing top-k launch stays, so its output bytes are unchanged.
- 
- [bert-dsv41]: https://github.com/bertholomus/TensorFold/tree/a57deb9d470b27e1e3fab2a9494915a0049415aa
++
++[bert-dsv41]: https://github.com/bertholomus/TensorFold/tree/a57deb9d470b27e1e3fab2a9494915a0049415aa
 diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
-index 49128fb3ea137a40474515602fc8c0f384dbd9bb..ab86d7fb9cc6f11f4637d55b3432e50a057352da 100644
+index 9916ee9fd0..0260d13fd9 100644
 --- a/zig/src/families/deepseek_v41/block.zig
 +++ b/zig/src/families/deepseek_v41/block.zig
-@@ -84,6 +84,8 @@ pub const Options = struct {
+@@ -96,6 +96,8 @@ pub const Options = struct {
      stream_rb: i64 = 0,
      /// TF_DSV41_INDEX_BOUND: decode index scores and top-k as row-bounded twins that stop at each row's visible end
      index_bound: bool = false,
@@ -57,25 +55,43 @@ index 49128fb3ea137a40474515602fc8c0f384dbd9bb..ab86d7fb9cc6f11f4637d55b3432e50a
      r1: bool = false,
      /// TF_DSV41_ROUTER_GROUP_ROT: wide grouping and expert input rotation in one launch (default off).
 diff --git a/zig/src/families/deepseek_v41/block_index.zig b/zig/src/families/deepseek_v41/block_index.zig
-index 3e5019c2827d3386be1c8885ad3fe0575db6bef3..af854f93ae9fdc24d200f2c21c0f8d7eb8b660bf 100644
+index 6e622bd053..df5d3c1e72 100644
 --- a/zig/src/families/deepseek_v41/block_index.zig
 +++ b/zig/src/families/deepseek_v41/block_index.zig
-@@ -45,8 +45,12 @@ pub fn index(e: *Emitter, L: u32, qn: Arg, iw: Arg, qnorm: ?Norm) !void {
+@@ -45,17 +45,21 @@ pub fn index(e: *Emitter, L: u32, qn: Arg, iw: Arg, qnorm: ?Norm) !void {
      const IH: i64 = e.cfg.index_heads;
      const ID: i64 = e.cfg.index_dim;
      const qi = try e.buf("L.qi", .{}, .bf16, &.{ n, IH * ID });
--    try e.fusedNorm("qi", &.{.{ .w = try e.fmt("L{d}.attn.ix_wq_b", .{L}), .x = qn, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) }}, qnorm);
+-    const wq = try e.fmt("L{d}.attn.ix_wq_b", .{L});
+-    if (e.w.plain(wq)) {
+-        // RMS_FOLD hands this path unnormed rows and no fused norm to fold into: the norm takes its own launch
+-        var x = qn;
+-        if (qnorm) |nm| {
+-            x = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
+-            try e.rms(qn, nm.w, x, e.cfg.q_lora);
+-        }
+-        try e.plain(.{ .w = wq, .x = x, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) });
+-    } else try e.fusedNorm("qi", &.{.{ .w = wq, .x = qn, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) }}, qnorm);
 -    try e.rope(qi, IH, ID, ID - 64);
 +    // TF_DSV41_IDX_IOTA: no query, rope or scores where the top-k's bytes cannot depend on them (iotaSelects)
 +    const iota = iotaSelects(e, L);
 +    if (!iota) {
-+        try e.fusedNorm("qi", &.{.{ .w = try e.fmt("L{d}.attn.ix_wq_b", .{L}), .x = qn, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) }}, qnorm);
++        const wq = try e.fmt("L{d}.attn.ix_wq_b", .{L});
++        if (e.w.plain(wq)) {
++            // RMS_FOLD hands this path unnormed rows and no fused norm to fold into: the norm takes its own launch
++            var x = qn;
++            if (qnorm) |nm| {
++                x = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
++                try e.rms(qn, nm.w, x, e.cfg.q_lora);
++            }
++            try e.plain(.{ .w = wq, .x = x, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) });
++        } else try e.fusedNorm("qi", &.{.{ .w = wq, .x = qn, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) }}, qnorm);
 +        try e.rope(qi, IH, ID, ID - 64);
 +    }
      const reindex = e.cfg.mode(L) == .reindex;
      const src = if (reindex) e.cfg.kvSource(L).? else L;
      const ratio: i64 = e.cfg.compressRatio(src);
-@@ -62,10 +66,39 @@ pub fn index(e: *Emitter, L: u32, qn: Arg, iw: Arg, qnorm: ?Norm) !void {
+@@ -71,10 +75,39 @@ pub fn index(e: *Emitter, L: u32, qn: Arg, iw: Arg, qnorm: ?Norm) !void {
          if (n * nvis * 12 > e.o.index_budget) return e.blocked(L, qi, iw, src, ratio, nvis);
      }
      const sc = try e.buf("L.scores", .{}, .f32, &.{ n, nk });
@@ -116,9 +132,31 @@ index 3e5019c2827d3386be1c8885ad3fe0575db6bef3..af854f93ae9fdc24d200f2c21c0f8d7e
  /// index.scores over rows [a, a + rows) into `out` [rows, nk]: dense, or over candidate blocks `cand` (Reindex).
  pub fn scoreRows(e: *Emitter, qi: Arg, iw: Arg, src: u32, ratio: i64, a: i64, rows: i64, p: Arg, nk: i64, out: Arg, cand: ?Arg) !void {
      const IH: i64 = e.cfg.index_heads;
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index ef1c88edbc..bbd1eca68d 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 95, 52, 34, 52 }, counts);
++    try t.expectEqual([4]usize{ 96, 52, 34, 52 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -150,6 +150,8 @@ test "DeepSeek strict env: every numeric refusal is named, not defaulted or clam
+     try check("TF_DSV41_FORESPARK", "1", true);
+     try check("TF_DSV41_FORESPARK", "0", true);
+     try check("TF_DSV41_FORESPARK", "2", false);
++    for ([_][]const u8{ "0", " 1 " }) |raw| try check("TF_DSV41_IDX_IOTA", raw, true);
++    for ([_][]const u8{ "", "2", "on" }) |raw| try check("TF_DSV41_IDX_IOTA", raw, false);
+ }
+ 
+ test "DeepSeek strict env: layer ranges, row buckets, image and index split modes refuse ignored tails" {
 diff --git a/zig/src/families/deepseek_v41/idx_iota_test.zig b/zig/src/families/deepseek_v41/idx_iota_test.zig
 new file mode 100644
-index 0000000000000000000000000000000000000000..4bc2d69720650520e8981566a61f9b66f3078d94
+index 0000000000..4bc2d69720
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/idx_iota_test.zig
 @@ -0,0 +1,381 @@
@@ -504,11 +542,11 @@ index 0000000000000000000000000000000000000000..4bc2d69720650520e8981566a61f9b66
 +    }
 +}
 diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
-index 2fe21240e198f4d9d56242d686fa1cc220956aec..613a4706787b6325a2e7adbeab6457644cd92c8b 100644
+index 4fc47703ae..9123a7d37a 100644
 --- a/zig/src/families/deepseek_v41/serve_knobs.zig
 +++ b/zig/src/families/deepseek_v41/serve_knobs.zig
-@@ -163,6 +163,15 @@ pub fn indexBound(get: Get) !bool {
-     return error.BadKnob;
+@@ -100,6 +100,15 @@ pub fn indexBound(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_INDEX_BOUND", get("TF_DSV41_INDEX_BOUND"), false);
  }
  
 +/// TF_DSV41_IDX_IOTA (unset / 0 off, 1 on, else refused): block_index.iotaSelects' layers skip their index scores.
@@ -524,7 +562,7 @@ index 2fe21240e198f4d9d56242d686fa1cc220956aec..613a4706787b6325a2e7adbeab645764
  pub fn prefetchAhead(get: Get) !bool {
      return @import("sys").environment.value(bool, "TF_DSV41_PREFETCH_AHEAD", get("TF_DSV41_PREFETCH_AHEAD"), false);
 diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
-index a1a64f49227b1dd81534c7e9185fca01c1822f01..91648189f6e24436bcb0fec688c54f117f12fe74 100644
+index 98e24fa3f9..a72c6e210f 100644
 --- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
 +++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
 @@ -8,6 +8,7 @@ const env = pk.env;
@@ -535,7 +573,7 @@ index a1a64f49227b1dd81534c7e9185fca01c1822f01..91648189f6e24436bcb0fec688c54f11
  const kvNormStore = pk.kvNormStore;
  const mhcPfRows = pk.mhcPfRows;
  const mhcSiteRows = pk.mhcSiteRows;
-@@ -53,6 +54,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+@@ -54,6 +55,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
      f.opts.index_bound = try indexBound(&env);
      // TF_DSV41_IDX_SPLIT: the ranks agreed on it at the TP bootstrap (cuda_model.zig: tp.Config.family)
      f.opts.idx_split = try idx_split.mode(&env);
@@ -543,7 +581,7 @@ index a1a64f49227b1dd81534c7e9185fca01c1822f01..91648189f6e24436bcb0fec688c54f11
      // TF_DSV41_BRANCHES: the side stream exists before any capture
      if (f.branches == null) f.branches = try @import("branches.zig").install(f.gpa, f, rank);
      // TF_DSV41_PF_OVERLAP: the pieces' exchanges go on the branches' side stream (one peer: TP=2)
-@@ -98,6 +100,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+@@ -99,6 +101,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
      log.info("KV norm/store fusion: {s}", .{if (f.opts.kv_norm_store) "on" else "off"});
      log.info("router grouping/rotation fusion: {s}", .{if (f.opts.router_group_rot) "on" else "off"});
      if (f.opts.index_bound) log.info("index bound: decode index scores stop at each row's own keys (_scores_b)", .{});
@@ -552,7 +590,7 @@ index a1a64f49227b1dd81534c7e9185fca01c1822f01..91648189f6e24436bcb0fec688c54f11
      if (f.opts.idx_split != .off) log.info("index split: prefill selections split by rows over the two ranks ({t}: {s}), int32 rows gathered", .{ f.opts.idx_split, if (f.opts.idx_split == .auto) "rows x keys past 4,096 x 65,536" else "every segment of 256 rows or more" });
      if (f.opts.stream_rb == 1) log.info("stream top-k: _stream_pf (the next tile's key loads issued ahead)", .{});
 diff --git a/zig/src/families/deepseek_v41/serve_knobs_test.zig b/zig/src/families/deepseek_v41/serve_knobs_test.zig
-index 4ef89bdd955ce5315a86d4c7f57e89395990215e..10d833ad138a3dbb49da635d79735b062c174c3a 100644
+index 902d98b9b6..82ec965d8c 100644
 --- a/zig/src/families/deepseek_v41/serve_knobs_test.zig
 +++ b/zig/src/families/deepseek_v41/serve_knobs_test.zig
 @@ -17,6 +17,7 @@ test {
@@ -563,3 +601,47 @@ index 4ef89bdd955ce5315a86d4c7f57e89395990215e..10d833ad138a3dbb49da635d79735b06
  }
  
  const Fake = struct {
+diff --git a/zig/src/platform/environment_dsv41_folds_valid.zig b/zig/src/platform/environment_dsv41_folds_valid.zig
+new file mode 100644
+index 0000000000..d9f0a40902
+--- /dev/null
++++ b/zig/src/platform/environment_dsv41_folds_valid.zig
+@@ -0,0 +1,13 @@
++//! Valid cases for DeepSeek V4.1's same-bits launch folds, split from environment_valid_cases.zig's 600-line cap.
++pub fn cases(comptime Case: type) @TypeOf(Cases(Case).all) {
++    return Cases(Case).all;
++}
++
++fn Cases(comptime Case: type) type {
++    return struct {
++        const all = [_]Case{
++            .{ .name = "TF_DSV41_IDX_IOTA", .raw = "0", .n = 0 },
++            .{ .name = "TF_DSV41_IDX_IOTA", .raw = " 1 ", .n = 1 },
++        };
++    };
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 2c6348d0ea..8a16a499f2 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -41,6 +41,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_KV_SPLIT_EARLY", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SPLIT_HISTORY", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_IDX_SPLIT", .scope = .dsv41, .kind = .word, .trim = " \t", .ignore_case = true, .words = &.{ "0", "off", "auto", "1", "on" }, .forms = "0, off, auto, 1 or on, in any case (unset or blank: off)" },
++    .{ .name = "TF_DSV41_IDX_IOTA", .scope = .dsv41, .kind = .flag, .trim = " ", .blank_default = false, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PREFILL_ADAPT", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_R1", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PREFETCH_AHEAD", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index ffa53e5937..a9dfd1a969 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -579,7 +579,7 @@ pub const valid = [_]Case{
+     .{ .name = "TF_IMPRINT_MIN_TURNS", .raw = "0", .n = 0 },
+     .{ .name = "TF_IMPRINT_MIN_TURNS", .raw = "4", .n = 4 },
+     .{ .name = "TF_IMPRINT_MIN_TURNS", .raw = "4294967295", .n = std.math.maxInt(u32) },
+-} ++ @import("environment_exl3_small_m_valid.zig").cases(Case) ++ @import("environment_load_direct.zig").cases(Case) ++ @import("environment_inkling2_valid.zig").cases(Case) ++ @import("environment_glm_kv_valid.zig").cases(Case) ++ @import("environment_copy_cap_valid.zig").cases(Case) ++ @import("environment_qwen4_exl3_valid.zig").cases(Case) ++ @import("environment_switch_valid.zig").cases(Case) ++ @import("environment_lilicorr_valid.zig").cases(Case) ++ @import("environment_xpu_valid.zig").cases(Case) ++ @import("environment_xpu_ctrl_valid.zig").cases(Case) ++ @import("environment_vulkan_valid.zig").cases(Case) ++ @import("environment_cuda_volta_valid.zig").cases(Case) ++ @import("environment_qwen3_one_row_valid.zig").cases(Case) ++ @import("environment_qwen4_fast_valid.zig").cases(Case) ++ @import("environment_dense_rows_valid.zig").cases(Case) ++ @import("environment_stage_valid.zig").cases(Case) ++ @import("environment_qwen27_bytes_valid.zig").cases(Case) ++ @import("environment_cpu_valid.zig").cases(Case) ++ @import("environment_xpu_q4fast_valid.zig").cases(Case) ++ @import("environment_xpu_prefill_valid.zig").cases(Case) ++ @import("environment_recall_valid.zig").cases(Case) ++ @import("environment_remote.zig").validCases(Case) ++ @import("environment_bf16_matvec_valid.zig").cases(Case) ++ @import("environment_inkling2_serial_valid.zig").cases(Case) ++ @import("environment_dsv41_csa2_valid.zig").cases(Case) ++ @import("environment_exl3_fast_valid.zig").cases(Case) ++ @import("environment_qwen4_lazy.zig").cases(Case) ++ @import("environment_qmmf_exact_valid.zig").cases(Case) ++ @import("environment_step5_valid.zig").cases(Case) ++ @import("environment_glm_mtp_chain_valid.zig").cases(Case) ++ @import("environment_qwen27_twins_valid.zig").cases(Case) ++ @import("environment_glm_boundary_valid.zig").cases(Case) ++ @import("environment_round_valid.zig").cases(Case) ++ @import("environment_loop_valid.zig").cases(Case) ++ @import("environment_xpu_df2_valid.zig").cases(Case) ++ @import("environment_nvfp4_prefill_valid.zig").cases(Case) ++ @import("environment_qmmf_sk1_valid.zig").cases(Case) ++ @import("environment_xpu_tp_spin_valid.zig").cases(Case) ++ @import("environment_ernie5_5_valid.zig").cases(Case) ++ @import("environment_pair_valid.zig").cases(Case) ++ @import("environment_prefill_between_valid.zig").cases(Case) ++ @import("environment_adaptive.zig").cases(Case) ++ @import("environment_hip_exl3_valid.zig").cases(Case) ++ @import("environment_draft_vocab_valid.zig").cases(Case) ++ @import("environment_qwen35_tail_valid.zig").cases(Case) ++ @import("environment_qwen35_anchor_valid.zig").cases(Case) ++ @import("environment_path_b_valid.zig").cases(Case) ++ @import("environment_dsv41_idx_split_valid.zig").cases(Case);
++} ++ @import("environment_exl3_small_m_valid.zig").cases(Case) ++ @import("environment_load_direct.zig").cases(Case) ++ @import("environment_inkling2_valid.zig").cases(Case) ++ @import("environment_glm_kv_valid.zig").cases(Case) ++ @import("environment_copy_cap_valid.zig").cases(Case) ++ @import("environment_qwen4_exl3_valid.zig").cases(Case) ++ @import("environment_switch_valid.zig").cases(Case) ++ @import("environment_lilicorr_valid.zig").cases(Case) ++ @import("environment_xpu_valid.zig").cases(Case) ++ @import("environment_xpu_ctrl_valid.zig").cases(Case) ++ @import("environment_vulkan_valid.zig").cases(Case) ++ @import("environment_cuda_volta_valid.zig").cases(Case) ++ @import("environment_qwen3_one_row_valid.zig").cases(Case) ++ @import("environment_qwen4_fast_valid.zig").cases(Case) ++ @import("environment_dense_rows_valid.zig").cases(Case) ++ @import("environment_stage_valid.zig").cases(Case) ++ @import("environment_qwen27_bytes_valid.zig").cases(Case) ++ @import("environment_cpu_valid.zig").cases(Case) ++ @import("environment_xpu_q4fast_valid.zig").cases(Case) ++ @import("environment_xpu_prefill_valid.zig").cases(Case) ++ @import("environment_recall_valid.zig").cases(Case) ++ @import("environment_remote.zig").validCases(Case) ++ @import("environment_bf16_matvec_valid.zig").cases(Case) ++ @import("environment_inkling2_serial_valid.zig").cases(Case) ++ @import("environment_dsv41_csa2_valid.zig").cases(Case) ++ @import("environment_exl3_fast_valid.zig").cases(Case) ++ @import("environment_qwen4_lazy.zig").cases(Case) ++ @import("environment_qmmf_exact_valid.zig").cases(Case) ++ @import("environment_step5_valid.zig").cases(Case) ++ @import("environment_glm_mtp_chain_valid.zig").cases(Case) ++ @import("environment_qwen27_twins_valid.zig").cases(Case) ++ @import("environment_glm_boundary_valid.zig").cases(Case) ++ @import("environment_round_valid.zig").cases(Case) ++ @import("environment_loop_valid.zig").cases(Case) ++ @import("environment_xpu_df2_valid.zig").cases(Case) ++ @import("environment_nvfp4_prefill_valid.zig").cases(Case) ++ @import("environment_qmmf_sk1_valid.zig").cases(Case) ++ @import("environment_xpu_tp_spin_valid.zig").cases(Case) ++ @import("environment_ernie5_5_valid.zig").cases(Case) ++ @import("environment_pair_valid.zig").cases(Case) ++ @import("environment_prefill_between_valid.zig").cases(Case) ++ @import("environment_adaptive.zig").cases(Case) ++ @import("environment_hip_exl3_valid.zig").cases(Case) ++ @import("environment_draft_vocab_valid.zig").cases(Case) ++ @import("environment_qwen35_tail_valid.zig").cases(Case) ++ @import("environment_qwen35_anchor_valid.zig").cases(Case) ++ @import("environment_path_b_valid.zig").cases(Case) ++ @import("environment_dsv41_idx_split_valid.zig").cases(Case) ++ @import("environment_dsv41_folds_valid.zig").cases(Case);
+ 
+ /// Flash Next defaults by backend and applegpu_gN generation; registered 0/1 values override every case.
+ pub const gx_shared_defaults = [_]struct { backend: []const u8, generation: u32 = 0, enabled: bool }{

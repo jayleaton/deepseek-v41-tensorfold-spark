@@ -1,19 +1,9 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Anothers <14343424+Anothers@users.noreply.github.com>
-Date: Sun, 22 Nov 2026 02:00:00 +0800
-Subject: [PATCH 92/92] sm121: tune EXL3 v3 x3gm defaults and skip idle RoCE CQ
- polling
+From 0bb63262b82700be31e7b74828e057d934f2bdd4 Mon Sep 17 00:00:00 2001
+From: JJ Eaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 03:37:36 +0700
+Subject: [PATCH 2/9] cuda(dsv41): tune sm_121 x3gm v3 defaults and skip idle
+ RoCE CQ polling
 
-Update x3gm's v3_default tuple to .{ .gu = .{ 5, 3 }, .dn = 9 } so
-TF_DSV41_GM_V3=1 selects the 16-warp KS=4 LEAN gate/up instances on GB10
-(sm_121) instead of the slower 8-warp MTL=2 tiles. Guard Roce.proxyLoop's
-periodic idle wire.reap() on !r.linkIdle() so it skips ibv_poll_cq calls
-when no WQEs are posted (keeping idle_spins at 20_000_000 and the idle
-sleep at 20 us).
-
-Adds host tests for v3_default shape selection in exl3_block_exl3.zig and
-atomic idle-poll tracking (Fake.polls + Roce.idle_skips) in
-roce_inflight_test.zig.
 ---
  zig/src/cuda/exl3_block_exl3.zig             |  9 ++++
  zig/src/cuda/exl3_block_x3gm.zig             |  2 +-
@@ -24,10 +14,10 @@ roce_inflight_test.zig.
  6 files changed, 69 insertions(+), 8 deletions(-)
 
 diff --git a/zig/src/cuda/exl3_block_exl3.zig b/zig/src/cuda/exl3_block_exl3.zig
-index bd1ee6f18..eb700f0ff 100644
+index d2bf09f6e9..99f091057a 100644
 --- a/zig/src/cuda/exl3_block_exl3.zig
 +++ b/zig/src/cuda/exl3_block_exl3.zig
-@@ -522,6 +522,15 @@ test "x3gm shapes, fits and tuning as the reference tuner" {
+@@ -534,6 +534,15 @@ test "x3gm shapes, fits and tuning as the reference tuner" {
      try std.testing.expectEqual([2]usize{ 3, 2 }, gmTuned(&tune_default, null, null, 4096, 6, 384, true, 6, 6));
      try std.testing.expectEqual([2]usize{ 2, 2 }, gmTuned(&tune_default, null, null, 4096, 6, 384, false, 6, 6));
      try std.testing.expectEqual([2]usize{ 5, 4 }, gmTuned(&tune_default, 5, 4, 4096, 6, 384, false, 6, 6));
@@ -44,7 +34,7 @@ index bd1ee6f18..eb700f0ff 100644
  
  test "x3ld_epi checks" {
 diff --git a/zig/src/cuda/exl3_block_x3gm.zig b/zig/src/cuda/exl3_block_x3gm.zig
-index 6b3cb6a72..59f129358 100644
+index 6b3cb6a72e..59f1293582 100644
 --- a/zig/src/cuda/exl3_block_x3gm.zig
 +++ b/zig/src/cuda/exl3_block_x3gm.zig
 @@ -97,7 +97,7 @@ pub fn gmV3() !bool {
@@ -57,7 +47,7 @@ index 6b3cb6a72..59f129358 100644
  /// x3gm.tuned2: (gate/up cfg, down cfg) of a v2 block: forced ids where built, else 0 / 1 by rotated inputs; down 0.
  pub fn gmTuned2(force_gu: ?usize, force_dn: ?usize, shx: bool) [2]usize {
 diff --git a/zig/src/fabric/tp/roce.zig b/zig/src/fabric/tp/roce.zig
-index 6f0821d6d..7d611da4b 100644
+index 6f0821d6d8..7d611da4b7 100644
 --- a/zig/src/fabric/tp/roce.zig
 +++ b/zig/src/fabric/tp/roce.zig
 @@ -138,6 +138,7 @@ pub const Roce = struct {
@@ -93,7 +83,7 @@ index 6f0821d6d..7d611da4b 100644
                  continue;
              }
 diff --git a/zig/src/fabric/tp/roce_fake.zig b/zig/src/fabric/tp/roce_fake.zig
-index c316448ef..9a338e162 100644
+index c316448ef8..9a338e1625 100644
 --- a/zig/src/fabric/tp/roce_fake.zig
 +++ b/zig/src/fabric/tp/roce_fake.zig
 @@ -13,7 +13,7 @@ pub const Fake = struct {
@@ -126,7 +116,7 @@ index c316448ef..9a338e162 100644
          head[q] = (head[q] + 1) % 512;
          len[q] -= 1;
 diff --git a/zig/src/fabric/tp/roce_inflight_test.zig b/zig/src/fabric/tp/roce_inflight_test.zig
-index f28c18323..8684bde1d 100644
+index f28c183235..8684bde1db 100644
 --- a/zig/src/fabric/tp/roce_inflight_test.zig
 +++ b/zig/src/fabric/tp/roce_inflight_test.zig
 @@ -120,3 +120,48 @@ test "the THP enabled file names the mode in force, and only never means no huge
@@ -179,7 +169,7 @@ index f28c18323..8684bde1d 100644
 +    try std.testing.expectEqual(settled, Fake.polls.load(.acquire));
 +}
 diff --git a/zig/src/fabric/tp/roce_legacy_posts_test.zig b/zig/src/fabric/tp/roce_legacy_posts_test.zig
-index 0173aae35..fcd36260b 100644
+index 0173aae35a..fcd36260b8 100644
 --- a/zig/src/fabric/tp/roce_legacy_posts_test.zig
 +++ b/zig/src/fabric/tp/roce_legacy_posts_test.zig
 @@ -59,6 +59,6 @@ test "legacy world two exact ordered WR chains and completion pressure on one an
@@ -190,6 +180,3 @@ index 0173aae35..fcd36260b 100644
 +        try std.testing.expect(fake.Fake.polls.load(.acquire) > 0);
      }
  }
--- 
-2.43.0
-

@@ -1,0 +1,34 @@
+From 81bec913c5844a2fe6ce74b844c811112d202705 Mon Sep 17 00:00:00 2001
+From: JJ Eaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 03:37:37 +0700
+Subject: [PATCH 4/9] cuda(dsv41): load pfdense EXL3 trellis weights under L2
+ evict_first
+
+---
+ zig/kernels/cuda/exl3_block/pfdense.cuh | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/pfdense.cuh b/zig/kernels/cuda/exl3_block/pfdense.cuh
+index d97750a177..94202bb1a4 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense.cuh
+@@ -13,6 +13,7 @@
+ #include "../exl3_decode.cuh"
+ #include "pfdense_args.h"
+ #include "common/cp_async.cuh"
++#include "common/l2_policy.cuh"
+ #include "common/qmm_frag.cuh"
+ 
+ namespace dsv41_pfd {
+@@ -221,9 +222,10 @@ __global__ void __launch_bounds__(C::THREADS, (Lay<K2, LANES, C>::MINB)) pfd_ker
+     // stage s's words (KS k steps x 8 tiles, as stored) into ring slot `slot`
+     auto load_w = [&](int s, int slot) {
+         uint32_t* W = reinterpret_cast<uint32_t*>(smem + slot * L::STAGE + L::A_BYTES);
++        const uint64_t w_pol = tf_common::l2_evict_first_policy();  // words read once: evict first, xh stays
+         for (int i = threadIdx.x; i < KS * 8 * K2; i += C::THREADS) {
+             const int kk = i / (8 * K2), q = i % (8 * K2);
+-            cp_async16(W + kk * 8 * TW + q * 4, Tb + (size_t)(s * KS + kk) * a.stride_k + q * 4, true);
++            tf_common::cp16_l2(W + kk * 8 * TW + q * 4, Tb + (size_t)(s * KS + kk) * a.stride_k + q * 4, true, w_pol);
+         }
+     };
+     auto words_of = [&](int slot) {
