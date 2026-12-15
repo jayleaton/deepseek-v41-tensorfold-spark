@@ -1,0 +1,1256 @@
+From e5d7b907aeac93ff60c9800d7c6aa650130b18ba Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 22:15:23 +0700
+Subject: [PATCH] dsv41: add CUDA image_url vision bridge and sidecar client
+
+Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks patch 0074
+(Apache-2.0, commit f0e2a372bf9687d762f57b947834fbf6ce3ebeba), scoped to
+image_url only (no video expansion) with zero CUDA kernel (.cu/.cuh) or
+HTTP server edits.
+
+Changes relative to upstream patch 0074:
+- vision_cuda.zig: implement hooks.Vision (fill, checkWindow, keep, split)
+  with stream-ordered coalesced cuMemcpyDtoDAsync_v2 and cuMemsetD32Async
+  (zero new kernels, zero global mutable state); size Slots to
+  iface.max_slots (32); load replicated layers.<L>.ffn.gate.bias_vl
+  before buffer planning via bootImages; synchronize stream before freeing
+  Rows device buffers.
+- vision_sidecar.zig: TCP client with IPv4/localhost parsing, pre-load
+  checkOpen refusal for --vision without TF_DSV41_VISION_ADDR or malformed
+  addresses, image_token_id read from config.json (default 129264),
+  MSG_NOSIGNAL, EINTR retry, 30s/60s socket timeouts, and strict cap/row
+  validation.
+- target.zig, request_admission.zig, lane_rounds.zig, sched_host.zig,
+  piece_handoff.zig: wire .images across whole-prompt prefill and full
+  piece-prefill (begin/piece/pieces/finish/tail/replays), bypass session
+  prefix restore and save for image prompts while reserving KV pool quota,
+  and release GPU vision row buffers immediately after prefill while
+  preserving had_image until slot release.
+- forward_prefill.zig: clear image_rows to 0 before block_prefill.planRuns
+  so concurrent multi-segment text prefill roles (e.g. w.mpos64) remain
+  planned when TF_DSV41_BIAS_VL=1 (emitMulti rejects image_rows != 0).
+- environment_dsv41_rules.zig, env_validate_test.zig, device_host_test.zig,
+  multi_test.zig: register TF_DSV41_VISION_ADDR, TF_DSV41_VISION_MAX_IMAGES,
+  and TF_DSV41_VISION_MAX_ROWS and add host regression tests.
+---
+ zig/src/core/lane_rounds.zig                  |   4 +-
+ zig/src/families/deepseek_v41/cuda_model.zig  |   2 +
+ .../deepseek_v41/device_host_test.zig         |  20 ++
+ .../families/deepseek_v41/engine_hooks.zig    |   1 +
+ .../deepseek_v41/env_validate_test.zig        |   7 +-
+ .../families/deepseek_v41/forward_prefill.zig |   4 +-
+ zig/src/families/deepseek_v41/multi_test.zig  |  10 +
+ .../families/deepseek_v41/piece_handoff.zig   |  12 +
+ .../deepseek_v41/request_admission.zig        |  24 ++
+ zig/src/families/deepseek_v41/sched_host.zig  |   1 +
+ .../families/deepseek_v41/serve_engine.zig    |  16 +-
+ zig/src/families/deepseek_v41/target.zig      | 102 +++---
+ zig/src/families/deepseek_v41/vision_cuda.zig | 327 ++++++++++++++++++
+ .../families/deepseek_v41/vision_sidecar.zig  | 318 +++++++++++++++++
+ zig/src/platform/environment_dsv41_rules.zig  |   3 +
+ 15 files changed, 794 insertions(+), 57 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/vision_cuda.zig
+ create mode 100644 zig/src/families/deepseek_v41/vision_sidecar.zig
+
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index cbfba02f39..b75723d16e 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -33,7 +33,7 @@ pub const Rounds = struct {
+     pub const Wait = @import("wait_reason.zig").Wait;
+     pub const Verdict = union(enum) { admit, wait: Wait, skip: Wait, refuse };
+     pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
+-    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64 };
++    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64, has_images: bool = false };
+ 
+     pub const VTable = struct {
+         /// An admission pass starts (a lane is free and requests wait).
+@@ -80,7 +80,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+         while (i < h.queued.items.len and free > 0 and !pressure.holds(h)) {
+             const job = h.queued.items[i];
+             var why: []const u8 = "";
+-            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
++            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted), .has_images = job.request.images.len > 0 }, &why);
+             switch (v) {
+                 .admit => {
+                     if (h.admitted.append(h.gpa, job)) |_| {} else |_| break;
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index dacdb7921e..58b40e39e7 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -329,6 +329,7 @@ pub const Model = struct {
+             m.f.opts.rope_rows = c + 2048;
+         }
+         try @import("serve_knobs_apply.zig").apply(&m.f, a, io, m.tcfg.rank);
++        try @import("vision_cuda.zig").bootImages(gpa, io, &m.f, &m.pack, &m.driver, &m.weights);
+         try @import("cuda_format.zig").checkKnobs(&m.cfg, m.f.opts, (try l2pf_mod.settings(m.f.opts)).mode != .off, try ex_stacks.enabled(), try forms_inplace.enabled());
+         m.slots = try slots_mod.countFromEnv();
+         const pool_opts = try kvs.optionsFromEnv(@intCast(m.f.opts.limit), world);
+@@ -514,6 +515,7 @@ pub const Model = struct {
+             p.close(m.io);
+         }
+         if (m.slot_pass) |x| x.deinit();
++        m.gt.vision.deinitAll(&m.f);
+         if (m.rows) |b| b.deinit();
+         if (m.slot_set) |ss| ss.deinit();
+         if (m.pass) |p| p.deinit();
+diff --git a/zig/src/families/deepseek_v41/device_host_test.zig b/zig/src/families/deepseek_v41/device_host_test.zig
+index da6b0b15c3..c8e5bca131 100644
+--- a/zig/src/families/deepseek_v41/device_host_test.zig
++++ b/zig/src/families/deepseek_v41/device_host_test.zig
+@@ -23,6 +23,8 @@ test {
+     _ = @import("kx_early_test.zig");
+     _ = @import("kv_mirror_test.zig");
+     _ = @import("grammar_gpu_test.zig");
++    _ = @import("vision_cuda.zig");
++    _ = @import("vision_sidecar.zig");
+ }
+ 
+ test {
+@@ -68,6 +70,24 @@ test "slide admission: DeepSeek refuses before assets or checkpoint access" {
+     try std.testing.expectEqualStrings("--slide: deepseek_v41 checkpoints do not learn on CUDA yet", why);
+ }
+ 
++test "vision admission: DeepSeek refuses --vision without TF_DSV41_VISION_ADDR and malformed addresses" {
++    const env = @import("sys").env;
++    _ = env.setenv("TF_EXPERIMENTAL", "deepseek", 1);
++    defer _ = env.unsetenv("TF_EXPERIMENTAL");
++    _ = env.unsetenv("TF_DSV41_VISION_ADDR");
++    defer _ = env.unsetenv("TF_DSV41_VISION_ADDR");
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    var why: []const u8 = "";
++    const no_addr = try @import("serve_engine.zig").open(arena.allocator(), std.testing.allocator, std.testing.io, .{ .dir = "missing", .model_type = "deepseek_v41", .vision = .{} }, &why);
++    try std.testing.expect(no_addr == null);
++    try std.testing.expectEqualStrings("--vision on deepseek_v41 CUDA requires TF_DSV41_VISION_ADDR=<host:port>", why);
++    _ = env.setenv("TF_DSV41_VISION_ADDR", "not-an-addr", 1);
++    const bad = try @import("serve_engine.zig").open(arena.allocator(), std.testing.allocator, std.testing.io, .{ .dir = "missing", .model_type = "deepseek_v41" }, &why);
++    try std.testing.expect(bad == null);
++    try std.testing.expectEqualStrings("invalid TF_DSV41_VISION_ADDR=not-an-addr; expected IPv4 or localhost host:port", why);
++}
++
+ test {
+     _ = @import("env_startup_test.zig");
+     _ = @import("carveout_kv_test.zig");
+diff --git a/zig/src/families/deepseek_v41/engine_hooks.zig b/zig/src/families/deepseek_v41/engine_hooks.zig
+index 455e339468..2f30a470a9 100644
+--- a/zig/src/families/deepseek_v41/engine_hooks.zig
++++ b/zig/src/families/deepseek_v41/engine_hooks.zig
+@@ -19,6 +19,7 @@ pub fn open(f: *Forward) !void {
+         .gate = &@import("engram_gate_fwd.zig").table,
+         .round_graph = &round_graph_table,
+         .greedy = &greedy_table,
++        .vision = &@import("vision_cuda.zig").hooks_table,
+         .branches = &@import("branches.zig").hooks_table,
+     });
+     try @import("forward_prefill.zig").attach(f);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 38e476232f..3c874cec6b 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 101, 53, 34, 53 }, counts);
++    try t.expectEqual([4]usize{ 101, 55, 34, 54 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -160,6 +160,11 @@ test "DeepSeek strict env: every numeric refusal is named, not defaulted or clam
+     for ([_][]const u8{ "2", "true", "on", "yes" }) |raw| try check("TF_DSV41_PREDICTION", raw, false);
+     for ([_][]const u8{ "0", "65536", "262144" }) |raw| try check("TF_DSV41_PREDICTION_MAX", raw, true);
+     for ([_][]const u8{ "262145", "-1", "1.5" }) |raw| try check("TF_DSV41_PREDICTION_MAX", raw, false);
++    for ([_][]const u8{ "127.0.0.1:18950", "localhost:9000" }) |raw| try check("TF_DSV41_VISION_ADDR", raw, true);
++    for ([_][]const u8{ "1", "50", "100" }) |raw| try check("TF_DSV41_VISION_MAX_IMAGES", raw, true);
++    for ([_][]const u8{ "0", "101", "-1" }) |raw| try check("TF_DSV41_VISION_MAX_IMAGES", raw, false);
++    for ([_][]const u8{ "4", "40000", "110000" }) |raw| try check("TF_DSV41_VISION_MAX_ROWS", raw, true);
++    for ([_][]const u8{ "3", "110001", "-1" }) |raw| try check("TF_DSV41_VISION_MAX_ROWS", raw, false);
+ }
+ 
+ test "DeepSeek strict env: layer ranges, row buckets, image, index split and rot fold modes refuse ignored tails" {
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index 9ae0c6afe0..1de3ab5dc1 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -171,7 +171,9 @@ pub fn planPrograms(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u3
+     var ra = std.heap.ArenaAllocator.init(f.gpa);
+     defer ra.deinit();
+     const replay = state(f).mode == .replay;
+-    const runs = try block_prefill.planRuns(ra.allocator(), f.cfg, f.widths, image_opts.planOptions(f), if (replay) try encoderLayers(f, layers) else layers, if (replay) try decoderLayers(f, layers) else null, rows, if (replay) .encoder else .whole);
++    var runs_o = image_opts.planOptions(f);
++    runs_o.image_rows = 0; // emitMulti rejects split-MoE image_rows != 0, while text runs still execute with image_rows = 0
++    const runs = try block_prefill.planRuns(ra.allocator(), f.cfg, f.widths, runs_o, if (replay) try encoderLayers(f, layers) else layers, if (replay) try decoderLayers(f, layers) else null, rows, if (replay) .encoder else .whole);
+     for (runs.items) |cs| try p.add(cs);
+     try @import("index_scratch.zig").plan(p, rows, image_opts.planOptions(f), f.cfg, "");
+ }
+diff --git a/zig/src/families/deepseek_v41/multi_test.zig b/zig/src/families/deepseek_v41/multi_test.zig
+index cb5ce9df35..53977d9f11 100644
+--- a/zig/src/families/deepseek_v41/multi_test.zig
++++ b/zig/src/families/deepseek_v41/multi_test.zig
+@@ -255,6 +255,16 @@ test "every role a run reads is in the buffer plan, at its run's rows (forward_p
+             }
+         }
+     }
++    // regression: planPrograms must keep multi-segment roles when image_rows = -1 (TF_DSV41_BIAS_VL=1)
++    {
++        var runs_o = @import("image_opts.zig").planWith(o, true, true);
++        try testing.expectEqual(@as(i64, -1), runs_o.image_rows);
++        try testing.expectEqual(@as(usize, 0), (try bp.planRuns(a, &cfg, &w, runs_o, l.enc, l.dec, rows, .encoder)).items.len);
++        runs_o.image_rows = 0;
++        var vplan: buffers.Plan = .{ .a = a };
++        for ((try bp.planRuns(a, &cfg, &w, runs_o, l.enc, l.dec, rows, .encoder)).items) |cs| try vplan.add(cs);
++        try testing.expect(vplan.sizes.get("w.mpos64") != null);
++    }
+ }
+ 
+ /// The first Triton tensor argument in `cs` not 16-byte aligned from its role's base, or null (Triton specializes).
+diff --git a/zig/src/families/deepseek_v41/piece_handoff.zig b/zig/src/families/deepseek_v41/piece_handoff.zig
+index 4b378f8aff..ae73d0d4c3 100644
+--- a/zig/src/families/deepseek_v41/piece_handoff.zig
++++ b/zig/src/families/deepseek_v41/piece_handoff.zig
+@@ -1,4 +1,16 @@
+ //! Prompt-piece completion shared by the target and its host ordering control.
++pub fn End(comptime Target: type) type {
++    return struct {
++        target: *Target,
++        slot: u32,
++        pub fn snapshot(e: @This()) !void {
++            if (e.target.sessions) |ss| _ = try ss.savePrompt();
++        }
++        pub fn handoff(e: @This()) !void {
++            try e.target.handTaps(e.slot);
++        }
++    };
++}
+ pub fn finish(end: anytype, full: bool, save: bool) !void {
+     if (full) try end.handoff();
+     if (save) try end.snapshot();
+diff --git a/zig/src/families/deepseek_v41/request_admission.zig b/zig/src/families/deepseek_v41/request_admission.zig
+index d47832151e..7713a68a11 100644
+--- a/zig/src/families/deepseek_v41/request_admission.zig
++++ b/zig/src/families/deepseek_v41/request_admission.zig
+@@ -14,6 +14,30 @@ pub fn resumeRequest(s: anytype, prompt: []const u32, max_new: u64) !Resumed {
+     return r;
+ }
+ 
++/// Reserve pool pages for an empty slot without resuming a saved prefix (used for image prompts).
++pub fn reserveFresh(s: anytype, prompt: []const u32, max_new: u64) !Resumed {
++    return apply(s, prompt, max_new, @as(?@import("kv").sessions.store.Hit, null));
++}
++
++/// Begin-time session admission: uses planned entry when present, skipping cache restore for image prompts.
++pub fn beginSession(s: anytype, planned: anytype, prompt: []const u32, max_new: u64, has_images: bool) !Resumed {
++    if (has_images) {
++        if (planned) |a| {
++            const r = try s.resumePlanned(prompt, a.need, null, a.spills, a.miss);
++            return .{ .at = r.at, .damaged = r.damaged, .miss = r.miss };
++        }
++        return reserveFresh(s, prompt, max_new);
++    }
++    if (planned) |a| {
++        const r = try s.resumePlanned(prompt, a.need, a.hit, a.spills, a.miss);
++        if (r.damaged) try afterMiss(s, prompt, max_new);
++        return .{ .at = r.at, .damaged = r.damaged, .miss = r.miss };
++    }
++    const before = s.stats.damaged;
++    const r = try resumeRequest(s, prompt, max_new);
++    return .{ .at = r.at, .damaged = s.stats.damaged != before, .miss = r.miss };
++}
++
+ /// Called after an agreed restore miss, also by the round planner's pre-planned admission path.
+ pub fn afterMiss(s: anytype, prompt: []const u32, max_new: u64) !void {
+     if (s.kx.slot.len != 0) return error.SlotNotEmpty;
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index a4bea8f82d..98c428f5ca 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -147,6 +147,7 @@ pub const SchedHost = struct {
+     fn lookFn(ctx: *anyopaque, key: usize) anyerror!sched.Store.Look {
+         const h = self(ctx);
+         std.debug.assert(key == h.cur.key);
++        if (h.cur.has_images) return .{ .hit = null, .miss = .{} };
+         const ss = h.gt.sessions.?;
+         const x = try ss.find(h.cur.prompt);
+         return .{ .hit = if (x) |y| .{ .id = y.id, .pos = y.pos, .ram = y.ram } else null, .miss = ss.store.last };
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index ba10385bca..63dbf3a7db 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -67,11 +67,15 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
+         problem.* = try std.fmt.allocPrint(a, "this build serves deepseek_v41 checkpoints only, not {s}", .{o.model_type});
+         return null;
+     }
++    if (try @import("vision_sidecar.zig").Sidecar.checkOpen(a, o.vision)) |why| {
++        problem.* = why;
++        return null;
++    }
+     const assets = startupEnv("TF_DSV41_ASSETS") orelse {
+         problem.* = model.asset_names.unset;
+         return null;
+     };
+-    const s = Served.open(gpa, io, o.dir, assets, o.drafts, o.context, o.prompt_cache_gib) catch |e| {
++    const s = Served.openBound(gpa, io, o.dir, assets, o.drafts, o.context, o.prompt_cache_gib, null, o.vision) catch |e| {
+         problem.* = try std.fmt.allocPrint(a, "the DeepSeek-V4.1 CUDA engine cannot load {s} ({s})", .{ o.dir, @errorName(e) });
+         return null;
+     };
+@@ -99,13 +103,15 @@ pub const Served = struct {
+     sched: ?*sched_host.SchedHost = null,
+     /// TF_DSV41_LOOKUP_PLAN=1 (draft/lookup.zig): priced lookup drafts for each request's copies
+     lookup: ?*lookup.Planner = null,
++    /// TF_DSV41_VISION_ADDR (vision_sidecar.zig): optional vision encoder sidecar client
++    vision_sc: ?*@import("vision_sidecar.zig").Sidecar = null,
+ 
+     /// Rank 0's engine over a loaded model (`drafts`: DSpark's pass, else serial windows through the same lanes).
+     pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, assets: []const u8, drafts: bool, context: ?i64, prompt_cache_gib: ?f64) !*Served {
+-        return openBound(gpa, io, dir, assets, drafts, context, prompt_cache_gib, null);
++        return openBound(gpa, io, dir, assets, drafts, context, prompt_cache_gib, null, null);
+     }
+ 
+-    pub fn openBound(gpa: Allocator, io: std.Io, dir: []const u8, assets: []const u8, drafts: bool, context: ?i64, prompt_cache_gib: ?f64, bound: ?*const @import("core").checkpoint_identity.Bound) !*Served {
++    pub fn openBound(gpa: Allocator, io: std.Io, dir: []const u8, assets: []const u8, drafts: bool, context: ?i64, prompt_cache_gib: ?f64, bound: ?*const @import("core").checkpoint_identity.Bound, vision_open: ?api.VisionOpen) !*Served {
+         const m = try model.Model.open(gpa, io, dir, assets, .{ .drafts = drafts, .own_prefill = (try model.ownPrefillEnv()), .layers = try model.layersEnv(gpa), .prompt_cache_gib = prompt_cache_gib, .bound = bound });
+         errdefer m.close();
+         if (m.rank() != 0) return error.NotRankZero; // the other ranks run `tf-dsv41 follow`
+@@ -169,6 +175,9 @@ pub const Served = struct {
+         s.host = api.LaneHost.init(gpa, io, &s.core, hostInfo(.{ .benchmark_ranks = m.session.nccl.size, .benchmark_group = m.benchmark_group, .draft_kv = if (m.pass != null) .{ .bytes = @as(u64, @intCast(@import("dspark_emit.zig").ringRows(m.f.cfg))) * m.f.cfg.mtp_layers * (576 + 8), .dtype = .fp8_bf16 } else null, .lanes = m.slots, .context_window = window, .prefill_step = m.gt.prefill_rows, .structures = m.grammar != null, .sessions = m.sessions != null }));
+         publishLogprobs(&s.host.info_, tgt);
+         s.host.info_.draft_sources = draftSources(m.pass != null, s.cfg.max_copy > 0);
++        s.vision_sc = try @import("vision_sidecar.zig").Sidecar.openFromEnv(gpa, io, dir, vision_open, m.f.cfg.hidden, m.f.images, m.f.image_bias);
++        errdefer if (s.vision_sc) |sc| gpa.destroy(sc);
++        if (s.vision_sc) |sc| s.host.info_.vision = sc.offer();
+         // the lanes run on LaneHost's thread: the model's CUDA context must be current there
+         s.host.on_thread = .{ .ctx = m, .run = bindContext };
+         // /metrics' device memory: bytes this rank holds in cuda.DeviceBuffers (weights, KV pool, staging), peak
+@@ -291,6 +300,7 @@ pub const Served = struct {
+         const gpa = s.gpa;
+         s.host.stop();
+         if (s.lookup) |pl| gpa.destroy(pl);
++        if (s.vision_sc) |sc| gpa.destroy(sc);
+         if (s.sched) |sh| {
+             s.m.gt.settleReleases();
+             sh.deinit();
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 384c39d062..ffb7b4c069 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -14,6 +14,7 @@ const ced = @import("ced.zig");
+ const pf = @import("forward_prefill.zig");
+ const gg = @import("grammar_gpu.zig");
+ const lp = @import("logprob_gpu.zig");
++const vc = @import("vision_cuda.zig");
+ const LogRow = lanes.logprob.Row;
+ 
+ pub const Error = error{ TreeWindow, Sampling, Slots, NotAChain, WindowRows };
+@@ -69,6 +70,7 @@ pub const GpuTarget = struct {
+     /// TF_DSV41_REPLAY_RUNS: slots whose decoder replay a batched run did (`finish` / `tail` skip it), and the runs
+     replayed: [iface.max_slots]bool = @splat(false),
+     replay_runs: u64 = 0,
++    vision: vc.Slots = .{},
+ 
+     /// A request's admission (kv/sched.zig Admission + the round's spills, with its first admission).
+     pub const Planned = struct { need: u32, hit: ?@import("kv").sessions.store.Hit, spills: []const u32 = &.{}, miss: @import("kv").sessions.store.Miss = .{} };
+@@ -77,7 +79,11 @@ pub const GpuTarget = struct {
+         return .{ .ptr = t, .vtable = &vtable };
+     }
+ 
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages };
++
++    fn setImages(p: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
++        return self_(p).vision.set(slot, images);
++    }
+ 
+     fn admit(p: *anyopaque, slot: u32, max_new: u64) void {
+         const t = self_(p);
+@@ -151,38 +157,38 @@ pub const GpuTarget = struct {
+         if (slot < t.max_new.len) t.max_new[slot] = null;
+         // a failed prompt leaves the slot empty on every rank, its pages and reservation back
+         errdefer if (t.sessions != null) t.abandon(slot);
++        try t.vision.prepare(slot, t.f, ids);
++        defer t.vision.releaseRows(slot, t.f);
++        const eff = t.vision.idsOf(slot, ids);
++        const has_img = t.vision.has(slot);
+         const at: usize = if (t.sessions) |ss| blk: {
+-            const r = try @import("request_admission.zig").resumeRequest(ss, ids, max_new orelse 0);
++            const ra = @import("request_admission.zig");
++            const r = if (has_img) try ra.reserveFresh(ss, eff, max_new orelse 0) else try ra.resumeRequest(ss, ids, max_new orelse 0);
+             if (slot < t.last_miss.len) t.last_miss[slot] = r.miss;
+             break :blk @intCast(r.at);
+         } else 0;
+         if (slot < t.last_resumed.len) t.last_resumed[slot] = at;
+-        const rest = ids[at..];
++        const rest = eff[at..];
+         if (t.own_prefill and t.prompt_tail == .verify) {
+-            // the rows before the last token prefill; the last token is the pending row of the first verify window
+             const sp = pk.promptSplit(rest.len, .verify);
+             pf.state(t.f).taps_rows = 0; // a one-token prompt prefills nothing: no stale taps handed over
+-            // sessions: the prompt's snapshot at its replay point: its rows prefilled, an entry, then the rest
+-            const save_at: ?u64 = if (t.sessions != null) ced.savePoint(ids.len, at) else null;
++            const save_at: ?u64 = if (t.sessions != null and !has_img) ced.savePoint(eff.len, at) else null;
+             if (save_at) |s_at| {
+                 const cut: usize = @intCast(s_at);
+-                try t.f.prefill(ids[at..cut]);
+-                // full mode: the piece's last rows to the drafter first, so the snapshot's drafter rings hold them
++                try t.vision.runPrefill(slot, t.f, eff[at..cut]);
+                 if (pf.state(t.f).mode == .full) try t.handTaps(slot);
+                 _ = try t.sessions.?.savePrompt();
+-                try t.f.prefill(ids[cut .. at + sp.prefill]);
+-            } else try t.f.prefill(rest[0..sp.prefill]);
+-            // the decoder replay over the prompt's tail (full mode: nothing)
++                try t.vision.runPrefill(slot, t.f, eff[cut .. at + sp.prefill]);
++            } else try t.vision.runPrefill(slot, t.f, rest[0..sp.prefill]);
+             try t.f.finishPrompt();
+             try t.handTaps(slot);
+             var one: [1]u32 = undefined;
+             var out = [_][]u32{&one};
+-            try window(p, &.{.{ .slot = slot, .start = ids.len - sp.window, .tokens = ids[ids.len - sp.window ..], .parents = null, .draws = &.{draw}, .sampling = sampling, .masks = bits, .logprobs = if (t.prompt_row != null) t.prompt_k else null, .logrows = if (t.prompt_row) |v| @as([*]LogRow, @ptrCast(v))[0..1] else &.{} }}, &out);
++            try window(p, &.{.{ .slot = slot, .start = eff.len - sp.window, .tokens = eff[eff.len - sp.window ..], .parents = null, .draws = &.{draw}, .sampling = sampling, .masks = bits, .logprobs = if (t.prompt_row != null) t.prompt_k else null, .logrows = if (t.prompt_row) |v| @as([*]LogRow, @ptrCast(v))[0..1] else &.{} }}, &out);
+             return one[0];
+         }
+         if (t.own_prefill) {
+-            // the keyed choice after the prompt: the last segment's last row
+-            try t.f.prefill(rest);
++            try t.vision.runPrefill(slot, t.f, rest);
+             const seg: usize = @import("forward_prefill.zig").segmentRows(t.f);
+             const last = if (rest.len % seg == 0) seg else rest.len % seg;
+             if (t.prompt_row != null) try lp.capture(t.f, @intCast(last - 1), 1);
+@@ -193,6 +199,7 @@ pub const GpuTarget = struct {
+             try t.f.greedy(picks);
+             return t.promptPicked(picks[last - 1]);
+         }
++        if (has_img) return error.ImageNeedsOwnPrefill;
+         var at_ = at;
+         var choice: [1]u32 = .{0};
+         while (at_ < ids.len) {
+@@ -236,47 +243,38 @@ pub const GpuTarget = struct {
+         t.tree.clear();
+         const max_new: ?u64 = if (slot < t.max_new.len) t.max_new[slot] else null;
+         if (slot < t.max_new.len) t.max_new[slot] = null;
+-        errdefer if (t.sessions != null) t.abandon(slot);
++        errdefer {
++            t.vision.clear(slot, t.f);
++            if (t.sessions != null) t.abandon(slot);
++        }
++        try t.vision.prepare(slot, t.f, ids);
+         pf.state(t.f).taps_rows = 0;
+         const ss = t.sessions orelse return .{};
+-        if (planned) |a| {
+-            const r = try ss.resumePlanned(ids, a.need, a.hit, a.spills, a.miss);
+-            if (r.damaged) try @import("request_admission.zig").afterMiss(ss, ids, max_new orelse 0);
+-            return .{ .at = r.at, .damaged = r.damaged, .miss = r.miss };
+-        }
+-        const before = ss.stats.damaged;
+-        const r = try @import("request_admission.zig").resumeRequest(ss, ids, max_new orelse 0);
+-        return .{ .at = r.at, .damaged = ss.stats.damaged != before, .miss = r.miss };
++        const r = try @import("request_admission.zig").beginSession(ss, planned, t.vision.idsOf(slot, ids), max_new orelse 0, t.vision.has(slot));
++        return .{ .at = r.at, .damaged = r.damaged, .miss = r.miss };
+     }
+ 
+     fn piece(p: *anyopaque, slot: u32, ids: []const u32, start: u64, end: u64, save: bool) anyerror!void {
+         const t = self_(p);
+         try t.onSlot(slot);
++        const eff = t.vision.idsOf(slot, ids);
++        const allow_save = save and !t.vision.hadImage(slot);
+         if (start == end and save) {
+-            // a leaving prompt's finished rows kept as they stand (the lane host: its client left mid-prompt)
+-            if (t.f.slot.pos != start or start < ced.session_min or end + 1 > ids.len) return error.NotAChain;
+-            if (t.sessions) |ss| _ = try ss.savePrompt();
++            if (t.f.slot.pos != start or start < ced.session_min or end + 1 > eff.len) return error.NotAChain;
++            if (allow_save) if (t.sessions) |ss| {
++                _ = try ss.savePrompt();
++            };
+             return;
+         }
+-        if (t.f.slot.pos != start or start >= end or end + 1 > ids.len) return error.NotAChain;
+-        // the next round's piece of this prompt read ahead behind this one, up to the prompt's last token
+-        const last = ids.len - 1;
+-        if (end < last) try t.f.prefillAhead(ids[end..@min(last, end + (end - start))]);
+-        t.f.prefill(ids[start..end]) catch |err| {
++        if (t.f.slot.pos != start or start >= end or end + 1 > eff.len) return error.NotAChain;
++        const last = eff.len - 1;
++        if (end < last) try t.f.prefillAhead(eff[end..@min(last, end + (end - start))]);
++        t.vision.runPrefill(slot, t.f, eff[start..end]) catch |err| {
+             if (err == error.PoolExhausted) t.abandon(slot);
+             return err;
+         };
+-        const End = struct {
+-            target: *GpuTarget,
+-            slot: u32,
+-            pub fn snapshot(e: @This()) !void {
+-                if (e.target.sessions) |ss| _ = try ss.savePrompt();
+-            }
+-            pub fn handoff(e: @This()) !void {
+-                try e.target.handTaps(e.slot);
+-            }
+-        };
+-        @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, pf.state(t.f).mode == .full, save and end >= ced.session_min) catch |err| {
++        const ph = @import("piece_handoff.zig");
++        ph.finish(ph.End(GpuTarget){ .target = t, .slot = slot }, pf.state(t.f).mode == .full, allow_save and end >= ced.session_min) catch |err| {
+             if (err == error.PoolExhausted) t.abandon(slot);
+             return err;
+         };
+@@ -284,25 +282,26 @@ pub const GpuTarget = struct {
+ 
+     fn finish(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
+         const t = self_(p);
++        defer t.vision.releaseRows(slot, t.f);
++        const eff = t.vision.idsOf(slot, ids);
+         const bits = t.takeFirst(slot);
+         try t.onSlot(slot);
+-        if (ids.len == 0 or t.f.slot.pos != ids.len - 1) return error.NotAChain;
++        if (eff.len == 0 or t.f.slot.pos != eff.len - 1) return error.NotAChain;
+         if (pf.state(t.f).mode == .replay and !t.takeReplayed(slot)) {
+-            // the decoder replay over the prompt's tail, its taps the drafter's context
+             pf.state(t.f).taps_rows = 0;
+             try t.f.finishPrompt();
+             try t.handTaps(slot);
+         }
+         var one: [1]u32 = undefined;
+         var out = [_][]u32{&one};
+-        try window(p, &.{.{ .slot = slot, .start = ids.len - 1, .tokens = ids[ids.len - 1 ..], .parents = null, .draws = &.{draw}, .sampling = sampling, .masks = bits, .logprobs = if (t.prompt_row != null) t.prompt_k else null, .logrows = if (t.prompt_row) |v| @as([*]LogRow, @ptrCast(v))[0..1] else &.{} }}, &out);
++        try window(p, &.{.{ .slot = slot, .start = eff.len - 1, .tokens = eff[eff.len - 1 ..], .parents = null, .draws = &.{draw}, .sampling = sampling, .masks = bits, .logprobs = if (t.prompt_row != null) t.prompt_k else null, .logrows = if (t.prompt_row) |v| @as([*]LogRow, @ptrCast(v))[0..1] else &.{} }}, &out);
+         return one[0];
+     }
+ 
+     /// A round's pieces of several slots (TF_DSV41_PIECE_RUNS): their encoder passes in one run, then each snapshot.
+     fn pieces(p: *anyopaque, list: []const iface.Target.Piece) anyerror!void {
+         const t = self_(p);
+-        if (list.len > 1 and list.len <= iface.max_slots and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
++        if (!t.vision.any(list) and list.len > 1 and list.len <= iface.max_slots and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
+             var segs: [iface.max_slots]pf.MultiSeg = undefined;
+             for (list, segs[0..list.len]) |q, *seg| {
+                 if (q.start >= q.end or q.end + 1 > q.ids.len) return error.NotAChain;
+@@ -344,6 +343,7 @@ pub const GpuTarget = struct {
+     fn tail(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!?u32 {
+         _ = draw;
+         const t = self_(p);
++        defer t.vision.releaseRows(slot, t.f);
+         _ = t.takeFirst(slot); // the first token comes from the round's window, its bits the lane core's
+         try t.onSlot(slot);
+         if (ids.len == 0 or t.f.slot.pos != ids.len - 1) return error.NotAChain;
+@@ -411,7 +411,7 @@ pub const GpuTarget = struct {
+     }
+ 
+     /// The prompt's prefilled tail's taps into the DSpark pass: its last `ingest_window` rows, one ingest.
+-    fn handTaps(t: *GpuTarget, slot: u32) !void {
++    pub fn handTaps(t: *GpuTarget, slot: u32) !void {
+         const st = pf.state(t.f);
+         return t.handTapsAt(slot, st.taps_at, st.taps_rows, 0);
+     }
+@@ -442,7 +442,7 @@ pub const GpuTarget = struct {
+         var segs: [iface.max_slots]pf.MultiSeg = undefined;
+         var n: usize = 0;
+         for (list) |q| {
+-            if (q.ids.len < 2 or n == segs.len) continue;
++            if (t.vision.has(q.slot) or q.ids.len < 2 or n == segs.len) continue;
+             const end: u64 = q.ids.len - 1;
+             const tl = ced.tailOf(end);
+             if (tl.m <= 32) continue;
+@@ -556,12 +556,14 @@ pub const GpuTarget = struct {
+     }
+     fn completeRelease(t: *GpuTarget, slot: u32) !void {
+         if (t.abandoning[slot]) try t.empty(slot) else try t.releaseNow(slot);
++        t.vision.clear(slot, t.f);
+         t.releasing[slot] = false;
+         t.abandoning[slot] = false;
+     }
+     fn releaseChecked(p: *anyopaque, slot: u32) !void {
+         const t = self_(p);
+         if (slot >= t.releasing.len) return error.Slots;
++        t.vision.releaseRows(slot, t.f);
+         t.releasing[slot] = true;
+         if (!t.defer_release) try t.completeRelease(slot);
+     }
+@@ -572,7 +574,7 @@ pub const GpuTarget = struct {
+     }
+     fn releaseNow(t: *GpuTarget, slot: u32) !void {
+         if (t.rows) |b| {
+-            if (t.sessions) |ss| if (!(t.own_prefill and t.prompt_tail == .verify)) {
++            if (t.sessions) |ss| if (!t.vision.hadImage(slot) and !(t.own_prefill and t.prompt_tail == .verify)) {
+                 b.saveTurn(slot, ss) catch {
+                     try b.release(slot);
+                 };
+@@ -583,7 +585,7 @@ pub const GpuTarget = struct {
+         if (slot != 0) return error.Slots;
+         t.tree.clear();
+         if (t.sessions) |ss| {
+-            if (t.own_prefill and t.prompt_tail == .verify) return t.f.release();
++            if (t.vision.hadImage(slot) or (t.own_prefill and t.prompt_tail == .verify)) return t.f.release();
+             if (t.f.slot.pending) |w| try t.f.keep(w.n - 1);
+             _ = ss.save() catch {
+                 try t.f.release();
+diff --git a/zig/src/families/deepseek_v41/vision_cuda.zig b/zig/src/families/deepseek_v41/vision_cuda.zig
+new file mode 100644
+index 0000000000..16958003ed
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/vision_cuda.zig
+@@ -0,0 +1,327 @@
++//! CUDA vision hooks for DeepSeek-V4.1: stream-ordered row fill, Engram keep mask, bias_vl split/merge, slot state.
++const std = @import("std");
++const quiet = @import("builtin").is_test;
++const cuda = @import("cuda");
++const lanes = @import("lanes");
++const calls = @import("block_calls.zig");
++const run = @import("run.zig");
++const fwd = @import("forward.zig");
++const hooks = @import("forward_hooks.zig");
++const iface = @import("draft/iface.zig");
++const image_opts = @import("image_opts.zig");
++const named = @import("named.zig");
++const pack_mod = @import("pack.zig");
++const Pack = pack_mod.Pack;
++const Weights = @import("cuda_weights.zig").Weights;
++
++const Allocator = std.mem.Allocator;
++const log = std.log.scoped(.dsv41);
++
++/// Rank-0 device buffer holding concatenated BF16 [n_rows, dim] image embeddings for one prompt.
++pub const Rows = struct {
++    buf: cuda.DeviceBuffer,
++    n_rows: usize,
++    dim: usize,
++
++    pub fn fromImages(d: *const cuda.Driver, stream: cuda.Stream, images: []const lanes.stream.Image, dim: usize) !Rows {
++        var total_rows: usize = 0;
++        for (images) |im| total_rows = try std.math.add(usize, total_rows, im.tokens);
++        const row_bytes = try std.math.mul(usize, dim, 2);
++        const total_bytes = try std.math.mul(usize, total_rows, row_bytes);
++        var buf = try cuda.DeviceBuffer.alloc(d, @max(total_bytes, 256));
++        errdefer buf.free();
++        var off: usize = 0;
++        for (images) |im| {
++            const bytes = std.mem.sliceAsBytes(im.pixels);
++            const need = try std.math.mul(usize, im.tokens, row_bytes);
++            if (bytes.len != need) return error.BadImageRows;
++            try buf.uploadAsync(off, bytes, stream.handle);
++            off += need;
++        }
++        try stream.synchronize();
++        return .{ .buf = buf, .n_rows = total_rows, .dim = dim };
++    }
++
++    pub fn deinit(r: *Rows, stream: cuda.Stream) void {
++        stream.synchronize() catch {};
++        r.buf.free();
++    }
++};
++
++const Slot = struct {
++    staged: []const lanes.stream.Image = &.{},
++    vid_ids: ?[]u32 = null,
++    rows: ?Rows = null,
++    had_image: bool = false,
++};
++
++/// Per-slot vision staging and device-row ownership across whole-prompt and piece-prefill lifecycles.
++pub const Slots = struct {
++    items: [iface.max_slots]Slot = @splat(.{}),
++
++    pub fn set(s: *Slots, slot: u32, images: []const lanes.stream.Image) !void {
++        if (slot >= s.items.len) return error.Slots;
++        s.items[slot].staged = images;
++    }
++
++    pub fn has(s: *const Slots, slot: u32) bool {
++        return slot < s.items.len and s.items[slot].rows != null;
++    }
++
++    pub fn hadImage(s: *const Slots, slot: u32) bool {
++        return slot < s.items.len and s.items[slot].had_image;
++    }
++
++    pub fn any(s: *const Slots, list: []const iface.Target.Piece) bool {
++        for (list) |q| if (s.has(q.slot)) return true;
++        return false;
++    }
++
++    pub fn idsOf(s: *const Slots, slot: u32, fallback: []const u32) []const u32 {
++        return if (slot < s.items.len) (s.items[slot].vid_ids orelse fallback) else fallback;
++    }
++
++    pub fn rowsPtr(s: *Slots, slot: u32) ?*anyopaque {
++        if (slot >= s.items.len) return null;
++        return if (s.items[slot].rows) |*r| r else null;
++    }
++
++    pub fn prepare(s: *Slots, slot: u32, f: *fwd.Forward, ids: []const u32) !void {
++        if (slot >= s.items.len) return error.Slots;
++        const imgs = s.items[slot].staged;
++        s.clear(slot, f);
++        if (imgs.len == 0) return;
++        const vid_ids = try buildVidIds(f.gpa, ids, imgs);
++        errdefer f.gpa.free(vid_ids);
++        const rows = try Rows.fromImages(f.runner.d, f.runner.stream, imgs, f.cfg.hidden);
++        s.items[slot] = .{ .staged = &.{}, .vid_ids = vid_ids, .rows = rows, .had_image = true };
++    }
++
++    pub fn runPrefill(s: *Slots, slot: u32, f: *fwd.Forward, slice: []const u32) !void {
++        const prev = f.vision;
++        f.vision = s.rowsPtr(slot);
++        defer f.vision = prev;
++        try f.prefill(slice);
++    }
++
++    pub fn releaseRows(s: *Slots, slot: u32, f: *fwd.Forward) void {
++        if (slot >= s.items.len) return;
++        const entry = &s.items[slot];
++        entry.staged = &.{};
++        if (entry.rows) |*r| {
++            if (f.vision == @as(?*anyopaque, r)) f.vision = null;
++            r.deinit(f.runner.stream);
++            entry.rows = null;
++        }
++        if (entry.vid_ids) |b| {
++            f.gpa.free(b);
++            entry.vid_ids = null;
++        }
++    }
++
++    pub fn clear(s: *Slots, slot: u32, f: *fwd.Forward) void {
++        s.releaseRows(slot, f);
++        if (slot < s.items.len) s.items[slot].had_image = false;
++    }
++
++    pub fn deinitAll(s: *Slots, f: *fwd.Forward) void {
++        for (0..s.items.len) |i| s.clear(@intCast(i), f);
++    }
++};
++
++/// Copy `ids` and replace each image placeholder span with contiguous virtual ids starting at VBASE.
++pub fn buildVidIds(a: Allocator, ids: []const u32, images: []const lanes.stream.Image) ![]u32 {
++    const out = try a.dupe(u32, ids);
++    errdefer a.free(out);
++    var row_off: u32 = 0;
++    for (images) |im| {
++        if (im.tokens == 0) return error.BadImageSpan;
++        if (@as(u64, im.at) + im.tokens > out.len) return error.BadImageSpan;
++        const base = std.math.add(u32, image_opts.VBASE, row_off) catch return error.BadImageSpan;
++        if (im.tokens - 1 > std.math.maxInt(u32) - base) return error.BadImageSpan;
++        for (0..im.tokens) |k| {
++            const idx = im.at + k;
++            if (image_opts.isVid(out[idx])) return error.BadImageSpan;
++            out[idx] = base + @as(u32, @intCast(k));
++        }
++        row_off += im.tokens;
++    }
++    return out;
++}
++
++/// Rank-0 vision row injection: overwrite contiguous virtual-id runs in the embedding partial via DtoD copies.
++fn fill(v: *anyopaque, s: cuda.Stream, ids: []const u32, rows: u64, D: usize) anyerror!void {
++    const vr: *const Rows = @ptrCast(@alignCast(v));
++    if (D != vr.dim) return error.VisionWidth;
++    const row_bytes = D * 2;
++    var i: usize = 0;
++    while (i < ids.len) {
++        if (!image_opts.isVid(ids[i])) {
++            i += 1;
++            continue;
++        }
++        const r0: usize = ids[i] - image_opts.VBASE;
++        var j = i + 1;
++        while (j < ids.len and ids[j] == ids[j - 1] + 1) j += 1;
++        const span = j - i;
++        if (r0 > vr.n_rows or span > vr.n_rows - r0) return error.BadImageSpan;
++        try s.d.check(s.d.api.cuMemcpyDtoDAsync_v2(rows + i * row_bytes, vr.buf.ptr + r0 * row_bytes, span * row_bytes, s.handle), "cuMemcpyDtoDAsync");
++        i = j;
++    }
++}
++
++fn checkWindow(ids: []const u32) anyerror!void {
++    if (image_opts.hasImage(ids)) return error.ImageInWindow;
++}
++
++/// Engram keep mask: 1.0f for text positions, 0.0f for virtual image positions, written via coalesced memsets.
++fn keep(f: *fwd.Forward, r: *run.Runner, c: *const calls.Call) anyerror!void {
++    const out = try r.tensorAddr(c.args[0].arg.t);
++    const one_bits: c_uint = @bitCast(@as(f32, 1.0));
++    var i: usize = 0;
++    while (i < f.ids.len) {
++        const img = image_opts.isVid(f.ids[i]);
++        var j = i + 1;
++        while (j < f.ids.len and image_opts.isVid(f.ids[j]) == img) j += 1;
++        try r.d.check(r.d.api.cuMemsetD32Async(out + i * 4, if (img) 0 else one_bits, j - i, r.stream.handle), "cuMemsetD32Async");
++        i = j;
++    }
++}
++
++/// MoE bias_vl row split/merge via coalesced stream-ordered DtoD copies of contiguous image and text spans.
++fn split(f: *fwd.Forward, r: *run.Runner, c: *const calls.Call, merge: bool) anyerror!void {
++    const row_bytes: usize = @as(usize, f.cfg.hidden) * 2;
++    const all_t = if (merge) c.args[2].arg.t else c.args[0].arg.t;
++    const img_t = if (merge) c.args[0].arg.t else c.args[1].arg.t;
++    const txt_t = if (merge) c.args[1].arg.t else c.args[2].arg.t;
++    const all_ptr = try r.tensorAddr(all_t);
++    const img_cap: usize = if (img_t.shape.len > 0) @intCast(img_t.shape[0]) else 0;
++    const txt_cap: usize = if (txt_t.shape.len > 0) @intCast(txt_t.shape[0]) else 0;
++    const img_ptr: u64 = if (img_cap > 0) try r.tensorAddr(img_t) else 0;
++    const txt_ptr: u64 = if (txt_cap > 0) try r.tensorAddr(txt_t) else 0;
++    var img_off: usize = 0;
++    var txt_off: usize = 0;
++    var i: usize = 0;
++    while (i < f.ids.len) {
++        const img = image_opts.isVid(f.ids[i]);
++        var j = i + 1;
++        while (j < f.ids.len and image_opts.isVid(f.ids[j]) == img) j += 1;
++        const span = j - i;
++        const bytes = span * row_bytes;
++        const full_addr = all_ptr + i * row_bytes;
++        if (img) {
++            if (img_off + span > img_cap) return error.BadImageSpan;
++            const part_addr = img_ptr + img_off * row_bytes;
++            const dst, const src = if (merge) .{ full_addr, part_addr } else .{ part_addr, full_addr };
++            try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(dst, src, bytes, r.stream.handle), "cuMemcpyDtoDAsync");
++            img_off += span;
++        } else {
++            if (txt_off + span > txt_cap) return error.BadImageSpan;
++            const part_addr = txt_ptr + txt_off * row_bytes;
++            const dst, const src = if (merge) .{ full_addr, part_addr } else .{ part_addr, full_addr };
++            try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(dst, src, bytes, r.stream.handle), "cuMemcpyDtoDAsync");
++            txt_off += span;
++        }
++        i = j;
++    }
++    if (img_off != img_cap or txt_off != txt_cap) return error.BadImageSpan;
++}
++
++pub const hooks_table: hooks.Vision = .{
++    .fill = fill,
++    .checkWindow = checkWindow,
++    .keep = keep,
++    .split = split,
++};
++
++fn decodeFloat(dtype: pack_mod.DType, raw: []const u8, i: usize) !f32 {
++    return switch (dtype) {
++        .f32 => @bitCast(std.mem.readInt(u32, raw[4 * i ..][0..4], .little)),
++        .bf16 => @bitCast(@as(u32, std.mem.readInt(u16, raw[2 * i ..][0..2], .little)) << 16),
++        .f16 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, raw[2 * i ..][0..2], .little)))),
++        else => error.UnexpectedTensor,
++    };
++}
++
++/// Configure `f.images` and load replicated `layers.<L>.ffn.gate.bias_vl` tensors before buffer planning.
++pub fn bootImages(gpa: Allocator, io: std.Io, f: *fwd.Forward, pack: *const Pack, d: *const cuda.Driver, weights: *Weights) !void {
++    const enabled = (try @import("sys").environment.read(u64, "TF_DSV41_IMAGES", 0)) == 1;
++    f.images = enabled;
++    f.image_bias = false;
++    if (!enabled) return;
++    const want_bias = try @import("env_validate.zig").imageBiasEnv();
++    if (!want_bias) {
++        if (!quiet and f.comm.rank() == 0) log.info("images (TF_DSV41_IMAGES=native): Engram keep on; bias_vl off (TF_DSV41_BIAS_VL unset)", .{});
++        return;
++    }
++    var la = std.heap.ArenaAllocator.init(gpa);
++    defer la.deinit();
++    const layers = try f.backbone(la.allocator());
++    var nb: [64]u8 = undefined;
++    var found: usize = 0;
++    for (layers) |L| {
++        if (pack.get(try std.fmt.bufPrint(&nb, "layers.{d}.ffn.gate.bias_vl", .{L})) != null) found += 1;
++    }
++    if (found == 0) {
++        if (!quiet and f.comm.rank() == 0) log.warn("images: TF_DSV41_BIAS_VL set, but pack has no ffn.gate.bias_vl tensors; image rows route with text bias", .{});
++        return;
++    }
++    if (found != layers.len) return error.MissingTensor;
++    var b: named.Builder = .{ .gpa = gpa, .io = io, .pack = pack };
++    defer b.deinit();
++    for (layers) |L| {
++        const src_name = try std.fmt.bufPrint(&nb, "layers.{d}.ffn.gate.bias_vl", .{L});
++        const info = pack.get(src_name).?;
++        const count: usize = f.cfg.expertsOf(L).count;
++        if (!info.is(info.dtype, &.{count})) return error.UnexpectedTensor;
++        const raw = try gpa.alloc(u8, @intCast(info.nbytes));
++        defer gpa.free(raw);
++        try pack.read(io, info, .{ .offset = 0, .len = info.nbytes }, raw);
++        const out = try gpa.alignedAlloc(u8, .@"16", 4 * count);
++        errdefer gpa.free(out);
++        for (0..count) |i| std.mem.writeInt(u32, out[4 * i ..][0..4], @bitCast(try decodeFloat(info.dtype, raw, i)), .little);
++        const dst_name = try std.fmt.allocPrint(gpa, "L{d}.moe.bias_vl", .{L});
++        errdefer gpa.free(dst_name);
++        try b.out.append(gpa, .{ .name = dst_name, .kind = .f32, .shape = .{ count, 1, 1, 1 }, .rank = 1, .bytes = out });
++    }
++    try weights.upload(d, &b);
++    f.image_bias = true;
++    if (!quiet and f.comm.rank() == 0) log.info("images (TF_DSV41_IMAGES=native): Engram keep on; loaded gate.bias_vl for {d} layers", .{layers.len});
++}
++
++test "vision_cuda: buildVidIds replaces spans without modifying caller slice and rejects invalid ranges" {
++    const t = std.testing;
++    const a = t.allocator;
++    const ids = [_]u32{ 10, 129264, 129264, 20, 129264, 30 };
++    const imgs = [_]lanes.stream.Image{
++        .{ .at = 1, .tokens = 2, .pixels = &.{}, .gh = 2, .gw = 5120, .hash = 1 },
++        .{ .at = 4, .tokens = 1, .pixels = &.{}, .gh = 1, .gw = 5120, .hash = 2 },
++    };
++    const out = try buildVidIds(a, &ids, &imgs);
++    defer a.free(out);
++    try t.expectEqualSlices(u32, &.{ 10, 129264, 129264, 20, 129264, 30 }, &ids);
++    try t.expectEqualSlices(u32, &.{ 10, image_opts.VBASE, image_opts.VBASE + 1, 20, image_opts.VBASE + 2, 30 }, out);
++    try t.expectError(error.ImageInWindow, checkWindow(out));
++    try checkWindow(&ids);
++
++    try t.expectError(error.BadImageSpan, buildVidIds(a, &ids, &.{.{ .at = 5, .tokens = 2, .pixels = &.{}, .gh = 2, .gw = 5120, .hash = 0 }}));
++    try t.expectError(error.BadImageSpan, buildVidIds(a, &ids, &.{.{ .at = 1, .tokens = 0, .pixels = &.{}, .gh = 0, .gw = 5120, .hash = 0 }}));
++    const overlap = [_]lanes.stream.Image{
++        .{ .at = 1, .tokens = 2, .pixels = &.{}, .gh = 2, .gw = 5120, .hash = 1 },
++        .{ .at = 2, .tokens = 2, .pixels = &.{}, .gh = 2, .gw = 5120, .hash = 2 },
++    };
++    try t.expectError(error.BadImageSpan, buildVidIds(a, &ids, &overlap));
++}
++
++test "vision_cuda: decodeFloat widens bf16, f16 and f32 accurately" {
++    const t = std.testing;
++    var f32_b: [4]u8 = undefined;
++    std.mem.writeInt(u32, &f32_b, @bitCast(@as(f32, -2.5)), .little);
++    try t.expectEqual(@as(f32, -2.5), try decodeFloat(.f32, &f32_b, 0));
++    var bf16_b: [2]u8 = undefined;
++    std.mem.writeInt(u16, &bf16_b, 0x3FC0, .little);
++    try t.expectEqual(@as(f32, 1.5), try decodeFloat(.bf16, &bf16_b, 0));
++    var f16_b: [2]u8 = undefined;
++    std.mem.writeInt(u16, &f16_b, @bitCast(@as(f16, 0.25)), .little);
++    try t.expectEqual(@as(f32, 0.25), try decodeFloat(.f16, &f16_b, 0));
++}
+diff --git a/zig/src/families/deepseek_v41/vision_sidecar.zig b/zig/src/families/deepseek_v41/vision_sidecar.zig
+new file mode 100644
+index 0000000000..82cb6480e3
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/vision_sidecar.zig
+@@ -0,0 +1,318 @@
++//! TCP client for the DeepSeek-V4.1 vision encoder sidecar (adapted from MiaAI-Lab patch 0074, Apache-2.0).
++const std = @import("std");
++const quiet = @import("builtin").is_test;
++const api = @import("engine_api");
++const json = @import("json");
++const sys = @import("sys");
++
++const Allocator = std.mem.Allocator;
++
++pub const default_image_token: u32 = 129264;
++pub const default_max_images: u32 = 50;
++pub const default_max_rows: u32 = 40000;
++
++pub const HostPort = struct {
++    host: [4]u8,
++    port: u16,
++};
++
++pub const Sidecar = struct {
++    host: [4]u8 = .{ 127, 0, 0, 1 },
++    port: u16 = 18950,
++    max_images: u32 = default_max_images,
++    max_rows: u32 = default_max_rows,
++    dim: u32 = 5120,
++    image_token: u32 = default_image_token,
++    image_share: api.ImageShare = .request,
++
++    pub fn parseAddr(raw: []const u8) ?HostPort {
++        const s = std.mem.trim(u8, raw, " \t\r\n");
++        if (s.len == 0) return null;
++        const colon = std.mem.lastIndexOfScalar(u8, s, ':') orelse return null;
++        const host_s = s[0..colon];
++        const port = std.fmt.parseInt(u16, s[colon + 1 ..], 10) catch return null;
++        if (port == 0 or host_s.len == 0) return null;
++        if (std.mem.eql(u8, host_s, "localhost") or std.mem.eql(u8, host_s, "127.0.0.1")) {
++            return .{ .host = .{ 127, 0, 0, 1 }, .port = port };
++        }
++        var octs: [4]u8 = undefined;
++        var it = std.mem.splitScalar(u8, host_s, '.');
++        for (&octs) |*o| {
++            const tok = it.next() orelse return null;
++            o.* = std.fmt.parseInt(u8, tok, 10) catch return null;
++        }
++        if (it.next() != null) return null;
++        return .{ .host = octs, .port = port };
++    }
++
++    /// Validate --vision and TF_DSV41_VISION_ADDR before loading weights; returns refusal message or null.
++    pub fn checkOpen(a: Allocator, req: ?api.VisionOpen) !?[]const u8 {
++        const raw = sys.environment.rawText("TF_DSV41_VISION_ADDR");
++        const trimmed = if (raw) |r| std.mem.trim(u8, r, " \t\r\n") else "";
++        if (trimmed.len == 0) {
++            if (req != null) return try a.dupe(u8, "--vision on deepseek_v41 CUDA requires TF_DSV41_VISION_ADDR=<host:port>");
++            return null;
++        }
++        if (parseAddr(trimmed) == null) {
++            return try std.fmt.allocPrint(a, "invalid TF_DSV41_VISION_ADDR={s}; expected IPv4 or localhost host:port", .{trimmed});
++        }
++        return null;
++    }
++
++    fn readImageToken(gpa: Allocator, io: std.Io, dir: []const u8) u32 {
++        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
++        const path = std.fmt.bufPrint(&path_buf, "{s}/config.json", .{dir}) catch return default_image_token;
++        const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4 << 20)) catch return default_image_token;
++        defer gpa.free(text);
++        var arena = std.heap.ArenaAllocator.init(gpa);
++        defer arena.deinit();
++        const root = switch (json.parseText(arena.allocator(), text) catch return default_image_token) {
++            .ok => |v| v,
++            .err => return default_image_token,
++        };
++        const tok_v = root.get("image_token_id") orelse return default_image_token;
++        const tok_i = tok_v.int64() orelse return default_image_token;
++        if (tok_i <= 0 or tok_i > std.math.maxInt(u32)) return default_image_token;
++        return @intCast(tok_i);
++    }
++
++    pub fn openFromEnv(gpa: Allocator, io: std.Io, dir: []const u8, req: ?api.VisionOpen, dim: u32, keep_on: bool, bias_on: bool) !?*Sidecar {
++        const raw = sys.environment.rawText("TF_DSV41_VISION_ADDR") orelse return null;
++        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
++        if (trimmed.len == 0) return null;
++        const hp = parseAddr(trimmed) orelse return error.InvalidEnvironment;
++        const def_imgs: u32 = if (req) |r| r.max_images else default_max_images;
++        const def_rows: u32 = if (req) |r| (if (r.image_tokens_set) r.image_tokens else default_max_rows) else default_max_rows;
++        const max_imgs = try sys.environment.read(u32, "TF_DSV41_VISION_MAX_IMAGES", def_imgs);
++        const max_rows = try sys.environment.read(u32, "TF_DSV41_VISION_MAX_ROWS", def_rows);
++        const sc = try gpa.create(Sidecar);
++        sc.* = .{
++            .host = hp.host,
++            .port = hp.port,
++            .max_images = max_imgs,
++            .max_rows = max_rows,
++            .dim = dim,
++            .image_token = readImageToken(gpa, io, dir),
++            .image_share = if (req) |r| r.image_share else .request,
++        };
++        if (!quiet) std.log.info("dsv41 vision: sidecar {s} (max {d} images, {d} tokens, token_id {d}, keep {s}, bias_vl {s})", .{ trimmed, max_imgs, max_rows, sc.image_token, if (keep_on) "on" else "off", if (bias_on) "on" else "off" });
++        return sc;
++    }
++
++    pub fn offer(self: *Sidecar) api.Vision {
++        return .{
++            .ctx = self,
++            .prepare = prepare,
++            .image_token = self.image_token,
++            .image_tokens = self.max_rows,
++            .max_images = self.max_images,
++            .image_share = self.image_share,
++            .explain = explain,
++        };
++    }
++
++    fn connect(self: *const Sidecar) !std.c.fd_t {
++        const fd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
++        if (fd < 0) return error.VisionConnect;
++        errdefer _ = std.c.close(fd);
++        const snd_tv: std.c.timeval = .{ .sec = 30, .usec = 0 };
++        const rcv_tv: std.c.timeval = .{ .sec = 60, .usec = 0 };
++        _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv), @sizeOf(std.c.timeval));
++        _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rcv_tv), @sizeOf(std.c.timeval));
++        var addr: std.c.sockaddr.in = .{
++            .family = std.posix.AF.INET,
++            .port = std.mem.nativeToBig(u16, self.port),
++            .addr = @bitCast(self.host),
++        };
++        while (true) {
++            if (std.c.connect(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) == 0) return fd;
++            if (std.c._errno().* == @backingInt(std.posix.E.INTR)) continue;
++            return error.VisionConnect;
++        }
++    }
++
++    fn writeAll(fd: std.c.fd_t, data: []const u8) !void {
++        var off: usize = 0;
++        const flags: u32 = if (@hasDecl(std.c.MSG, "NOSIGNAL")) std.c.MSG.NOSIGNAL else 0;
++        while (off < data.len) {
++            const n = std.c.send(fd, data.ptr + off, data.len - off, flags);
++            if (n > 0) {
++                off += @intCast(n);
++                continue;
++            }
++            if (n < 0 and std.c._errno().* == @backingInt(std.posix.E.INTR)) continue;
++            return error.VisionIo;
++        }
++    }
++
++    fn readExact(fd: std.c.fd_t, buf: []u8) !void {
++        var off: usize = 0;
++        while (off < buf.len) {
++            const n = std.c.recv(fd, buf.ptr + off, buf.len - off, 0);
++            if (n > 0) {
++                off += @intCast(n);
++                continue;
++            }
++            if (n < 0 and std.c._errno().* == @backingInt(std.posix.E.INTR)) continue;
++            return error.VisionIo;
++        }
++    }
++
++    pub fn rpc(self: *const Sidecar, a: Allocator, req_json: []const u8) !struct { hdr: json.Value, blob: []u8 } {
++        if (req_json.len > (256 << 20)) return error.VisionProtocol;
++        const fd = try self.connect();
++        defer _ = std.c.close(fd);
++        var len_buf: [4]u8 = undefined;
++        std.mem.writeInt(u32, &len_buf, @intCast(req_json.len), .little);
++        try writeAll(fd, &len_buf);
++        try writeAll(fd, req_json);
++
++        var hdr_len_buf: [4]u8 = undefined;
++        try readExact(fd, &hdr_len_buf);
++        const hdr_len = std.mem.readInt(u32, &hdr_len_buf, .little);
++        if (hdr_len == 0 or hdr_len > (64 << 20)) return error.VisionProtocol;
++        const hdr_bytes = try a.alloc(u8, hdr_len);
++        try readExact(fd, hdr_bytes);
++
++        var blob_len_buf: [8]u8 = undefined;
++        try readExact(fd, &blob_len_buf);
++        const blob_len = std.mem.readInt(u64, &blob_len_buf, .little);
++        if (blob_len > (512 << 20)) return error.VisionProtocol;
++        const blob = try a.alloc(u8, @intCast(blob_len));
++        errdefer a.free(blob);
++        if (blob_len > 0) try readExact(fd, blob);
++
++        const parsed = switch (try json.parseText(a, hdr_bytes)) {
++            .ok => |v| v,
++            .err => return error.VisionProtocol,
++        };
++        if (parsed != .object) return error.VisionProtocol;
++        const ok = parsed.get("ok") orelse return error.VisionProtocol;
++        if (ok != .bool or !ok.bool) {
++            if (parsed.strField("code")) |code| {
++                if (std.mem.eql(u8, code, "too_many_rows")) return error.TooManyRows;
++            }
++            return error.VisionFailed;
++        }
++        return .{ .hdr = parsed, .blob = blob };
++    }
++
++    /// Encode one image through the sidecar; returns BF16 [rows, dim] rows packed into `PreparedImage.pixels`.
++    pub fn prepare(ctx: *anyopaque, a: Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
++        const self: *const Sidecar = @ptrCast(@alignCast(ctx));
++        if ((self.dim & 1) != 0) return error.VisionProtocol;
++        const enc_len = std.base64.standard.Encoder.calcSize(bytes.len);
++        const b64 = try a.alloc(u8, enc_len);
++        defer a.free(b64);
++        _ = std.base64.standard.Encoder.encode(b64, bytes);
++
++        const cap = @min(max_tokens, self.max_rows);
++        if (cap == 0) return error.TooManyRows;
++        const req = try std.fmt.allocPrint(a, "{{\"images\":[{{\"data\":\"{s}\"}}],\"max_rows\":{d}}}", .{ b64, cap });
++        defer a.free(req);
++
++        const res = try self.rpc(a, req);
++        defer a.free(res.blob);
++        const imgs = res.hdr.get("images") orelse return error.VisionProtocol;
++        if (imgs != .array or imgs.array.len != 1 or imgs.array[0] != .object) return error.VisionProtocol;
++        const info = imgs.array[0];
++        const rows_v = info.get("rows") orelse return error.VisionProtocol;
++        const rows_i = rows_v.int64() orelse return error.VisionProtocol;
++        if (rows_i <= 0 or rows_i > cap) return error.VisionProtocol;
++        const rows: u32 = @intCast(rows_i);
++        const hash_v = info.get("hash") orelse return error.VisionProtocol;
++        const hash: u64 = if (hash_v == .int) (std.fmt.parseInt(u64, hash_v.int, 10) catch return error.VisionProtocol) else return error.VisionProtocol;
++
++        const expected_bytes: usize = std.math.mul(usize, rows, @as(usize, self.dim) * 2) catch return error.VisionProtocol;
++        if (res.blob.len != expected_bytes) return error.VisionProtocol;
++        const pixels = try a.alloc(f32, expected_bytes / 4);
++        @memcpy(std.mem.sliceAsBytes(pixels), res.blob);
++        return .{ .pixels = pixels, .gh = rows, .gw = self.dim, .tokens = rows, .hash = hash };
++    }
++
++    pub fn explain(err: anyerror) ?[]const u8 {
++        return switch (err) {
++            error.VisionConnect => "vision encoder sidecar is unreachable (TF_DSV41_VISION_ADDR)",
++            error.TooManyRows => "image exceeds the visual-token budget (TF_DSV41_VISION_MAX_ROWS)",
++            error.VisionFailed => "vision encoder rejected the image",
++            error.VisionProtocol, error.VisionIo => "vision encoder sidecar protocol error",
++            error.VisionWidth => "vision encoder row width does not match model hidden size",
++            else => null,
++        };
++    }
++};
++
++test "vision_sidecar: parseAddr accepts IPv4 and localhost host:port and rejects malformed strings" {
++    const t = std.testing;
++    const a1 = Sidecar.parseAddr("127.0.0.1:18950").?;
++    try t.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, &a1.host);
++    try t.expectEqual(@as(u16, 18950), a1.port);
++    const a2 = Sidecar.parseAddr(" localhost:9001 ").?;
++    try t.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, &a2.host);
++    try t.expectEqual(@as(u16, 9001), a2.port);
++    const a3 = Sidecar.parseAddr("192.0.2.11:18950").?;
++    try t.expectEqualSlices(u8, &.{ 192, 0, 2, 11 }, &a3.host);
++    try t.expectEqual(@as(u16, 18950), a3.port);
++    for ([_][]const u8{ "", "   ", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:70000", ":18950", "1.2.3:80", "1.2.3.4.5:80", "256.0.0.1:80", "example.com:80" }) |bad| {
++        try t.expect(Sidecar.parseAddr(bad) == null);
++    }
++}
++
++test "vision_sidecar: loopback RPC round-trip unpacks BF16 rows and maps sidecar errors" {
++    const t = std.testing;
++    const lfd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
++    try t.expect(lfd >= 0);
++    defer _ = std.c.close(lfd);
++    var laddr: std.c.sockaddr.in = .{ .family = std.posix.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
++    try t.expectEqual(@as(c_int, 0), std.c.bind(lfd, @ptrCast(&laddr), @sizeOf(std.c.sockaddr.in)));
++    var alen: std.c.socklen_t = @sizeOf(std.c.sockaddr.in);
++    try t.expectEqual(@as(c_int, 0), std.c.getsockname(lfd, @ptrCast(&laddr), &alen));
++    try t.expectEqual(@as(c_int, 0), std.c.listen(lfd, 4));
++    const port = std.mem.bigToNative(u16, laddr.port);
++
++    const Server = struct {
++        fn run(fd: std.c.fd_t) void {
++            const replies = [_]struct { hdr: []const u8, blob: []const u8 }{
++                .{ .hdr = "{\"ok\":true,\"images\":[{\"rows\":2,\"hash\":123456789}]}", .blob = &[_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 } },
++                .{ .hdr = "{\"ok\":false,\"code\":\"too_many_rows\",\"error\":\"too big\"}", .blob = "" },
++                .{ .hdr = "{\"ok\":true,\"images\":[{\"rows\":2,\"hash\":1}]}", .blob = "short" },
++            };
++            for (replies) |rep| {
++                const cfd = std.c.accept(fd, null, null);
++                if (cfd < 0) return;
++                defer _ = std.c.close(cfd);
++                var lb: [4]u8 = undefined;
++                Sidecar.readExact(cfd, &lb) catch return;
++                const n = std.mem.readInt(u32, &lb, .little);
++                var skip: [256]u8 = undefined;
++                var rem: usize = n;
++                while (rem > 0) {
++                    const take = @min(rem, skip.len);
++                    Sidecar.readExact(cfd, skip[0..take]) catch return;
++                    rem -= take;
++                }
++                var hl: [4]u8 = undefined;
++                var bl: [8]u8 = undefined;
++                std.mem.writeInt(u32, &hl, @intCast(rep.hdr.len), .little);
++                std.mem.writeInt(u64, &bl, @intCast(rep.blob.len), .little);
++                Sidecar.writeAll(cfd, &hl) catch return;
++                Sidecar.writeAll(cfd, rep.hdr) catch return;
++                Sidecar.writeAll(cfd, &bl) catch return;
++                Sidecar.writeAll(cfd, rep.blob) catch return;
++            }
++        }
++    };
++    const th = try std.Thread.spawn(.{}, Server.run, .{lfd});
++    defer th.join();
++
++    var sc: Sidecar = .{ .port = port, .dim = 4, .max_rows = 16 };
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const got = try Sidecar.prepare(&sc, arena.allocator(), "png", 16);
++    try t.expectEqual(@as(u32, 2), got.tokens);
++    try t.expectEqual(@as(u64, 123456789), got.hash);
++    try t.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }, std.mem.sliceAsBytes(got.pixels));
++    try t.expectError(error.TooManyRows, Sidecar.prepare(&sc, arena.allocator(), "png", 0));
++    try t.expectError(error.TooManyRows, Sidecar.prepare(&sc, arena.allocator(), "png", 16));
++    try t.expectError(error.VisionProtocol, Sidecar.prepare(&sc, arena.allocator(), "png", 16));
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 4753299e22..6126144966 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -11,6 +11,9 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_COPY_SKIP_DRAFT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PREDICTION", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables OpenAI `prediction` field copy-drafting; requires TF_DSV41_COPY_DRAFTER=1 or TF_DSV41_LOOKUP_PLAN=1; default 0)" },
+     .{ .name = "TF_DSV41_PREDICTION_MAX", .scope = .dsv41, .kind = .u32, .max = 262144, .forms = "0..262144 max tokenized prediction tokens per request (default 65536)" },
++    .{ .name = "TF_DSV41_VISION_ADDR", .scope = .dsv41, .kind = .path, .forms = "IPv4 or localhost host:port of the DeepSeek-V4.1 vision encoder sidecar" },
++    .{ .name = "TF_DSV41_VISION_MAX_IMAGES", .scope = .dsv41, .kind = .u32, .min = 1, .max = 100, .forms = "1..100 max images per request (default 50, or --vision-max-images)" },
++    .{ .name = "TF_DSV41_VISION_MAX_ROWS", .scope = .dsv41, .kind = .u32, .min = 4, .max = 110000, .forms = "4..110000 max total visual tokens per request (default 40000, or --vision-image-tokens)" },
+     .{ .name = "TF_DSV41_GM_V3", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_RG_TC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_DENSE_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+-- 
+2.56.0
+

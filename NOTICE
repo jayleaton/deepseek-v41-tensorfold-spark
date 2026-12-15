@@ -100,6 +100,22 @@ MiaAI-Lab DeepSeek-V4.1-Flash-1214 2x DGX Sparks recipe (patches/0021, patches/0
   unmasking in assistant turns (patch 0073, commit dfd077721e737c47259b479e02f3ce3a3f38204d). Each patch notes
   the changes made relative to upstream (Apache-2.0, section 4).
 
+  Multimodal vision sidecar and CUDA bridge (patches/0028, scripts/vision/vision_encoder.py):
+    Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks (Apache License 2.0, commit
+    f0e2a372bf9687d762f57b947834fbf6ce3ebeba, patch 0074 and tools/vision/vision_encoder.py, itself adapted from
+    MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks, Apache License 2.0). Changes made relative to upstream:
+    image-only protocol (video sidecar removed); zero-CUDA-kernel stream-ordered DtoD copies and memsets for
+    row fill, Engram keep mask, and bias_vl split/merge; full 32-slot and piece-prefill (begin/piece/finish/tail)
+    lifecycle with session-cache isolation and eager GPU row release; MSG_NOSIGNAL/EINTR/timeout hardening on
+    the TCP client; `config.json` vision_config loading, native.safetensors fallback, per-image budget resizing,
+    and inline-base64-only input validation; retains the f0e2a372bf per-image intermediate cleanup plus
+    gc.collect()/torch.cuda.empty_cache() in finally, and pins all CUDA work to one persistent worker
+    thread so ephemeral TCP threads do not accumulate per-thread cuBLAS workspaces; preserves float32
+    RMSNorm weights via default bfloat16 dtype; clears `image_rows` before `block_prefill.planRuns`
+    so concurrent multi-segment text prefill roles remain planned when `TF_DSV41_BIAS_VL=1`.
+  scripts/vision/inference/{vision.py,image_processor.py,config.json} are DeepSeek's reference vision modules
+  from deepseek-ai/DeepSeek-V4.1-Flash-1214 (Copyright (c) 2023-2026 DeepSeek, MIT License).
+
 MMLU (bench/data/mmlu200.jsonl)
   200 questions of the MMLU test set (Hendrycks et al., https://github.com/hendrycks/test), MIT License.
 
