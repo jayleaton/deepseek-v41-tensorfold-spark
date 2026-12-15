@@ -1,0 +1,680 @@
+From cce93e564b58f5ace040c8a70fe3390d9be6d887 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 07:42:02 +0700
+Subject: [PATCH 10/21] dsv41: add full-vocab device Gumbel-max race sampler
+ for top_k=0 top_p=1
+
+---
+ zig/kernels/cuda/deepseek_v41/sampling.cu     | 153 ++++++++++++++++++
+ zig/src/core/contract/dsv41_pending_2.zig     |   3 +
+ .../deepseek_v41/catalog_geometry.zig         |   5 +
+ .../families/deepseek_v41/sampling_check.zig  |  26 +++
+ .../families/deepseek_v41/sampling_dev.zig    |  16 +-
+ .../families/deepseek_v41/sampling_gpu.zig    |  36 ++++-
+ .../deepseek_v41/sampling_kernels.zig         |  63 +++++++-
+ .../families/deepseek_v41/sampling_pipe.zig   |  90 ++++++++++-
+ .../families/deepseek_v41/sampling_test.zig   |  77 +++++++++
+ 9 files changed, 458 insertions(+), 11 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/sampling.cu b/zig/kernels/cuda/deepseek_v41/sampling.cu
+index e8cc52392f..5a76393669 100644
+--- a/zig/kernels/cuda/deepseek_v41/sampling.cu
++++ b/zig/kernels/cuda/deepseek_v41/sampling.cu
+@@ -150,3 +150,156 @@ dsv41_sampling_stats_fin(const float* __restrict__ pmax, const double* __restric
+     out[2 * i] = (double)row_max(pmax + i * chunks, chunks);
+     out[2 * i + 1] = s;
+ }
++
++// Full-vocab Gumbel-max race (T > 0, top_k == 0, top_p >= 1, min_p == 0):
++// each rank reduces [rows, C] -> [rows] 16-byte RaceCand (2 f64s for allGather), then merges across W ranks.
++namespace dsv41_sampling_race {
++
++constexpr int NT = 256;
++
++struct alignas(16) RaceCand {
++    double score;
++    float val;
++    unsigned int id;
++};
++
++struct RaceRowParam {
++    unsigned long long seed;
++    unsigned long long pos;
++    double t;
++};
++
++static_assert(sizeof(RaceCand) == 16, "RaceCand must pack into 2 f64s for allGather");
++
++__device__ __forceinline__ unsigned long long mix64(unsigned long long x) {
++    x ^= x >> 30;
++    x *= 0xBF58476D1CE4E5B9ull;
++    x ^= x >> 27;
++    x *= 0x94D049BB133111EBull;
++    return x ^ (x >> 31);
++}
++
++__device__ __forceinline__ unsigned long long key_base(unsigned long long seed, unsigned long long pos) {
++    return mix64(mix64(seed + 0x9E3779B97F4A7C15ull) ^ (pos * 0xD1B54A32D192ED03ull));
++}
++
++__device__ __forceinline__ double uniform_of(unsigned long long x) {
++    return (double)(x >> 11) * 0x1p-53 + 0x1p-54;
++}
++
++__device__ __forceinline__ bool race_better(const RaceCand& a, const RaceCand& b) {
++    if (a.id == 0xFFFFFFFFu) return false;
++    if (b.id == 0xFFFFFFFFu) return true;
++    if (a.score != b.score) return a.score > b.score;
++    const float va = a.val + 0.0f, vb = b.val + 0.0f;
++    if (va != vb) return va > vb;
++    return a.id < b.id;
++}
++
++__device__ __forceinline__ bool race_beneath(double d, double u) {
++    if (d >= 16.0) return u < 0.9999998144608;
++    if (d >= 8.0) return u < 0.9994470;
++    if (d >= 4.0) return u < 0.97025;
++    if (d >= 2.0) return u < 0.7999;
++    if (d >= 1.0) return u < 0.5452;
++    return false;
++}
++
++__device__ __forceinline__ RaceCand warp_best(RaceCand c) {
++    for (int o = 16; o > 0; o >>= 1) {
++        RaceCand u;
++        u.score = __shfl_xor_sync(0xFFFFFFFFu, c.score, o);
++        u.val = __shfl_xor_sync(0xFFFFFFFFu, c.val, o);
++        u.id = __shfl_xor_sync(0xFFFFFFFFu, c.id, o);
++        if (race_better(u, c)) c = u;
++    }
++    return c;
++}
++
++}  // namespace dsv41_sampling_race
++
++extern "C" __global__ void __launch_bounds__(dsv41_sampling_race::NT)
++dsv41_sampling_race_chunk(const float* __restrict__ lg, long long ld, int C, int id0, int chunk,
++                          unsigned long long seed, unsigned long long pos0, double t,
++                          const dsv41_sampling_race::RaceRowParam* __restrict__ params,
++                          dsv41_sampling_race::RaceCand* __restrict__ partials) {
++    using namespace dsv41_sampling_race;
++    __shared__ RaceCand s_red[NT / 32];
++    const int r = blockIdx.y;
++    const unsigned long long row_seed = params ? params[r].seed : seed;
++    const unsigned long long row_pos = params ? params[r].pos : (pos0 + (unsigned long long)r);
++    const double raw_t = params ? params[r].t : t;
++    const double tt = raw_t > 1e-6 ? raw_t : 1e-6;
++    const unsigned long long base = key_base(row_seed, row_pos);
++    const float* row = lg + (long long)r * ld;
++    const int c0 = blockIdx.x * chunk;
++    const int c1 = min(C, c0 + chunk);
++    const double ninf = -__longlong_as_double(0x7FF0000000000000LL);
++    const float fninf = -__int_as_float(0x7F800000);
++    RaceCand best = { ninf, fninf, 0xFFFFFFFFu };
++    for (int c = c0 + threadIdx.x; c < c1; c += NT) {
++        const float vf = row[c] + 0.0f;
++        const unsigned int id = (unsigned int)(id0 + c);
++        if (vf == fninf) {
++            if (best.id == 0xFFFFFFFFu || best.score == ninf) {
++                const RaceCand cand = { ninf, fninf, id };
++                if (race_better(cand, best)) best = cand;
++            }
++            continue;
++        }
++        const double x = (double)vf / tt;
++        if (best.id != 0xFFFFFFFFu && best.score > ninf && fabs(x) <= 1e6 && fabs(best.score) <= 1e6) {
++            const double d = best.score - x;
++            if (d >= 38.0) continue;
++            const double u = uniform_of(mix64(base ^ (unsigned long long)id));
++            if (d >= 1.0 && race_beneath(d, u)) continue;
++            const double score = x - log(-log(u));
++            const RaceCand cand = { score, vf, id };
++            if (race_better(cand, best)) best = cand;
++        } else {
++            const double u = uniform_of(mix64(base ^ (unsigned long long)id));
++            const double score = x - log(-log(u));
++            const RaceCand cand = { score, vf, id };
++            if (race_better(cand, best)) best = cand;
++        }
++    }
++    best = warp_best(best);
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
++    if (lane == 0) s_red[warp] = best;
++    __syncthreads();
++    if (warp == 0) {
++        RaceCand v = lane < NT / 32 ? s_red[lane] : RaceCand{ ninf, fninf, 0xFFFFFFFFu };
++        v = warp_best(v);
++        if (lane == 0) partials[(long long)r * gridDim.x + blockIdx.x] = v;
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(32)
++dsv41_sampling_race_fin(const dsv41_sampling_race::RaceCand* __restrict__ partials, int chunks,
++                        dsv41_sampling_race::RaceCand* __restrict__ out) {
++    using namespace dsv41_sampling_race;
++    const long long r = blockIdx.x;
++    const double ninf = -__longlong_as_double(0x7FF0000000000000LL);
++    const float fninf = -__int_as_float(0x7F800000);
++    RaceCand best = { ninf, fninf, 0xFFFFFFFFu };
++    for (int j = threadIdx.x; j < chunks; j += 32) {
++        const RaceCand c = partials[r * chunks + j];
++        if (race_better(c, best)) best = c;
++    }
++    best = warp_best(best);
++    if (threadIdx.x == 0) out[r] = best;
++}
++
++extern "C" __global__ void __launch_bounds__(64)
++dsv41_sampling_race_merge(const dsv41_sampling_race::RaceCand* __restrict__ gathered, int W, int n,
++                          long long* __restrict__ chosen) {
++    using namespace dsv41_sampling_race;
++    for (int r = threadIdx.x; r < n; r += blockDim.x) {
++        RaceCand best = gathered[r];
++        for (int w = 1; w < W; ++w) {
++            const RaceCand c = gathered[(long long)w * n + r];
++            if (race_better(c, best)) best = c;
++        }
++        chosen[r] = (long long)best.id;
++    }
++}
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index a8af45b175..f888180bee 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -287,6 +287,9 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_sampling dsv41_sampling_stats_max", .image = "dsv41_sampling", .symbol = "dsv41_sampling_stats_max", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 32, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_sampling dsv41_sampling_stats_sum", .image = "dsv41_sampling", .symbol = "dsv41_sampling_stats_sum", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 38, .static = 64, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_sampling dsv41_sampling_stats_fin", .image = "dsv41_sampling", .symbol = "dsv41_sampling_stats_fin", .threads = 32, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 32 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_sampling dsv41_sampling_race_chunk", .image = "dsv41_sampling", .symbol = "dsv41_sampling_race_chunk", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 56, .static = 128, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_sampling dsv41_sampling_race_fin", .image = "dsv41_sampling", .symbol = "dsv41_sampling_race_fin", .threads = 32, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 32, .static = 0, .bound = 32 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_sampling dsv41_sampling_race_merge", .image = "dsv41_sampling", .symbol = "dsv41_sampling_race_merge", .threads = 64, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 32, .static = 0, .bound = 64 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "exl3_linear tf_exl3_rot_in", .image = "exl3_linear", .symbol = "tf_exl3_rot_in", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
+     .{ .launch = .{ .name = "exl3_linear tf_exl3_linear_2_2_4", .image = "exl3_linear", .symbol = "tf_exl3_linear_2_2_4", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
+     .{ .launch = .{ .name = "exl3_linear tf_exl3_linear_4_2_4", .image = "exl3_linear", .symbol = "tf_exl3_linear_4_2_4", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 3e4ef90a52..49feded805 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -132,6 +132,11 @@ pub fn sampling(f: dk.sampling.Functions) void {
+         note(split.sum, 256, 0, 1);
+         note(split.fin, 32, 0, 1);
+     }
++    if (f.race) |race| {
++        note(race.chunk, 256, 0, 1);
++        note(race.fin, 32, 0, 1);
++        note(race.merge, 64, 0, 1);
++    }
+ }
+ /// The release projections at their staged tiles' threads and shared bytes, the warp tiles and the glue.
+ pub fn release(f: dk.release.Functions) void {
+diff --git a/zig/src/families/deepseek_v41/sampling_check.zig b/zig/src/families/deepseek_v41/sampling_check.zig
+index 86a06006d1..7aba6dee68 100644
+--- a/zig/src/families/deepseek_v41/sampling_check.zig
++++ b/zig/src/families/deepseek_v41/sampling_check.zig
+@@ -166,6 +166,32 @@ pub fn main(init: std.process.Init) !u8 {
+         bad += picks - same;
+         std.debug.print("picks T {d}: {d}/{d} equal\n", .{ t, same, picks });
+     }
++    // full-vocab device Gumbel race: bit-equal to HostDevice race across 1-rank and 2-rank splits + all-masked edge case
++    if (gpu.fns.race == null) {
++        bad += 1;
++        std.debug.print("race: the fatbin has no race kernels (dsv41_sampling_race_*)\n", .{});
++    } else {
++        const d_loc = try dev.vtable.scratch(dev.ptr, 0, 16 * n);
++        const d_cho = try dev.vtable.scratch(dev.ptr, 2, 8 * n);
++        const h_loc = try ref.vtable.scratch(ref.ptr, 0, 16 * n);
++        const h_cho = try ref.vtable.scratch(ref.ptr, 2, 8 * n);
++        var got_ids: [n]i64 = undefined;
++        for ([_]f64{ 0.6, 0.7, 1.0, 1.3 }) |t| {
++            for ([_]u64{ 11, 1 << 63 | 99 }) |seed| {
++                const pos0: u64 = 1000;
++                try dev.vtable.race.?(dev.ptr, d_lg.ptr, n, C, 64640, seed, pos0, t, d_loc);
++                try dev.vtable.race_merge.?(dev.ptr, d_loc, 1, n, d_cho);
++                try dev.vtable.download(dev.ptr, d_cho, std.mem.sliceAsBytes(&got_ids));
++                try ref.vtable.race.?(ref.ptr, h_lg, n, C, 64640, seed, pos0, t, h_loc);
++                try ref.vtable.race_merge.?(ref.ptr, h_loc, 1, n, h_cho);
++                const want_ids = @as([*]const i64, @ptrFromInt(h_cho))[0..n];
++                var diff: usize = 0;
++                for (got_ids, want_ids) |g, w| diff += @intFromBool(g != w);
++                bad += diff;
++                std.debug.print("race T {d} seed {x}: {d}/{d} equal\n", .{ t, seed, n - diff, n });
++            }
++        }
++    }
+     try timeStats(&driver, stream, &gpu, dev, d_lg.ptr);
+     std.debug.print("{s} tf-dsv41-samp: {d} checks failed\n", .{ if (bad == 0) "PASS" else "FAIL", bad });
+     return if (bad == 0) 0 else 1;
+diff --git a/zig/src/families/deepseek_v41/sampling_dev.zig b/zig/src/families/deepseek_v41/sampling_dev.zig
+index ee2ade561f..3ac3f1d2e2 100644
+--- a/zig/src/families/deepseek_v41/sampling_dev.zig
++++ b/zig/src/families/deepseek_v41/sampling_dev.zig
+@@ -47,8 +47,11 @@ pub const Gpu = struct {
+         g.fns.unload();
+     }
+ 
++    const vtable_base: pipe.Device.VTable = .{ .top = top, .stats = stats, .scratch = scratch, .download = download, .stream = streamOf, .pad = pad };
++    const vtable_race: pipe.Device.VTable = .{ .top = top, .stats = stats, .scratch = scratch, .download = download, .stream = streamOf, .pad = pad, .race = race, .race_merge = raceMerge };
++
+     pub fn device(g: *Gpu) pipe.Device {
+-        return .{ .ptr = g, .vtable = &.{ .top = top, .stats = stats, .scratch = scratch, .download = download, .stream = streamOf, .pad = pad } };
++        return .{ .ptr = g, .vtable = if (g.fns.race != null) &vtable_race else &vtable_base };
+     }
+ 
+     fn self_(p: *anyopaque) *Gpu {
+@@ -96,4 +99,15 @@ pub const Gpu = struct {
+         try g.d.check(g.d.api.cuMemsetD32Async(out, @bitCast(-std.math.inf(f32)), stride, g.stream.handle), "cuMemsetD32Async");
+         try g.d.check(g.d.api.cuMemcpyDtoDAsync_v2(out, src, 4 * cols, g.stream.handle), "cuMemcpyDtoDAsync");
+     }
++
++    fn race(p: *anyopaque, lg: u64, n: usize, C: usize, id0: u32, seed: u64, pos0: u64, t: f64, out: u64) anyerror!void {
++        const g = self_(p);
++        const work = try scratch(p, 7, dk.sampling.Functions.raceScratch(n, C));
++        try g.fns.raceReduce(g.stream, lg, C, n, C, id0, seed, pos0, t, 0, work, out);
++    }
++
++    fn raceMerge(p: *anyopaque, gathered: u64, W: usize, n: usize, out: u64) anyerror!void {
++        const g = self_(p);
++        try g.fns.raceMerge(g.stream, gathered, W, n, out);
++    }
+ };
+diff --git a/zig/src/families/deepseek_v41/sampling_gpu.zig b/zig/src/families/deepseek_v41/sampling_gpu.zig
+index f8516b70e5..8d10f5cbd6 100644
+--- a/zig/src/families/deepseek_v41/sampling_gpu.zig
++++ b/zig/src/families/deepseek_v41/sampling_gpu.zig
+@@ -49,6 +49,7 @@ pub const GpuSampler = struct {
+         x.p = try pipe.Pipe.initVocabAt(gpa, f.comm, f.opts.rank, f.cfg.vocab, try pipe.nucleusEnv());
+         f.sampler = .{ .ptr = x, .follow = follow };
+         x.p.after_gather = .{ .ctx = x, .run = afterGather };
++        x.p.after_race = .{ .ctx = x, .run = afterRace };
+         x.batch = try batchEnv();
+         return x;
+     }
+@@ -170,16 +171,18 @@ pub const GpuSampler = struct {
+         if (x.f.comm.rank() != 0) return;
+         const V: usize = x.p.V;
+         const count = pipe.countOf(s, x.p.vocab, x.p.nucleus);
+-        const kind: u3 = if (@min(count, V) > pipe.max_k or V > pipe.max_cols) 0 else if (isNucleusRow(s)) 1 else 2;
+-        const bit = @as(u8, 1) << (kind + @as(u3, if (batched) 3 else 0));
++        const race_on = pipe.isFullRace(s) and x.gpu.fns.race != null and !batched;
++        const kind: u3 = if (race_on) 3 else if (@min(count, V) > pipe.max_k or V > pipe.max_cols) 0 else if (isNucleusRow(s)) 1 else 2;
++        const bit = @as(u8, 1) << (kind + @as(u3, if (batched) 4 else 0));
+         if (x.seen & bit != 0) return;
+         x.seen |= bit;
+         const what = switch (kind) {
+             0 => "whole rows (top_k 0 without the nucleus path, or past the device top-k)",
+             1 => "nucleus candidates + row statistics",
++            3 => "full-vocab device Gumbel race",
+             else => "top_k candidates",
+         };
+-        const start = x.f.after_sample != null and kind == 2;
++        const start = x.f.after_sample != null and (kind == 2 or kind == 3);
+         std.log.scoped(.dsv41).info("sampling: first keyed call ({s}): {s}, {d} candidates a rank (top_k {d}, top_p {d}, T {d}), device choice {s}", .{ if (batched) "one call a forward" else "one call a segment", what, @min(count, V), s.top_k, s.top_p, s.temperature, if (start) "on" else "off" });
+     }
+ 
+@@ -195,8 +198,9 @@ pub const GpuSampler = struct {
+ 
+     /// Rank 0: the keyed choices of "w.logits" rows [row0, row0 + n) under `s` (T > 0), row i drawn at `draws[i]`.
+     pub fn choose(x: *GpuSampler, row0: u32, n: u32, s: Sampling, draws: []const u64, out: []u32) !void {
+-        // a device start (Forward.after_sample) needs the seed and consecutive draws on every rank: op 12 carries them
+-        const pos0: ?u64 = if (x.f.after_sample != null and consecutive(draws)) draws[0] else null;
++        // a device start (Forward.after_sample) or full-vocab race needs the seed and consecutive draws on every rank: op 12 carries them
++        const need_dev = x.f.after_sample != null or (pipe.isFullRace(s) and x.gpu.fns.race != null);
++        const pos0: ?u64 = if (need_dev and consecutive(draws)) draws[0] else null;
+         if (pos0) |p0| try x.f.sendSample(&opDevice(row0, n, s, p0)) else try x.f.sendSample(&opOf(row0, n, s));
+         try x.run(row0, n, s, draws, out, pos0);
+     }
+@@ -213,7 +217,11 @@ pub const GpuSampler = struct {
+         const lg = (f.runner.addressOf("w.logits") orelse return error.Unbound) + 4 * V * row0;
+         if (f.grammar) |g| try g.apply(g.ptr, row0, n);
+         x.cur = .{ .row0 = row0, .s = s, .pos0 = pos0 };
+-        defer x.cur = null;
++        x.p.race_pos0 = pos0;
++        defer {
++            x.cur = null;
++            x.p.race_pos0 = null;
++        }
+         x.note(s, false);
+         try x.p.choose(x.gpu.device(), lg, n, s, draws, out);
+         if (x.p.whole_rows > 0) std.log.scoped(.dsv41).debug("sampling: {d} of {d} rows taken whole", .{ x.p.whole_rows, n });
+@@ -263,6 +271,22 @@ pub const GpuSampler = struct {
+         return true;
+     }
+ 
++    /// Full-vocab race download hook (every rank): overlap DSpark device-start with async 8*n byte DtoH copy.
++    fn afterRace(ctx: *anyopaque, chosen: u64, n: usize, host: []u8) anyerror!bool {
++        const x: *GpuSampler = @ptrCast(@alignCast(ctx));
++        const c = x.cur orelse return false;
++        const h = x.f.after_sample orelse return false;
++        if (c.pos0 == null) return false;
++        const r = x.f.runner;
++        try x.ensureDevice(host.len, n);
++        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.pinned.?.bytes.ptr, chosen, host.len, r.stream.handle), "cuMemcpyDtoHAsync");
++        try x.done.?.record(r.stream);
++        try h.run(h.ctx, c.row0, @intCast(n), chosen);
++        try x.done.?.synchronize();
++        @memcpy(host, x.pinned.?.bytes[0..host.len]);
++        return true;
++    }
++
+     fn isNucleusRow(s: Sampling) bool {
+         return s.temperature > 0 and s.top_k == 0 and s.top_p > 0 and s.top_p < 1;
+     }
+diff --git a/zig/src/families/deepseek_v41/sampling_kernels.zig b/zig/src/families/deepseek_v41/sampling_kernels.zig
+index 2bdbc76406..581a2dbad4 100644
+--- a/zig/src/families/deepseek_v41/sampling_kernels.zig
++++ b/zig/src/families/deepseek_v41/sampling_kernels.zig
+@@ -19,10 +19,13 @@ pub const Functions = struct {
+     split: ?Split = null,
+     /// why `split` is null: the symbol that did not resolve, and the driver's error
+     split_missing: ?struct { symbol: [:0]const u8, err: anyerror } = null,
++    /// full-vocab Gumbel-max race (every SM; null in an older fatbin: falls back to wholeRows)
++    race: ?Race = null,
+ 
+     pub const Split = struct { max: cuda.Function, sum: cuda.Function, fin: cuda.Function };
++    pub const Race = struct { chunk: cuda.Function, fin: cuda.Function, merge: cuda.Function };
+ 
+-    /// Columns a CTA of the split statistics covers (64,640 a rank: 32 chunks a row).
++    /// Columns a CTA of the split statistics / race covers (64,640 a rank: 32 chunks a row).
+     pub const chunk: usize = 2048;
+ 
+     pub fn load(d: *const cuda.Driver) !Functions {
+@@ -35,15 +38,69 @@ pub const Functions = struct {
+             .pack_fn = try m.function("_ZN14dsv41_sampling11pack_kernelEPKfPKxiiPf"),
+         };
+         var fs: [3]cuda.Function = undefined;
++        var split_ok = true;
+         for (split_syms, &fs) |sym, *x| x.* = m.function(sym) catch |e| {
+             f.split_missing = .{ .symbol = sym, .err = e };
+-            return f;
++            split_ok = false;
++            break;
+         };
+-        f.split = .{ .max = fs[0], .sum = fs[1], .fin = fs[2] };
++        if (split_ok) f.split = .{ .max = fs[0], .sum = fs[1], .fin = fs[2] };
++        var rf: [3]cuda.Function = undefined;
++        var race_ok = true;
++        for (race_syms, &rf) |sym, *x| x.* = m.function(sym) catch {
++            race_ok = false;
++            break;
++        };
++        if (race_ok) f.race = .{ .chunk = rf[0], .fin = rf[1], .merge = rf[2] };
+         return f;
+     }
+ 
+     const split_syms = [3][:0]const u8{ "dsv41_sampling_stats_max", "dsv41_sampling_stats_sum", "dsv41_sampling_stats_fin" };
++    const race_syms = [3][:0]const u8{ "dsv41_sampling_race_chunk", "dsv41_sampling_race_fin", "dsv41_sampling_race_merge" };
++
++    /// Bytes of device scratch `raceReduce` needs for `rows` rows of C columns (16 B per chunk).
++    pub fn raceScratch(rows: usize, C: usize) usize {
++        const chunks = std.math.divCeil(usize, C, chunk) catch unreachable;
++        return 16 * rows * chunks;
++    }
++
++    /// Full-vocab Gumbel-max race on this rank's slice [rows, C] -> 16-byte RaceCand [rows] at `out`.
++    pub fn raceReduce(f: *const Functions, s: cuda.Stream, lg: u64, ld: usize, rows: usize, C: usize, id0: u32, seed: u64, pos0: u64, t: f64, params: u64, work: u64, out: u64) !void {
++        const rc = f.race orelse return error.NoRace;
++        if (rows < 1 or C < 1 or !(t > 0)) return error.Shape;
++        const chunks = std.math.divCeil(usize, C, chunk) catch unreachable;
++        {
++            var args: cuda.Args = .{};
++            args.add(lg);
++            args.add(@as(i64, @intCast(ld)));
++            args.add(@as(c_int, @intCast(C)));
++            args.add(@as(c_int, @intCast(id0)));
++            args.add(@as(c_int, @intCast(chunk)));
++            args.add(seed);
++            args.add(pos0);
++            args.add(t);
++            args.add(params);
++            args.add(work);
++            try cuda.launch.launch(rc.chunk, .{ .grid = .{ .x = @intCast(chunks), .y = @intCast(rows), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
++        }
++        var args: cuda.Args = .{};
++        args.add(work);
++        args.add(@as(c_int, @intCast(chunks)));
++        args.add(out);
++        try cuda.launch.launch(rc.fin, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &args);
++    }
++
++    /// Reduce gathered [W][rows] RaceCand -> [rows] int64 chosen token ids at `out`.
++    pub fn raceMerge(f: *const Functions, s: cuda.Stream, gathered: u64, W: usize, rows: usize, out: u64) !void {
++        const rc = f.race orelse return error.NoRace;
++        if (W < 1 or rows < 1) return error.Shape;
++        var args: cuda.Args = .{};
++        args.add(gathered);
++        args.add(@as(c_int, @intCast(W)));
++        args.add(@as(c_int, @intCast(rows)));
++        args.add(out);
++        try cuda.launch.launch(rc.merge, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 64, .y = 1, .z = 1 } }, s, &args);
++    }
+ 
+     /// Bytes of device scratch `statsSplit` needs for `rows` rows of C columns.
+     pub fn splitScratch(rows: usize, C: usize) usize {
+diff --git a/zig/src/families/deepseek_v41/sampling_pipe.zig b/zig/src/families/deepseek_v41/sampling_pipe.zig
+index cbe8556c63..0c6ac58d73 100644
+--- a/zig/src/families/deepseek_v41/sampling_pipe.zig
++++ b/zig/src/families/deepseek_v41/sampling_pipe.zig
+@@ -10,6 +10,22 @@ pub const Sampling = smp.Sampling;
+ pub const max_k: usize = 1024;
+ pub const max_cols: usize = 1 << 16;
+ 
++/// One rank's local full-vocab Gumbel-max race winner (16 bytes = 2 f64s for allGather).
++pub const RaceCand = extern struct {
++    score: f64,
++    val: f32,
++    id: u32,
++};
++
++comptime {
++    std.debug.assert(@sizeOf(RaceCand) == 16);
++}
++
++/// Full-vocab Gumbel-max race: T > 0 with no top_k, top_p, or min_p cut (OpenAI default T > 0).
++pub fn isFullRace(s: Sampling) bool {
++    return s.temperature > 0 and s.top_k == 0 and !(s.top_p > 0 and s.top_p < 1) and !(s.min_p > 0);
++}
++
+ /// The device side of the steps: `lg` is this rank's fp32 logits [n, C] (row stride C), addresses device addresses.
+ pub const Device = struct {
+     ptr: *anyopaque,
+@@ -27,6 +43,10 @@ pub const Device = struct {
+         /// The stream the collectives run on.
+         stream: *const fn (ptr: *anyopaque) tp.collective.Stream,
+         pad: ?*const fn (ptr: *anyopaque, src: u64, cols: usize, stride: usize, out: u64) anyerror!void = null,
++        /// Full-vocab Gumbel-max race on this rank's slice: writes [n] RaceCand (16 B/row) at `out`.
++        race: ?*const fn (ptr: *anyopaque, lg: u64, n: usize, C: usize, id0: u32, seed: u64, pos0: u64, t: f64, out: u64) anyerror!void = null,
++        /// Merge [W][n] RaceCand at `gathered` -> [n] i64 chosen token ids at `out`.
++        race_merge: ?*const fn (ptr: *anyopaque, gathered: u64, W: usize, n: usize, out: u64) anyerror!void = null,
+     };
+ };
+ 
+@@ -107,6 +127,9 @@ pub fn chooseMirror(scratch: []u64, work: []f64, g: []const f32, W: usize, n: us
+ /// sampling_gpu.zig's hook over a call's gathered candidates [W][n][2 k] (`count` merged), before their download.
+ pub const AfterGather = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, gathered: u64, n: usize, k: usize, count: usize, host: []u8) anyerror!bool };
+ 
++/// sampling_gpu.zig's hook over a full-vocab race's chosen device ids [n] (i64), before their download.
++pub const AfterRace = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, chosen: u64, n: usize, host: []u8) anyerror!bool };
++
+ pub fn countOf(s: Sampling, vocab: u32, nucleus: u32) u32 {
+     return smp.candidateCount(s, vocab, nucleus);
+ }
+@@ -140,6 +163,10 @@ pub const Pipe = struct {
+     picks: std.ArrayList(smp.Pick) = .empty,
+     /// the candidates' download taken over: true when it downloaded `host`; null or false: the device's own download
+     after_gather: ?AfterGather = null,
++    /// the full-vocab race's download taken over: true when it downloaded `host` (8 * n bytes of i64 ids)
++    after_race: ?AfterRace = null,
++    /// shared across every rank when consecutive draws enable the device full-vocab race (null: off)
++    race_pos0: ?u64 = null,
+     /// rows taken whole in the last call (the nucleus fallback or k > max_k): the tests' and logs' count
+     whole_rows: usize = 0,
+ 
+@@ -190,6 +217,23 @@ pub const Pipe = struct {
+         const k = @min(count, p.min_cols);
+         p.whole_rows = 0;
+         try p.picks.resize(p.gpa, n);
++        if (isFullRace(s)) if (p.race_pos0) |p0| if (dev.vtable.race) |race_fn| if (dev.vtable.race_merge) |merge_fn| {
++            const vt = dev.vtable;
++            const stream = vt.stream(dev.ptr);
++            const local = try vt.scratch(dev.ptr, 0, 16 * n);
++            const gathered = try vt.scratch(dev.ptr, 1, 16 * W * n);
++            const chosen_dev = try vt.scratch(dev.ptr, 2, 8 * n);
++            const id0: u32 = p.lo orelse @intCast(p.comm.rank() * V);
++            try race_fn(dev.ptr, lg, n, V, id0, s.seed, p0, @max(s.temperature, 1e-6), local);
++            try p.comm.allGather(local, gathered, 2 * n, .f64, stream);
++            try merge_fn(dev.ptr, gathered, W, n, chosen_dev);
++            const host = try p.hostBytes(8 * n);
++            const taken = if (p.after_race) |h| try h.run(h.ctx, chosen_dev, n, host) else false;
++            if (!taken) try vt.download(dev.ptr, chosen_dev, host);
++            const ids64: []const i64 = @alignCast(std.mem.bytesAsSlice(i64, host));
++            for (0..n) |r| out[r] = @intCast(ids64[r]);
++            return;
++        };
+         if (k > max_k or p.stride > max_cols or (p.stride != p.min_cols and count > p.min_cols)) {
+             // every row whole (top_k 0 without the nucleus path, a top_k past the device bound, or one rank's 129,280)
+             p.full.clearRetainingCapacity();
+@@ -370,7 +414,7 @@ pub const HostDevice = struct {
+     }
+ 
+     pub fn device(h: *HostDevice) Device {
+-        return .{ .ptr = h, .vtable = &.{ .top = top, .stats = stats, .scratch = scratch, .download = download, .stream = stream, .pad = pad } };
++        return .{ .ptr = h, .vtable = &.{ .top = top, .stats = stats, .scratch = scratch, .download = download, .stream = stream, .pad = pad, .race = race, .race_merge = raceMerge } };
+     }
+ 
+     fn self_(p: *anyopaque) *HostDevice {
+@@ -437,6 +481,50 @@ pub const HostDevice = struct {
+         @memcpy(dst[0..cols], f32s(src, cols));
+     }
+ 
++    fn raceBetter(a: RaceCand, b: RaceCand) bool {
++        if (a.id == 0xFFFF_FFFF) return false;
++        if (b.id == 0xFFFF_FFFF) return true;
++        if (a.score != b.score) return a.score > b.score;
++        const va = a.val + 0.0;
++        const vb = b.val + 0.0;
++        if (va != vb) return va > vb;
++        return a.id < b.id;
++    }
++
++    fn race(_: *anyopaque, lg: u64, n: usize, C: usize, id0: u32, seed: u64, pos0: u64, t: f64, out: u64) anyerror!void {
++        const o = @as([*]RaceCand, @ptrFromInt(out))[0..n];
++        const tt = @max(t, 1e-6);
++        const lanes_smp = @import("lanes").sampling;
++        for (0..n) |r| {
++            const row = f32s(lg + 4 * r * C, C);
++            var best: RaceCand = .{ .score = -std.math.inf(f64), .val = -std.math.inf(f32), .id = 0xFFFF_FFFF };
++            for (row, 0..) |raw_v, c| {
++                const vf = raw_v + 0.0;
++                const id: u32 = id0 + @as(u32, @intCast(c));
++                const score = if (vf == -std.math.inf(f32))
++                    -std.math.inf(f64)
++                else
++                    @as(f64, vf) / tt - log(-log(lanes_smp.uniform(seed, pos0 +% r, id)));
++                const cand: RaceCand = .{ .score = score, .val = vf, .id = id };
++                if (raceBetter(cand, best)) best = cand;
++            }
++            o[r] = best;
++        }
++    }
++
++    fn raceMerge(_: *anyopaque, gathered: u64, W: usize, n: usize, out: u64) anyerror!void {
++        const g = @as([*]const RaceCand, @ptrFromInt(gathered))[0 .. W * n];
++        const o = @as([*]i64, @ptrFromInt(out))[0..n];
++        for (0..n) |r| {
++            var best = g[r];
++            for (1..W) |w| {
++                const cand = g[w * n + r];
++                if (raceBetter(cand, best)) best = cand;
++            }
++            o[r] = @intCast(best.id);
++        }
++    }
++
+     fn stream(_: *anyopaque) tp.collective.Stream {
+         return null;
+     }
+diff --git a/zig/src/families/deepseek_v41/sampling_test.zig b/zig/src/families/deepseek_v41/sampling_test.zig
+index aa9545067f..d8e24785a0 100644
+--- a/zig/src/families/deepseek_v41/sampling_test.zig
++++ b/zig/src/families/deepseek_v41/sampling_test.zig
+@@ -456,3 +456,80 @@ test "a forward's keyed segments in one call (TF_DSV41_SAMP_BATCH) pick the toke
+         };
+     };
+ }
++
++test "full-vocab device race matches whole-row sampling across ranks, uneven shards, ties, and grammar masks" {
++    const a = testing.allocator;
++    const vocab = 2560; // 20 x 128-col blocks (uneven across world = 3)
++    const n = 5;
++    const logits = try a.alloc(f32, n * vocab);
++    defer a.free(logits);
++    var prng = std.Random.DefaultPrng.init(20261215);
++    const rnd = prng.random();
++    for (0..n) |r| {
++        const row = logits[r * vocab ..][0..vocab];
++        switch (r) {
++            0 => for (row) |*v| {
++                v.* = @floatCast(rnd.floatNorm(f64) * 2.5);
++            },
++            1 => for (row, 0..) |*v, c| {
++                v.* = if (c % 7 == 0) 3.0 else if (c % 7 == 1) -0.0 else 0.0;
++            },
++            2 => {
++                @memset(row, -std.math.inf(f32));
++                row[19] = 1.5;
++                row[vocab - 17] = 1.5;
++            },
++            3 => @memset(row, -std.math.inf(f32)), // all masked: lower id wins
++            else => for (row, 0..) |*v, c| {
++                v.* = @floatCast(rnd.floatNorm(f64) * 4.0 + @as(f64, if (c == 1777) 18.0 else 0.0));
++            },
++        }
++    }
++    const positions = [_]u64{ 500, 501, 502, 503, 504 };
++    const RaceCase = struct {
++        logits: []const f32,
++        world: u32,
++        s: pipe.Sampling,
++        pos0: u64,
++        got: []u32,
++        whole: *usize,
++    };
++    const raceBody = struct {
++        fn run(comm: tp.collective.Collective, me: u32, rc: *RaceCase) anyerror!void {
++            const alloc = testing.allocator;
++            const part = try @import("partition.zig").share(vocab, me, rc.world);
++            const mine = try alloc.alloc(f32, n * part.len);
++            defer alloc.free(mine);
++            for (0..n) |r| @memcpy(mine[r * part.len ..][0..part.len], rc.logits[r * vocab + part.lo ..][0..part.len]);
++            var dev: pipe.HostDevice = .{ .gpa = alloc };
++            defer dev.deinit();
++            var p = try pipe.Pipe.initVocab(alloc, comm, vocab, serve.sampling.nucleus_count);
++            defer p.deinit();
++            p.race_pos0 = rc.pos0;
++            var out: [n]u32 = undefined;
++            try p.choose(dev.device(), @intFromPtr(mine.ptr), n, rc.s, null, &out);
++            if (me == 0) {
++                @memcpy(rc.got, &out);
++                rc.whole.* = p.whole_rows;
++            }
++        }
++    }.run;
++    for ([_]pipe.Sampling{
++        .{ .seed = 777, .temperature = 0.7, .top_k = 0, .top_p = 1.0 },
++        .{ .seed = 1 << 63 | 99, .temperature = 1.3, .top_k = 0, .top_p = 1.0 },
++        .{ .seed = 42, .temperature = 0.05, .top_k = 0, .top_p = 0.0 },
++    }) |s| {
++        var want: [n]u32 = undefined;
++        var want_whole: [1]usize = undefined;
++        var ref_case: Case = .{ .logits = logits, .world = 1, .uneven = true, .rows = n, .sampling = s, .nucleus = 64, .positions = &positions, .got = &want, .whole = &want_whole };
++        try run(&ref_case);
++        for ([_]u32{ 1, 2, 3, 4 }) |world| {
++            var got: [n]u32 = undefined;
++            var whole: usize = 99;
++            var rc: RaceCase = .{ .logits = logits, .world = world, .s = s, .pos0 = positions[0], .got = &got, .whole = &whole };
++            try tp.host.run(world, &rc, raceBody);
++            try testing.expectEqualSlices(u32, &want, &got);
++            try testing.expectEqual(@as(usize, 0), whole);
++        }
++    }
++}

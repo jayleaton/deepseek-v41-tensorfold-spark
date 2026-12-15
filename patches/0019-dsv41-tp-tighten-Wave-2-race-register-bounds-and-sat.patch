@@ -1,0 +1,127 @@
+From c19ebe302e343cd407ecf82700c74ac3242ab4c5 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:29:12 +0700
+Subject: [PATCH 19/21] dsv41/tp: tighten Wave 2 race register bounds and
+ satisfy lean/fmt checks
+
+---
+ zig/kernels/cuda/deepseek_v41/sampling.cu        |  3 +--
+ zig/src/core/contract/dsv41_pending_2.zig        |  6 +++---
+ zig/src/cuda/roce_bulk.zig                       | 16 +++++++++++-----
+ zig/src/fabric/tp/roce_bulk_session.zig          |  7 ++++---
+ zig/src/families/deepseek_v41/sampling_check.zig |  2 +-
+ zig/src/families/deepseek_v41/sampling_gpu.zig   |  2 +-
+ 6 files changed, 21 insertions(+), 15 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/sampling.cu b/zig/kernels/cuda/deepseek_v41/sampling.cu
+index 5a76393669..a479c816b2 100644
+--- a/zig/kernels/cuda/deepseek_v41/sampling.cu
++++ b/zig/kernels/cuda/deepseek_v41/sampling.cu
+@@ -151,8 +151,7 @@ dsv41_sampling_stats_fin(const float* __restrict__ pmax, const double* __restric
+     out[2 * i + 1] = s;
+ }
+ 
+-// Full-vocab Gumbel-max race (T > 0, top_k == 0, top_p >= 1, min_p == 0):
+-// each rank reduces [rows, C] -> [rows] 16-byte RaceCand (2 f64s for allGather), then merges across W ranks.
++// Full-vocab Gumbel-max race (T > 0, top_k == 0, top_p >= 1, min_p == 0): 16-byte RaceCand per row.
+ namespace dsv41_sampling_race {
+ 
+ constexpr int NT = 256;
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index c5146026e5..50dfa6fd4e 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -290,9 +290,9 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_sampling dsv41_sampling_stats_max", .image = "dsv41_sampling", .symbol = "dsv41_sampling_stats_max", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 32, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_sampling dsv41_sampling_stats_sum", .image = "dsv41_sampling", .symbol = "dsv41_sampling_stats_sum", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 38, .static = 64, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_sampling dsv41_sampling_stats_fin", .image = "dsv41_sampling", .symbol = "dsv41_sampling_stats_fin", .threads = 32, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 32 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_sampling dsv41_sampling_race_chunk", .image = "dsv41_sampling", .symbol = "dsv41_sampling_race_chunk", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 56, .static = 128, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_sampling dsv41_sampling_race_fin", .image = "dsv41_sampling", .symbol = "dsv41_sampling_race_fin", .threads = 32, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 32, .static = 0, .bound = 32 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_sampling dsv41_sampling_race_merge", .image = "dsv41_sampling", .symbol = "dsv41_sampling_race_merge", .threads = 64, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 32, .static = 0, .bound = 64 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_sampling dsv41_sampling_race_chunk", .image = "dsv41_sampling", .symbol = "dsv41_sampling_race_chunk", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 128, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_sampling dsv41_sampling_race_fin", .image = "dsv41_sampling", .symbol = "dsv41_sampling_race_fin", .threads = 32, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 24, .static = 0, .bound = 32 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_sampling dsv41_sampling_race_merge", .image = "dsv41_sampling", .symbol = "dsv41_sampling_race_merge", .threads = 64, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 30, .static = 0, .bound = 64 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "exl3_linear tf_exl3_rot_in", .image = "exl3_linear", .symbol = "tf_exl3_rot_in", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
+     .{ .launch = .{ .name = "exl3_linear tf_exl3_linear_2_2_4", .image = "exl3_linear", .symbol = "tf_exl3_linear_2_2_4", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
+     .{ .launch = .{ .name = "exl3_linear tf_exl3_linear_4_2_4", .image = "exl3_linear", .symbol = "tf_exl3_linear_4_2_4", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
+diff --git a/zig/src/cuda/roce_bulk.zig b/zig/src/cuda/roce_bulk.zig
+index cb1bfd67c4..6e21e3e93c 100644
+--- a/zig/src/cuda/roce_bulk.zig
++++ b/zig/src/cuda/roce_bulk.zig
+@@ -233,8 +233,14 @@ pub const BulkChannel = struct {
+ 
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const Driver, group: *const tp_group.Group, s: Stream, slot_bytes: usize) !?*BulkChannel {
+         const Ex = struct {
+-            group: *const tp_group.Group, d: *const Driver, s: Stream, rank: usize, world: usize,
+-            fn gather(self: @This(), comptime T: type, mine: T, out: []T) !void { try self.group.gather(T, self.d, self.s, mine, out); }
++            group: *const tp_group.Group,
++            d: *const Driver,
++            s: Stream,
++            rank: usize,
++            world: usize,
++            fn gather(self: @This(), comptime T: type, mine: T, out: []T) !void {
++                try self.group.gather(T, self.d, self.s, mine, out);
++            }
+         };
+         return initOver(gpa, io, d, Ex{ .group = group, .d = d, .s = s, .rank = group.rank, .world = group.world }, .{ .slot_bytes = slot_bytes });
+     }
+@@ -467,9 +473,9 @@ pub const BulkChannel = struct {
+                 const hi = ch.plan.pairs[dst].mine[s];
+                 const x = &ch.hcas[hi];
+                 while (x.outstanding >= send_depth / 2) {
+-            if (@atomicLoad(u32, &ch.ctrl()[c_abort], .monotonic) != 0) return error.ChannelAborted;
+-            try ch.drain(hi);
+-        }
++                    if (@atomicLoad(u32, &ch.ctrl()[c_abort], .monotonic) != 0) return error.ChannelAborted;
++                    try ch.drain(hi);
++                }
+                 const id: u64 = (@as(u64, seq) << 8) | dst;
+                 var flag_sge: verbs.Sge = .{ .addr = @intFromPtr(&seq_copy), .length = 4, .lkey = 0 };
+                 var flag_wr: verbs.SendWr = .{ .wr_id = id, .sg_list = &flag_sge, .num_sge = 1, .opcode = verbs.wr_rdma_write, .send_flags = verbs.send_signaled | verbs.send_inline, .remote_addr = ch.peer_addr[p] + ch.layout.flagAt(slot, me, s, ch.plan.stripes), .rkey = ch.peer_rkey[p][s] };
+diff --git a/zig/src/fabric/tp/roce_bulk_session.zig b/zig/src/fabric/tp/roce_bulk_session.zig
+index 9d88db5c7b..6dca647952 100644
+--- a/zig/src/fabric/tp/roce_bulk_session.zig
++++ b/zig/src/fabric/tp/roce_bulk_session.zig
+@@ -28,12 +28,13 @@ const BootstrapExchange = struct {
+ };
+ 
+ fn hasRoceEnv() bool {
+-    if (std.c.getenv("TF_ROCE_HCA")) |v| if (std.mem.span(v).len > 0) return true;
+-    if (std.c.getenv("NCCL_IB_HCA")) |v| if (std.mem.span(v).len > 0) return true;
++    const proc = @import("sys").environment.Process{};
++    if (proc.get("TF_ROCE_HCA")) |v| if (v.len > 0) return true;
++    if (proc.get("NCCL_IB_HCA")) |v| if (v.len > 0) return true;
+     return false;
+ }
+ 
+-/// Precedence: explicit TF_TP_ROCE_HCA (`specs`), else TF_ROCE_HCA / NCCL_IB_HCA (empty slice), else auto-picked `specs`.
++/// Precedence: explicit TF_TP_ROCE_HCA (`specs`), else TF_ROCE_HCA/NCCL_IB_HCA (empty), else auto `specs`.
+ pub fn selectHcas(
+     cfg: Config,
+     specs: []const rv.HcaSpec,
+diff --git a/zig/src/families/deepseek_v41/sampling_check.zig b/zig/src/families/deepseek_v41/sampling_check.zig
+index 7aba6dee68..3175124165 100644
+--- a/zig/src/families/deepseek_v41/sampling_check.zig
++++ b/zig/src/families/deepseek_v41/sampling_check.zig
+@@ -166,7 +166,7 @@ pub fn main(init: std.process.Init) !u8 {
+         bad += picks - same;
+         std.debug.print("picks T {d}: {d}/{d} equal\n", .{ t, same, picks });
+     }
+-    // full-vocab device Gumbel race: bit-equal to HostDevice race across 1-rank and 2-rank splits + all-masked edge case
++    // full-vocab device Gumbel race: bit-equal to HostDevice across 1/2-rank splits and all-masked rows
+     if (gpu.fns.race == null) {
+         bad += 1;
+         std.debug.print("race: the fatbin has no race kernels (dsv41_sampling_race_*)\n", .{});
+diff --git a/zig/src/families/deepseek_v41/sampling_gpu.zig b/zig/src/families/deepseek_v41/sampling_gpu.zig
+index 631d4ec2e3..525863126d 100644
+--- a/zig/src/families/deepseek_v41/sampling_gpu.zig
++++ b/zig/src/families/deepseek_v41/sampling_gpu.zig
+@@ -198,7 +198,7 @@ pub const GpuSampler = struct {
+ 
+     /// Rank 0: the keyed choices of "w.logits" rows [row0, row0 + n) under `s` (T > 0), row i drawn at `draws[i]`.
+     pub fn choose(x: *GpuSampler, row0: u32, n: u32, s: Sampling, draws: []const u64, out: []u32) !void {
+-        // a device start (Forward.after_sample) or full-vocab race needs the seed and consecutive draws on every rank: op 12 carries them
++        // device start (Forward.after_sample) or full-vocab race needs seed + consecutive draws on every rank (op 12)
+         const need_dev = x.f.after_sample != null or (pipe.isFullRace(s) and x.gpu.fns.race != null);
+         const pos0: ?u64 = if (need_dev and consecutive(draws)) draws[0] else null;
+         if (pos0) |p0| try x.f.sendSample(&opDevice(row0, n, s, p0)) else try x.f.sendSample(&opOf(row0, n, s));

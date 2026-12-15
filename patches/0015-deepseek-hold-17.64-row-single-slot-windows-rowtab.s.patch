@@ -1,0 +1,302 @@
+From 2aa2d8759a3063fef207c6a4e93616d6671dc5cf Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 07:57:12 +0700
+Subject: [PATCH 15/21] deepseek: hold 17..64-row single-slot windows
+ (rowtab.seg_max = 64)
+
+Hybrid Spark (TF_DSV41_HYBRID_MAX_ROWS=64) and the 64-row lookup copy
+drafter propose windows past 16 rows for one slot, but rowtab.check still
+capped a segment at 16 and refused the round with error.SegmentRows.
+
+- rowtab.seg_max is the largest bucket (64).
+- Batch strides its ratio-2 and taps stashes by segRows(cap) =
+  min(cap, seg_max), so the default 16-row cap keeps its memory.
+- SlotPass.ingest feeds a window past the ingest's planned rows in
+  order, in slices of at most ingest_rows (dspark_rows.Slices), rather
+  than restarting the drafter's context after it.
+- The overlapped ingest and check projection roles already size by
+  seg_max and now hold 64 rows; calibration stays at its 16 rows.
+---
+ zig/src/families/deepseek_v41/batch.zig       | 26 ++++++----
+ zig/src/families/deepseek_v41/dspark_rows.zig | 14 ++++++
+ .../deepseek_v41/dspark_slots_ingest.zig      | 13 +++--
+ zig/src/families/deepseek_v41/rowtab.zig      | 41 ++++++++++++++--
+ .../deepseek_v41/slot_drafts_test.zig         | 47 +++++++++++++++++++
+ 5 files changed, 124 insertions(+), 17 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+index b1cdff3dc6..ba1b8b580a 100644
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -27,7 +27,7 @@ const batch_prof = @import("batch_prof.zig");
+ 
+ pub const Error = error{ BadWindow, NotAChain, RowsCap, BadPlan, TreeWindow, Sampling, Slots };
+ 
+-/// With taps (drafts): each slot's taps rows of a round's earlier forwards, [S, seg_max, taps width] bf16.
++/// With taps (drafts): each slot's taps rows of a round's earlier forwards, [S, seg, taps width] bf16 (Batch.seg).
+ pub const taps_stash_role = "s.rows.taps";
+ 
+ /// TF_DSV41_ROWS_CAP: rows one forward takes (a bucket; default 16).
+@@ -43,9 +43,11 @@ pub const Batch = struct {
+     f: *fwd.Forward,
+     ss: *slots_mod.SlotSet,
+     cap: u32,
++    /// rows a slot's window holds at most under the cap: the stashes' stride a slot
++    seg: u32,
+     settings: graphs.Settings,
+     tab: Table,
+-    /// each ratio-2 kv source's projection rows of pending slots, [S, seg_max, 2D] bf16 (a round split over forwards)
++    /// each ratio-2 kv source's projection rows of pending slots, [S, seg, 2D] bf16 (a round split over forwards)
+     stash: std.ArrayList(Stash) = .empty,
+     /// with taps: the pending windows' taps rows of a round split over forwards (taps_stash_role), null without
+     taps_stash: ?cuda.DeviceBuffer = null,
+@@ -98,7 +100,8 @@ pub const Batch = struct {
+         errdefer if (!assembled) tab.deinit();
+         const pend = try gpa.alloc(?Pend, ss.n);
+         errdefer if (!assembled) gpa.free(pend);
+-        b.* = .{ .gpa = gpa, .f = f, .ss = ss, .cap = cap, .settings = s, .tab = tab, .pend = pend, .rg = try round_graph.current() };
++        const seg = segRows(cap);
++        b.* = .{ .gpa = gpa, .f = f, .ss = ss, .cap = cap, .seg = seg, .settings = s, .tab = tab, .pend = pend, .rg = try round_graph.current() };
+         assembled = true;
+         if (try WinProf.fromEnv()) b.prof = try gpa.create(WinProf);
+         if (b.prof) |p| p.* = .{};
+@@ -109,11 +112,11 @@ pub const Batch = struct {
+             const w = 2 * @as(usize, f.cfg.head_dim);
+             for (try f.backbone(la.allocator())) |L| if (f.cfg.isKvSource(L) and f.cfg.compressRatio(L) == 2) {
+                 try b.stash.ensureUnusedCapacity(gpa, 1);
+-                b.stash.appendAssumeCapacity(.{ .layer = L, .buf = try cuda.DeviceBuffer.alloc(r.d, 2 * w * rowtab.seg_max * @as(usize, ss.n)) });
++                b.stash.appendAssumeCapacity(.{ .layer = L, .buf = try cuda.DeviceBuffer.alloc(r.d, 2 * w * seg * @as(usize, ss.n)) });
+             };
+         }
+         if (f.opts.taps) {
+-            b.taps_stash = try cuda.DeviceBuffer.alloc(r.d, tapsBytes(f) * rowtab.seg_max * @as(usize, ss.n));
++            b.taps_stash = try cuda.DeviceBuffer.alloc(r.d, tapsBytes(f) * seg * @as(usize, ss.n));
+         }
+         // every buffer a row window bakes in, at its largest: the exchanges' send, Engram's gathered rows
+         const D: usize = f.cfg.hidden;
+@@ -193,7 +196,7 @@ pub const Batch = struct {
+         const row = tapsBytes(b.f);
+         if (p.stashed) {
+             const x = b.taps_stash orelse return null;
+-            return .{ .address = x.ptr + row * rowtab.seg_max * slot, .rows = p.n };
++            return .{ .address = x.ptr + row * b.seg * slot, .rows = p.n };
+         }
+         const base = b.f.runner.addressOf("w.taps") orelse return null;
+         return .{ .address = base + row * p.a, .rows = p.n };
+@@ -344,7 +347,7 @@ pub const Batch = struct {
+             const dst = b.ss.base(try std.fmt.bufPrint(&nb, "s.L{d}.carry", .{L})) orelse return error.Unbound;
+             if (p.stashed) {
+                 const x = b.stashOf(L) orelse return error.Unbound;
+-                try r.kernels.others(r.stream).carry(x.buf.ptr + 2 * w * rowtab.seg_max * slot, w, 0, accepted, w, dst.base + slot * dst.bytes);
++                try r.kernels.others(r.stream).carry(x.buf.ptr + 2 * w * b.seg * slot, w, 0, accepted, w, dst.base + slot * dst.bytes);
+             } else {
+                 const src = r.addressOf(try std.fmt.bufPrint(&nb, "w.L{d}.comp", .{L})) orelse return error.Unbound;
+                 try r.kernels.others(r.stream).carry(src, w, 0, p.a + accepted, w, dst.base + slot * dst.bytes);
+@@ -397,12 +400,12 @@ pub const Batch = struct {
+         for (b.pend, 0..) |*pp, s| if (pp.*) |*p| if (!p.stashed) {
+             for (b.stash.items) |*x| {
+                 const src = r.addressOf(try std.fmt.bufPrint(&nb, "w.L{d}.comp", .{x.layer})) orelse return error.Unbound;
+-                try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(x.buf.ptr + 2 * w * rowtab.seg_max * s, src + 2 * w * p.a, 2 * w * p.n, r.stream.handle), "cuMemcpyDtoDAsync");
++                try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(x.buf.ptr + 2 * w * b.seg * s, src + 2 * w * p.a, 2 * w * p.n, r.stream.handle), "cuMemcpyDtoDAsync");
+             }
+             if (b.taps_stash) |x| {
+                 const t = tapsBytes(b.f);
+                 const src = r.addressOf("w.taps") orelse return error.Unbound;
+-                try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(x.ptr + t * rowtab.seg_max * s, src + t * p.a, t * p.n, r.stream.handle), "cuMemcpyDtoDAsync");
++                try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(x.ptr + t * b.seg * s, src + t * p.a, t * p.n, r.stream.handle), "cuMemcpyDtoDAsync");
+             }
+             p.stashed = true;
+         };
+@@ -506,6 +509,11 @@ pub fn rowOptions(f: *const fwd.Forward) block.Options {
+     return o;
+ }
+ 
++/// Rows one slot's window holds at most under `cap` (rowtab.check's and rowtab.pack's bounds together).
++pub fn segRows(cap: u32) u32 {
++    return @min(cap, rowtab.seg_max);
++}
++
+ fn tapsBytes(f: *const fwd.Forward) usize {
+     return 2 * f.cfg.dspark_targets.items().len * @as(usize, f.cfg.hidden);
+ }
+diff --git a/zig/src/families/deepseek_v41/dspark_rows.zig b/zig/src/families/deepseek_v41/dspark_rows.zig
+index aeb5b10efa..d9e1d1ace1 100644
+--- a/zig/src/families/deepseek_v41/dspark_rows.zig
++++ b/zig/src/families/deepseek_v41/dspark_rows.zig
+@@ -199,6 +199,20 @@ pub fn locate(address: u64, rows: u32, stride: u64, row0: u32, n: u32, ingest_ro
+     return .{ .src = @intFromBool(in_stash), .skip = @intCast((address - base) / stride + row0) };
+ }
+ 
++/// A window's rows in order as slices of at most `most` (the ingest's planned rows): [offset, rows] each.
++pub const Slices = struct {
++    n: u32,
++    most: u32,
++    off: u32 = 0,
++
++    pub fn next(s: *Slices) ?[2]u32 {
++        if (s.off >= s.n) return null;
++        const k = @min(s.n - s.off, @max(s.most, 1));
++        defer s.off += k;
++        return .{ s.off, k };
++    }
++};
++
+ /// The ranks' gathered candidates [W][R][2k] (values, then ids as fp32 bits) into rows of [W k]: `cand` ids, `cval`.
+ pub fn ungather(all: []const f32, world: usize, R: usize, k: usize, cand: []i32, cval: []f32) void {
+     const c = world * k;
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_ingest.zig b/zig/src/families/deepseek_v41/dspark_slots_ingest.zig
+index 5fc6733974..8f415463e2 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_ingest.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_ingest.zig
+@@ -129,11 +129,14 @@ pub fn ingest(p: *anyopaque, slot: u32, start: u64, taps: iface.Taps, rws: []con
+     if (taps.map != null) return error.NotAPrefix; // trees are refused with several slots (batch.zig)
+     // a device-launched round already ingested this slot's window rows (afterPick): the same rows, positions
+     if (x.dl) |dl| if (rws[0] == 0 and std.mem.indexOfScalar(u32, dl.slots[0..dl.k], slot) != null) if (x.bat.?.pend[slot]) |pd| if (pd.start == start and rws.len <= pd.n) return;
+-    const n: u32 = @intCast(rws.len);
+-    const r = x.f.runner;
+-    const at = try rows.locate(taps.address, taps.rows, 2 * @as(u64, taps.stride), rws[0], n, x.one.ingest_rows, r.addressOf("w.taps") orelse return error.Unbound, x.stash);
+-    try x.sendOp(&.{ rows.op_ingest, slot, @intCast(start), at.src, at.skip, n });
+-    try x.doIngest(slot, start, at, n);
++    const taps_base = x.f.runner.addressOf("w.taps") orelse return error.Unbound;
++    // a window past the ingest's planned rows (a 17..64-row segment) goes in order, in slices of at most that many
++    var it: rows.Slices = .{ .n = @intCast(rws.len), .most = x.one.ingest_rows };
++    while (it.next()) |sl| {
++        const at = try rows.locate(taps.address, taps.rows, 2 * @as(u64, taps.stride), rws[0] + sl[0], sl[1], x.one.ingest_rows, taps_base, x.stash);
++        try x.sendOp(&.{ rows.op_ingest, slot, @intCast(start + sl[0]), at.src, at.skip, sl[1] });
++        try x.doIngest(slot, start + sl[0], at, sl[1]);
++    }
+ }
+ 
+ pub fn doIngest(x: *SlotPass, slot: u32, start: u64, at: rows.TapsAt, n: u32) !void {
+diff --git a/zig/src/families/deepseek_v41/rowtab.zig b/zig/src/families/deepseek_v41/rowtab.zig
+index 57d77ec0b8..3cc4f5d23c 100644
+--- a/zig/src/families/deepseek_v41/rowtab.zig
++++ b/zig/src/families/deepseek_v41/rowtab.zig
+@@ -3,8 +3,8 @@
+ const std = @import("std");
+ 
+ pub const buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 };
+-/// rows a slot's window holds at most (graphs.MAX_ROWS)
+-pub const seg_max = 16;
++/// rows a slot's window holds at most: the largest bucket (Hybrid Spark's and the copy drafter's 64-row windows)
++pub const seg_max = buckets[buckets.len - 1];
+ pub const Col = enum(u32) { ids, pos, rslot, wslot, prev, src };
+ pub const ncol = 6;
+ 
+@@ -181,8 +181,10 @@ test "rowtab: the plan of a mix as Python's plan_rows (padding mirrors the last
+ 
+ test "rowtab: checks (a slot twice, rows a window, the limit, the slots)" {
+     try check(&.{ .{ .slot = 0, .start = 0, .rows = 1 }, .{ .slot = 3, .start = 5, .rows = 16 } }, 4, 4096);
++    try check(&.{.{ .slot = 0, .start = 0, .rows = 17 }}, 4, 4096);
+     try testing.expectError(error.SlotTwice, check(&.{ .{ .slot = 1, .start = 0, .rows = 1 }, .{ .slot = 1, .start = 5, .rows = 1 } }, 4, 4096));
+-    try testing.expectError(error.SegmentRows, check(&.{.{ .slot = 0, .start = 0, .rows = 17 }}, 4, 4096));
++    try testing.expectError(error.SegmentRows, check(&.{.{ .slot = 0, .start = 0, .rows = 65 }}, 4, 4096));
++    try testing.expectError(error.SegmentRows, check(&.{.{ .slot = 0, .start = 0, .rows = 0 }}, 4, 4096));
+     try testing.expectError(error.PastLimit, check(&.{.{ .slot = 0, .start = 4095, .rows = 2 }}, 4, 4096));
+     try testing.expectError(error.SlotRange, check(&.{.{ .slot = 4, .start = 0, .rows = 1 }}, 4, 4096));
+     try testing.expectError(error.NoWindow, check(&.{}, 4, 4096));
+@@ -199,6 +201,39 @@ test "rowtab: a mix packed into forwards under the row cap, each segment whole"
+     try testing.expectError(error.SegmentRows, pack(&mix, 8, &out));
+ }
+ 
++test "rowtab: one slot's 17..64-row window checks, plans and packs whole under a 64-row cap" {
++    try testing.expectEqual(@as(u32, 64), seg_max);
++    const rmax = 64;
++    var t: [ncol * rmax]i64 = undefined;
++    var r32: [rmax]i32 = undefined;
++    var ids: [rmax]u32 = undefined;
++    for (&ids, 0..) |*d, i| d.* = @intCast(1000 + i);
++    var out: [2][2]usize = undefined;
++    for (17..65) |n| {
++        const rows: u32 = @intCast(n);
++        const mix = [_]Seg{.{ .slot = 3, .start = 100, .rows = rows }};
++        try check(&mix, 4, 4096);
++        const R = bucketRows(rows, rmax).?;
++        try plan(&mix, ids[0..n], R, rmax, 4, &t, &r32);
++        const pos = t[@backingInt(Col.pos) * rmax ..][0..R];
++        const ws = t[@backingInt(Col.wslot) * rmax ..][0..R];
++        const prev = t[@backingInt(Col.prev) * rmax ..][0..R];
++        for (0..R) |r| {
++            const real = r < n;
++            try testing.expectEqual(@as(i64, if (real) @intCast(100 + r) else @intCast(100 + n - 1)), pos[r]);
++            try testing.expectEqual(@as(i64, if (real) 3 else -1), ws[r]);
++            try testing.expectEqual(@as(i64, if (r == 0) 3 else if (real) @intCast(4 + r - 1) else @intCast(4 + n - 2)), prev[r]);
++        }
++        try testing.expectEqual(@as(usize, 1), try pack(&mix, 64, &out));
++        try testing.expectEqual([2]usize{ 0, 1 }, out[0]);
++        try testing.expectError(error.SegmentRows, pack(&mix, 16, &out));
++        // beside a short window: two forwards under the 64-row cap once both do not fit, each window whole
++        const two = [_]Seg{ .{ .slot = 0, .start = 7, .rows = 4 }, mix[0] };
++        try check(&two, 4, 4096);
++        try testing.expectEqual(@as(usize, if (n + 4 <= 64) 1 else 2), try pack(&two, 64, &out));
++    }
++}
++
+ test "rowtab: the device table's layout" {
+     try testing.expectEqual(@as(usize, 8 * 6 * 64 + 4 * 64), tableBytes(64));
+     try testing.expectEqual(@as(usize, 512), colOffset(.pos, 64));
+diff --git a/zig/src/families/deepseek_v41/slot_drafts_test.zig b/zig/src/families/deepseek_v41/slot_drafts_test.zig
+index 2181ac5ef6..1d1be5cf1f 100644
+--- a/zig/src/families/deepseek_v41/slot_drafts_test.zig
++++ b/zig/src/families/deepseek_v41/slot_drafts_test.zig
+@@ -15,6 +15,8 @@ const run = @import("run.zig");
+ const dsd = @import("dspark_dev.zig");
+ const dsk = @import("draft/dspark.zig");
+ const fixture = @import("slot_drafts_fixture.zig");
++const rowtab = @import("rowtab.zig");
++const batch = @import("batch.zig");
+ 
+ test {
+     _ = rows;
+@@ -120,6 +122,51 @@ test "an ingest writes its slot's ring (a view at slot x ring rows) from the cho
+     try testing.expect(taps > 0);
+ }
+ 
++test "a 17..64-row window's ingest: slices of at most the planned rows, in order, found in w.taps or the stash" {
++    const taps: u64 = 0x10000;
++    const stride: u64 = 2 * 3 * 4096;
++    const seg = batch.segRows(64);
++    try testing.expectEqual(@as(u32, 64), seg);
++    try testing.expectEqual(@as(u32, 16), batch.segRows(16));
++    const stash = [2]u64{ 0x900000, 4 * seg * stride };
++    for (17..rowtab.seg_max + 1) |nw| for ([_]u32{ 16, 17, 64 }) |most| {
++        const n: u32 = @intCast(nw);
++        // the whole window past the planned rows is not ingested (the context would restart after it)
++        if (n > most) try testing.expectEqual(@as(i64, -1), (try rows.locate(taps + 5 * stride, n, stride, 0, n, most, taps, stash)).src);
++        var it: rows.Slices = .{ .n = n, .most = most };
++        var covered: u32 = 0;
++        var count: u32 = 0;
++        while (it.next()) |sl| {
++            try testing.expectEqual(covered, sl[0]);
++            try testing.expect(sl[1] >= 1 and sl[1] <= most);
++            const at = try rows.locate(taps + 5 * stride, n, stride, sl[0], sl[1], most, taps, stash);
++            try testing.expectEqual(rows.TapsAt{ .src = 0, .skip = 5 + sl[0] }, at);
++            // slot 3's window stashed by an earlier forward of the round
++            const st = try rows.locate(stash[0] + 3 * seg * stride, n, stride, sl[0], sl[1], most, taps, stash);
++            try testing.expectEqual(rows.TapsAt{ .src = 1, .skip = 3 * seg + sl[0] }, st);
++            covered += sl[1];
++            count += 1;
++        }
++        try testing.expectEqual(n, covered);
++        try testing.expectEqual(std.math.divCeil(u32, n, most) catch unreachable, count);
++    };
++    var none: rows.Slices = .{ .n = 0, .most = 16 };
++    try testing.expectEqual(@as(?[2]u32, null), none.next());
++}
++
++test "the overlapped ingest's and the check projection's roles hold a 64-row window" {
++    var f: Fixture = .{ .arena = undefined };
++    try f.init();
++    defer f.arena.deinit();
++    const a = f.arena.allocator();
++    var p: buffers.Plan = .{ .a = a };
++    try p.add(try emit.sideRoles(a, try emit.emitIngestAt(a, &f.cfg, &f.w, f.o, rowtab.seg_max, 0, .{ .ring_slots = 4 })));
++    try p.add(try emit.renameRoles(a, try emit.emitIngestProj(a, &f.cfg, &f.w, f.o, rowtab.seg_max, 0, "w.taps"), "w.chk."));
++    const D: u64 = f.cfg.hidden;
++    try testing.expect(p.sizes.get("w.ovl.w.ds.mx").? >= 2 * rowtab.seg_max * D);
++    try testing.expect(p.sizes.get("w.chk.w.ds.mx").? >= 2 * rowtab.seg_max * D);
++}
++
+ test "stage: Python's row-mode DraftInputs (ids, positions, ring slots, the context in the stacked ring)" {
+     const n: u32 = 5;
+     const W: u32 = 128;

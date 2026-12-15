@@ -1,0 +1,1022 @@
+From 9a62b2f5d7ce9e7d91913a393be99427fed733ca Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 07:44:23 +0700
+Subject: [PATCH 11/21] fabric/tp: wire opt-in dual-HCA BulkChannel for large
+ RoCE all-gathers (TF_TP_ROCE_BULK)
+
+---
+ zig/src/cuda/roce_bulk.zig                   | 119 ++++---
+ zig/src/cuda/roce_bulk_test.zig              |  13 +
+ zig/src/fabric/tp/config.zig                 |  30 ++
+ zig/src/fabric/tp/hybrid.zig                 |  17 +-
+ zig/src/fabric/tp/roce_bulk_route_test.zig   | 316 +++++++++++++++++++
+ zig/src/fabric/tp/roce_bulk_session.zig      | 115 +++++++
+ zig/src/fabric/tp/roce_multi_host.zig        |   1 +
+ zig/src/fabric/tp/roce_multi_session.zig     |   1 +
+ zig/src/fabric/tp/tp.zig                     |  12 +-
+ zig/src/platform/environment.zig             |   2 +-
+ zig/src/platform/environment_test.zig        |   3 +-
+ zig/src/platform/environment_tp_rules.zig    |   6 +
+ zig/src/platform/environment_tp_valid.zig    |  13 +
+ zig/src/platform/environment_valid_cases.zig |   2 +-
+ 14 files changed, 607 insertions(+), 43 deletions(-)
+ create mode 100644 zig/src/fabric/tp/roce_bulk_route_test.zig
+ create mode 100644 zig/src/fabric/tp/roce_bulk_session.zig
+ create mode 100644 zig/src/platform/environment_tp_rules.zig
+ create mode 100644 zig/src/platform/environment_tp_valid.zig
+
+diff --git a/zig/src/cuda/roce_bulk.zig b/zig/src/cuda/roce_bulk.zig
+index c2b72f10fb..cb1bfd67c4 100644
+--- a/zig/src/cuda/roce_bulk.zig
++++ b/zig/src/cuda/roce_bulk.zig
+@@ -64,6 +64,8 @@ pub const Error = error{
+     InvalidShape,
+ };
+ pub const Stripe = struct { offset: u32 = 0, len: u32 = 0 };
++pub const HcaSpec = struct { name: [64]u8 = @splat(0), name_len: usize = 0, gid: ?c_int = null };
++pub const Options = struct { slot_bytes: usize = default_slot_bytes, hcas: []const HcaSpec = &.{}, traffic_class: u8 = 0 };
+ pub const CollectiveKind = enum { all_gather, reduce_scatter, all_to_all, moe_combine_rs };
+ pub const HcaBalance = struct { bytes: [max_hcas]u64 = .{ 0, 0 }, direct_bytes: u64 = 0, relay_bytes: u64 = 0, pieces: usize = 0 };
+ 
+@@ -171,10 +173,30 @@ pub const PiecePlan = struct {
+ const Blob = extern struct { ok: u32, n_hca: u32, slot_bytes: u64, addr: u64, rkey: [max_hcas]u32, mtu: [max_hcas]u32, lid: [max_hcas]u16, gid: [max_hcas][16]u8, qpn: [max_hcas][max_peers]u32 };
+ const Hca = struct { ctx: ?*verbs.Context = null, pd: ?*verbs.Pd = null, mr: ?*verbs.Mr = null, cq: ?*verbs.Cq = null, qp: [max_peers]?*verbs.Qp = @splat(null), gid: [16]u8 = @splat(0), gid_index: c_int = 0, lid: u16 = 0, mtu: u32 = 0, outstanding: u32 = 0 };
+ 
+-fn agreeBool(group: *const tp_group.Group, d: *const Driver, s: Stream, ok: bool) !bool {
++fn agreeOver(ex: anytype, ok: bool) !bool {
+     var words: [max_world]u32 = undefined;
+-    try group.gather(u32, d, s, @intFromBool(ok), words[0..group.world]);
+-    return ok and std.mem.indexOfScalar(u32, words[0..group.world], 0) == null;
++    try ex.gather(u32, @intFromBool(ok), words[0..ex.world]);
++    return ok and std.mem.indexOfScalar(u32, words[0..ex.world], 0) == null;
++}
++
++fn readSysfs(path: [*:0]const u8, buf: []u8) ?[]const u8 {
++    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY });
++    if (fd < 0) return null;
++    defer _ = std.c.close(fd);
++    const n = std.c.read(fd, buf.ptr, buf.len);
++    return if (n > 0) buf[0..@intCast(n)] else null;
++}
++fn gidIndexPosix(name: []const u8) !c_int {
++    var i: c_int = 0;
++    while (i < 16) : (i += 1) {
++        var pbuf: [160]u8 = undefined;
++        var tbuf: [64]u8 = undefined;
++        const tv = readSysfs(std.fmt.bufPrintSentinel(&pbuf, "/sys/class/infiniband/{s}/ports/1/gid_attrs/types/{d}", .{ name, i }, 0) catch continue, &tbuf) orelse continue;
++        if (!std.mem.startsWith(u8, tv, "RoCE v2")) continue;
++        const gv = readSysfs(std.fmt.bufPrintSentinel(&pbuf, "/sys/class/infiniband/{s}/ports/1/gids/{d}", .{ name, i }, 0) catch continue, &tbuf) orelse continue;
++        if (std.mem.startsWith(u8, gv, "0000:0000:0000:0000:0000:ffff:")) return i;
++    }
++    return error.NoHca;
+ }
+ 
+ /// Preparatory direct-QP bulk RoCE channel (one in-flight op; caller must drain the CUDA stream before deinit).
+@@ -198,6 +220,7 @@ pub const BulkChannel = struct {
+     f_moe_combine_rs: Function,
+     peer_addr: [max_peers]u64 = @splat(0),
+     peer_rkey: [max_peers][max_hcas]u32 = @splat(@splat(0)),
++    traffic_class: u8 = 0,
+     plan: roce_pairs.Plan = .{},
+     last_posted: u32 = 0,
+     done_seq: u32 = 0,
+@@ -209,25 +232,17 @@ pub const BulkChannel = struct {
+     ops: u64 = 0,
+ 
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const Driver, group: *const tp_group.Group, s: Stream, slot_bytes: usize) !?*BulkChannel {
+-        if (group.world < 2 or group.world > max_world) return error.PeerRefused;
+-        const ch = try gpa.create(BulkChannel);
+-        ch.* = .{
+-            .gpa = gpa,
+-            .d = d,
+-            .lib = undefined,
+-            .api = undefined,
+-            .rank = @intCast(group.rank),
+-            .world = @intCast(group.world),
+-            .layout = .of(slot_bytes, group.world),
+-            .region = undefined,
+-            .region_dev = 0,
+-            .counters = undefined,
+-            .module = undefined,
+-            .f_all_gather = undefined,
+-            .f_reduce_scatter = undefined,
+-            .f_all_to_all = undefined,
+-            .f_moe_combine_rs = undefined,
++        const Ex = struct {
++            group: *const tp_group.Group, d: *const Driver, s: Stream, rank: usize, world: usize,
++            fn gather(self: @This(), comptime T: type, mine: T, out: []T) !void { try self.group.gather(T, self.d, self.s, mine, out); }
+         };
++        return initOver(gpa, io, d, Ex{ .group = group, .d = d, .s = s, .rank = group.rank, .world = group.world }, .{ .slot_bytes = slot_bytes });
++    }
++    /// Bootstraps BulkChannel over any host/NCCL exchanger exposing `rank`, `world`, and `gather(T, mine, out)`.
++    pub fn initOver(gpa: std.mem.Allocator, io: ?std.Io, d: *const Driver, ex: anytype, opts: Options) !?*BulkChannel {
++        if (ex.world < 2 or ex.world > max_world) return error.PeerRefused;
++        const ch = try gpa.create(BulkChannel);
++        ch.* = .{ .gpa = gpa, .d = d, .lib = undefined, .api = undefined, .rank = @intCast(ex.rank), .world = @intCast(ex.world), .layout = .of(opts.slot_bytes, ex.world), .region = undefined, .region_dev = 0, .counters = undefined, .module = undefined, .f_all_gather = undefined, .f_reduce_scatter = undefined, .f_all_to_all = undefined, .f_moe_combine_rs = undefined, .traffic_class = opts.traffic_class };
+         var set_up = false;
+         var keep = false;
+         defer if (!keep) {
+@@ -235,31 +250,46 @@ pub const BulkChannel = struct {
+             gpa.destroy(ch);
+         };
+         var mine: Blob = std.mem.zeroes(Blob);
+-        if (ch.setup(io)) |_| {
++        if (ch.setup(io, opts.hcas)) |_| {
+             set_up = true;
+             ch.fillBlob(&mine);
+         } else |_| {}
+         var blobs: [max_world]Blob = undefined;
+-        const all = blobs[0..group.world];
+-        try group.gather(Blob, d, s, mine, all);
++        const all = blobs[0..ex.world];
++        try ex.gather(Blob, mine, all);
+         var every = set_up;
+         for (all) |b| every = every and b.ok != 0 and b.n_hca == mine.n_hca and b.slot_bytes == mine.slot_bytes;
+         if (!every) return null;
+-        if (!try agreeBool(group, d, s, if (ch.connect(all)) |_| true else |_| false)) return null;
+-        if (!try agreeBool(group, d, s, if (ch.probe()) |_| true else |_| false)) return null;
++        if (!try agreeOver(ex, if (ch.connect(all)) |_| true else |_| false)) return null;
++        if (!try agreeOver(ex, if (ch.probe()) |_| true else |_| false)) return null;
+         ch.running.store(true, .release);
+-        ch.thread = try std.Thread.spawn(.{}, proxy, .{ch});
++        const spawned = if (std.Thread.spawn(.{}, proxy, .{ch})) |t| blk: {
++            ch.thread = t;
++            break :blk true;
++        } else |_| false;
++        if (!try agreeOver(ex, spawned)) return null;
+         keep = true;
+         return ch;
+     }
+-    fn setup(ch: *BulkChannel, io: std.Io) !void {
++    fn setup(ch: *BulkChannel, io: ?std.Io, given_hcas: []const HcaSpec) !void {
++        if (kernels.roce_bulk.len == 0) return error.InvalidSlot;
+         ch.lib = platform.DynLib.open("libibverbs.so.1") catch return platform.optional_libraries.unavailable(.verbs);
+         errdefer ch.lib.close();
+         const info = @typeInfo(verbs.Api).@"struct";
+         inline for (info.field_names, info.field_types) |name, T| @field(ch.api, name) = ch.lib.lookup(T, name) orelse return platform.optional_libraries.unavailable(.verbs);
+         var names: [max_hcas][64]u8 = undefined;
+         var lens: [max_hcas]usize = undefined;
+-        ch.n_hca = try verbs.hcaNames(try verbs.hcaSetting(), &names, &lens);
++        var gids: [max_hcas]?c_int = @splat(null);
++        if (given_hcas.len > 0) {
++            ch.n_hca = @intCast(@min(given_hcas.len, max_hcas));
++            for (0..ch.n_hca) |h| {
++                names[h] = given_hcas[h].name;
++                lens[h] = given_hcas[h].name_len;
++                gids[h] = given_hcas[h].gid;
++            }
++        } else {
++            ch.n_hca = try verbs.hcaNames(try verbs.hcaSetting(), &names, &lens);
++        }
+         ch.region = try memory.HostBuffer.allocMapped(ch.d, ch.layout.total);
+         errdefer ch.region.free();
+         @memset(ch.region.bytes, 0);
+@@ -274,7 +304,7 @@ pub const BulkChannel = struct {
+         ch.f_all_to_all = try ch.module.function("roce_all_to_all_u8");
+         ch.f_moe_combine_rs = try ch.module.function("roce_moe_combine_rs_f32");
+         errdefer ch.closeHcas();
+-        for (0..ch.n_hca) |h| try ch.openHca(io, ch.gpa, h, names[h][0..lens[h]]);
++        for (0..ch.n_hca) |h| try ch.openHca(io, ch.gpa, h, names[h][0..lens[h]], gids[h]);
+     }
+     fn closeHcas(ch: *BulkChannel) void {
+         for (&ch.hcas) |*x| {
+@@ -288,7 +318,7 @@ pub const BulkChannel = struct {
+             x.* = .{};
+         }
+     }
+-    fn openHca(ch: *BulkChannel, io: std.Io, gpa: std.mem.Allocator, h: usize, name: []const u8) !void {
++    fn openHca(ch: *BulkChannel, io: ?std.Io, gpa: std.mem.Allocator, h: usize, name: []const u8, given_gid: ?c_int) !void {
+         const a = &ch.api;
+         var num: c_int = 0;
+         const list = a.ibv_get_device_list(&num) orelse return error.NoHca;
+@@ -304,7 +334,7 @@ pub const BulkChannel = struct {
+         if (std.mem.readInt(u32, port.bytes[0..4], .little) != verbs.port_active) return error.NoHca;
+         hca.mtu = std.mem.readInt(u32, port.bytes[8..12], .little);
+         hca.lid = std.mem.readInt(u16, port.bytes[34..36], .little);
+-        hca.gid_index = (try platform.environment.read(?c_int, "TF_ROCE_GID_INDEX", null)) orelse try verbs.gidIndex(io, gpa, name, false);
++        hca.gid_index = (try platform.environment.read(?c_int, "TF_ROCE_GID_INDEX", null)) orelse given_gid orelse if (io) |i| try verbs.gidIndex(i, gpa, name, false) else try gidIndexPosix(name);
+         if (a.ibv_query_gid(hca.ctx.?, port_num, hca.gid_index, &hca.gid) != 0) return error.HcaFailed;
+         hca.pd = a.ibv_alloc_pd(hca.ctx.?) orelse return error.HcaFailed;
+         hca.mr = a.ibv_reg_mr(hca.pd.?, ch.region.bytes.ptr, ch.region.bytes.len, verbs.access_local_write | verbs.access_remote_write) orelse return error.HcaFailed;
+@@ -340,7 +370,7 @@ pub const BulkChannel = struct {
+             for (ch.plan.pairs[r].mine[0..ch.plan.stripes], ch.plan.pairs[r].theirs[0..ch.plan.stripes], 0..) |h, t, s| {
+                 const x = &ch.hcas[h];
+                 ch.peer_rkey[p][s] = peer.rkey[t];
+-                var rtr: verbs.QpAttr = .{ .qp_state = verbs.qps_rtr, .path_mtu = @min(peer.mtu[t], x.mtu), .dest_qp_num = peer.qpn[t][me], .max_dest_rd_atomic = 1, .min_rnr_timer = 12, .ah_attr = .{ .is_global = 1, .dlid = peer.lid[t], .port_num = port_num, .grh = .{ .dgid = peer.gid[t], .sgid_index = @intCast(x.gid_index), .hop_limit = 64 } } };
++                var rtr: verbs.QpAttr = .{ .qp_state = verbs.qps_rtr, .path_mtu = @min(peer.mtu[t], x.mtu), .dest_qp_num = peer.qpn[t][me], .max_dest_rd_atomic = 1, .min_rnr_timer = 12, .ah_attr = .{ .is_global = 1, .dlid = peer.lid[t], .port_num = port_num, .grh = .{ .dgid = peer.gid[t], .sgid_index = @intCast(x.gid_index), .hop_limit = 64, .traffic_class = ch.traffic_class } } };
+                 if (ch.api.ibv_modify_qp(x.qp[p].?, &rtr, verbs.qp_state | verbs.qp_av | verbs.qp_path_mtu | verbs.qp_dest_qpn | verbs.qp_rq_psn | verbs.qp_max_dest_rd_atomic | verbs.qp_min_rnr_timer) != 0) return error.PeerRefused;
+                 var rts: verbs.QpAttr = .{ .qp_state = verbs.qps_rts, .timeout = 14, .retry_cnt = 7, .rnr_retry = 7, .max_rd_atomic = 1 };
+                 if (ch.api.ibv_modify_qp(x.qp[p].?, &rts, verbs.qp_state | verbs.qp_timeout | verbs.qp_retry_cnt | verbs.qp_rnr_retry | verbs.qp_sq_psn | verbs.qp_max_qp_rd_atomic) != 0) return error.PeerRefused;
+@@ -351,7 +381,10 @@ pub const BulkChannel = struct {
+         const p = peerIndex(ch.rank, dst);
+         const hi = ch.plan.pairs[dst].mine[stripe];
+         const x = &ch.hcas[hi];
+-        while (x.outstanding >= send_depth / 2) try ch.drain(hi);
++        while (x.outstanding >= send_depth / 2) {
++            if (@atomicLoad(u32, &ch.ctrl()[c_abort], .monotonic) != 0) return error.ChannelAborted;
++            try ch.drain(hi);
++        }
+         var word = val;
+         var sge: verbs.Sge = .{ .addr = @intFromPtr(&word), .length = 4, .lkey = 0 };
+         var wr: verbs.SendWr = .{ .wr_id = wr_id, .sg_list = &sge, .num_sge = 1, .opcode = verbs.wr_rdma_write, .send_flags = verbs.send_signaled | verbs.send_inline, .remote_addr = ch.peer_addr[p] + remote_off, .rkey = ch.peer_rkey[p][stripe] };
+@@ -381,7 +414,7 @@ pub const BulkChannel = struct {
+             naps += 1;
+         }
+     }
+-    fn ctrl(ch: *BulkChannel) [*]u32 {
++    fn ctrl(ch: *const BulkChannel) [*]u32 {
+         return @ptrCast(@alignCast(ch.region.bytes.ptr + ch.layout.ctrl));
+     }
+     fn ackWord(ch: *BulkChannel, peer: usize) *u32 {
+@@ -433,7 +466,10 @@ pub const BulkChannel = struct {
+             for (0..ch.plan.stripes) |s| {
+                 const hi = ch.plan.pairs[dst].mine[s];
+                 const x = &ch.hcas[hi];
+-                while (x.outstanding >= send_depth / 2) try ch.drain(hi);
++                while (x.outstanding >= send_depth / 2) {
++            if (@atomicLoad(u32, &ch.ctrl()[c_abort], .monotonic) != 0) return error.ChannelAborted;
++            try ch.drain(hi);
++        }
+                 const id: u64 = (@as(u64, seq) << 8) | dst;
+                 var flag_sge: verbs.Sge = .{ .addr = @intFromPtr(&seq_copy), .length = 4, .lkey = 0 };
+                 var flag_wr: verbs.SendWr = .{ .wr_id = id, .sg_list = &flag_sge, .num_sge = 1, .opcode = verbs.wr_rdma_write, .send_flags = verbs.send_signaled | verbs.send_inline, .remote_addr = ch.peer_addr[p] + ch.layout.flagAt(slot, me, s, ch.plan.stripes), .rkey = ch.peer_rkey[p][s] };
+@@ -515,9 +551,15 @@ pub const BulkChannel = struct {
+         const bytes = ((@as(usize, @intCast(params.rows)) + ch.world - 1) / ch.world) * @as(usize, @intCast(params.cols)) * 4;
+         try ch.runWith(ch.f_moe_combine_rs, stream, bytes, (ch.layout.slot_bytes / 16) * 16, .{params});
+     }
+-    pub fn check(ch: *BulkChannel) !void {
++    pub fn supportedBytes(shard_bytes: usize) bool {
++        return shard_bytes > 0 and shard_bytes <= std.math.maxInt(i64);
++    }
++    pub fn hasFailed(ch: *const BulkChannel) bool {
+         const c = ch.ctrl();
+-        if (@atomicLoad(u32, &c[c_error], .acquire) == 0 and @atomicLoad(u32, &c[c_proxy_err], .acquire) == 0 and !ch.failed.load(.acquire)) return;
++        return @atomicLoad(u32, &c[c_error], .acquire) != 0 or @atomicLoad(u32, &c[c_proxy_err], .acquire) != 0 or ch.failed.load(.acquire);
++    }
++    pub fn check(ch: *BulkChannel) !void {
++        if (!ch.hasFailed()) return;
+         return error.ProxyFailed;
+     }
+     pub fn abort(ch: *BulkChannel) void {
+@@ -528,6 +570,7 @@ pub const BulkChannel = struct {
+         ch.abort();
+         if (ch.thread) |t| t.join();
+         ch.thread = null;
++        if (ch.ops > 0) _ = ch.d.api.cuCtxSynchronize();
+         ch.closeHcas();
+         ch.module.unload();
+         ch.counters.free();
+diff --git a/zig/src/cuda/roce_bulk_test.zig b/zig/src/cuda/roce_bulk_test.zig
+index 09239fffb3..edf4f4c598 100644
+--- a/zig/src/cuda/roce_bulk_test.zig
++++ b/zig/src/cuda/roce_bulk_test.zig
+@@ -180,10 +180,23 @@ test "BulkChannel refuses unsupported world sizes and propagates abort or proxy
+ 
+     // Proxy or device error surfaces via check() and blocks further collective launches.
+     ch.failed.store(true, .release);
++    try t.expect(ch.hasFailed());
+     try t.expectError(error.ProxyFailed, ch.check());
+     Seen.reset(3, false);
+     try t.expectError(error.ProxyFailed, ch.allGatherBulk(null, 0x1000, 0x2000, 4096));
+     try t.expectEqual(@as(usize, 0), Seen.calls);
++    try t.expect(!BulkChannel.supportedBytes(0));
++    try t.expect(BulkChannel.supportedBytes(25_165_824));
++
++    const FakeEx = struct {
++        rank: usize = 0,
++        world: usize = 2,
++        pub fn gather(_: @This(), comptime T: type, mine: T, out: []T) !void {
++            for (out) |*slot| slot.* = mine;
++        }
++    };
++    // Without embedded kernels on host, initOver agrees across ranks and returns null cleanly.
++    try t.expectEqual(@as(?*BulkChannel, null), try BulkChannel.initOver(t.allocator, null, &d, FakeEx{}, .{}));
+ }
+ 
+ const Fault = enum { abort, stopped, device_error, proxy_error };
+diff --git a/zig/src/fabric/tp/config.zig b/zig/src/fabric/tp/config.zig
+index 8fc3af4984..45d40517ad 100644
+--- a/zig/src/fabric/tp/config.zig
++++ b/zig/src/fabric/tp/config.zig
+@@ -83,6 +83,8 @@ pub const Config = struct {
+     roce_relay: bool = false,
+     /// TF_TP_ROCE_RELAY_MAX_KB: gathers above this per-rank size stay on NCCL, without shrinking the slots.
+     roce_relay_max_bytes: usize = 64 * 1024,
++    /// TF_TP_ROCE_BULK: route large RoCE all-gathers past `mailbox_max_bytes` through pipelined dual-HCA BulkChannel.
++    roce_bulk: bool = false,
+     /// TF_TP_PLAN_LINK=rdma: the follower polls the plan socket this long before blocking (TF_TP_PLAN_SPIN_US).
+     plan_spin_ns: u64 = 0,
+     plan_pin: ?PlanPin = null,
+@@ -158,6 +160,10 @@ pub const Config = struct {
+             return error.BadSetting;
+         }
+         c.roce_relay_max_bytes = 1024 * try int(usize, get, "TF_TP_ROCE_RELAY_MAX_KB", 64, 4, max_rdma_write / 1024);
++        c.roce_bulk = @import("sys").environment.value(bool, "TF_TP_ROCE_BULK", get("TF_TP_ROCE_BULK"), false) catch {
++            log.warn("TF_TP_ROCE_BULK={s}: expected 0 or 1", .{get("TF_TP_ROCE_BULK") orelse ""});
++            return error.BadSetting;
++        };
+         c.roce_blocks = try int(u32, get, "TF_TP_ROCE_BLOCKS", 16, 1, 16);
+         if (c.roce_blocks & (c.roce_blocks - 1) != 0) {
+             log.warn("TF_TP_ROCE_BLOCKS={d}: expected a power of two", .{c.roce_blocks});
+@@ -234,6 +240,7 @@ pub const Config = struct {
+             h.update("four-rank-relay");
+             h.update(std.mem.asBytes(&c.roce_relay_max_bytes));
+         }
++        if (c.roce_bulk) h.update("roce-bulk");
+         if (c.graph_cache) |g| h.update(&g.effective(c.graph_cache_env).digest());
+         if (c.family) |f| h.update(&f);
+         var out: [32]u8 = undefined;
+@@ -491,6 +498,29 @@ test "rank secret settings: validate control bytes before reading an existing ke
+     try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
+ }
+ 
++test "TF_TP_ROCE_BULK: opt-in bool, default false, agreed in digest, refuses non-0/1 values" {
++    defer Fake.pairs = &.{};
++    Fake.pairs = &.{};
++    const off = try Config.parse(&Fake.get);
++    try std.testing.expect(!off.roce_bulk);
++    Fake.pairs = &.{.{ "TF_TP_ROCE_BULK", "0" }};
++    const zero = try Config.parse(&Fake.get);
++    try std.testing.expect(!zero.roce_bulk);
++    try std.testing.expectEqualSlices(u8, &off.digest(), &zero.digest());
++    Fake.pairs = &.{.{ "TF_TP_ROCE_BULK", "" }};
++    try std.testing.expect(!(try Config.parse(&Fake.get)).roce_bulk);
++    Fake.pairs = &.{.{ "TF_TP_ROCE_BULK", "1" }};
++    const on = try Config.parse(&Fake.get);
++    try std.testing.expect(on.roce_bulk);
++    try std.testing.expect(!std.mem.eql(u8, &off.digest(), &on.digest()));
++    const on4 = try Config.parseFor(&Fake.get, 4, 2);
++    try std.testing.expect(on4.roce_bulk);
++    for ([_][]const u8{ "2", "true", "yes", "-1", "01", "invalid" }) |bad| {
++        Fake.pairs = &.{.{ "TF_TP_ROCE_BULK", bad }};
++        try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
++    }
++}
++
+ test "no family setting leaves the digest the base's, byte for byte; a family setting changes it" {
+     const c: Config = .{ .graph_cache = .{ .max = 8 } };
+     // the pre-family digest's fields, in its order (an off / off family boot agrees on exactly these bytes)
+diff --git a/zig/src/fabric/tp/hybrid.zig b/zig/src/fabric/tp/hybrid.zig
+index 78bbb66eff..77f831fe02 100644
+--- a/zig/src/fabric/tp/hybrid.zig
++++ b/zig/src/fabric/tp/hybrid.zig
+@@ -1,9 +1,11 @@
+ //! Small exchanges through the mailbox (one host) or RoCE (two hosts), the rest through NCCL; ranks always agree.
+ const std = @import("std");
++const cuda = @import("cuda");
+ const collective = @import("collective.zig");
+ const Mailbox = @import("mailbox.zig").Mailbox;
+ const Roce = @import("roce.zig").Roce;
+ const Nccl = @import("nccl.zig").Nccl;
++const BulkChannel = cuda.roce_bulk.BulkChannel;
+ const DevicePtr = collective.DevicePtr;
+ const DType = collective.DType;
+ const Op = collective.Op;
+@@ -69,6 +71,8 @@ pub fn chunkRoute(chunked_bytes: usize, n: usize, single: bool, abi: bool) bool
+ pub const Hybrid = struct {
+     small: Small,
+     nccl: *Nccl,
++    /// Optional pipelined dual-HCA bulk RoCE channel for all-gathers past `max_bytes` (TF_TP_ROCE_BULK=1).
++    bulk: ?*BulkChannel = null,
+     /// Largest shard a rank sends through the small path.
+     max_bytes: usize,
+     /// Largest stride a variable-length gather takes on RoCE in slot-sized ops (TF_TP_ROCE_CHUNKED_KB; 0: none).
+@@ -110,6 +114,11 @@ pub const Hybrid = struct {
+         return n <= h.max_bytes and h.small.fits(n);
+     }
+ 
++    pub fn bulkFits(h: *const Hybrid, n: usize) bool {
++        const b = h.bulk orelse return false;
++        return n > h.max_bytes and b.world == h.nccl.size and b.rank == h.nccl.me and BulkChannel.supportedBytes(n);
++    }
++
+     fn rankOf(ptr: *anyopaque) u32 {
+         return self_(ptr).nccl.me;
+     }
+@@ -126,7 +135,11 @@ pub const Hybrid = struct {
+ 
+     fn allGather(ptr: *anyopaque, s: DevicePtr, r: DevicePtr, count: usize, t: DType, stream: collective.Stream) Error!void {
+         const h = self_(ptr);
+-        if (h.routed(count * t.size())) return h.small.gather(s, r, count * t.size(), stream);
++        const n = count * t.size();
++        if (h.routed(n)) return h.small.gather(s, r, n, stream);
++        if (h.bulkFits(n)) {
++            if (h.bulk.?.allGatherBulk(stream, s, r, n)) |_| return else |_| {}
++        }
+         return Nccl.allGather(h.nccl, s, r, count, t, stream);
+     }
+ 
+@@ -191,12 +204,14 @@ pub const Hybrid = struct {
+     fn check(ptr: *anyopaque) Error!void {
+         const h = self_(ptr);
+         try h.small.check();
++        if (h.bulk) |b| b.check() catch return error.BackendFailed;
+         try Nccl.iface(h.nccl).check();
+     }
+ 
+     fn abort(ptr: *anyopaque) void {
+         const h = self_(ptr);
+         h.small.abort();
++        if (h.bulk) |b| b.abort();
+         Nccl.iface(h.nccl).abort();
+     }
+ };
+diff --git a/zig/src/fabric/tp/roce_bulk_route_test.zig b/zig/src/fabric/tp/roce_bulk_route_test.zig
+new file mode 100644
+index 0000000000..ea07b8df48
+--- /dev/null
++++ b/zig/src/fabric/tp/roce_bulk_route_test.zig
+@@ -0,0 +1,316 @@
++//! Host unit tests for TF_TP_ROCE_BULK hybrid routing, fallback, abort, and bootstrap teardown.
++const std = @import("std");
++const cuda = @import("cuda");
++const BulkChannel = cuda.roce_bulk.BulkChannel;
++const BulkLayout = cuda.roce_bulk.BulkLayout;
++const BulkRegion = cuda.roce_bulk.BulkRegion;
++const hybrid = @import("hybrid.zig");
++const Nccl = @import("nccl.zig").Nccl;
++const Roce = @import("roce.zig").Roce;
++const RoceMulti = @import("roce_multi.zig").Roce;
++const Fabric = @import("roce_multi_fake.zig").Fabric;
++const Config = @import("config.zig").Config;
++const bootstrap = @import("bootstrap.zig");
++const Bootstrap = bootstrap.Bootstrap;
++const sock = @import("sock.zig");
++const rv = @import("roce_verbs.zig");
++const bulk_session = @import("roce_bulk_session.zig");
++const t = std.testing;
++
++const small_fn: usize = 0x101;
++const bulk_fn: usize = 0x202;
++
++const Seen = struct {
++    var small_launches: usize = 0;
++    var bulk_launches: usize = 0;
++    var last_bulk_bytes: i64 = 0;
++    var nccl_gathers: usize = 0;
++    var nccl_aborts: usize = 0;
++
++    fn reset() void {
++        small_launches = 0;
++        bulk_launches = 0;
++        last_bulk_bytes = 0;
++        nccl_gathers = 0;
++        nccl_aborts = 0;
++    }
++
++    fn allGather(_: cuda.abi.DevicePtr, _: cuda.abi.DevicePtr, _: usize, _: cuda.nccl.DataType, _: cuda.nccl.Comm, _: cuda.abi.Stream) callconv(.c) cuda.nccl.Result {
++        nccl_gathers += 1;
++        return 0;
++    }
++
++    fn asyncError(_: cuda.nccl.Comm, out: *cuda.nccl.Result) callconv(.c) cuda.nccl.Result {
++        out.* = 0;
++        return 0;
++    }
++
++    fn commAbort(_: cuda.nccl.Comm) callconv(.c) cuda.nccl.Result {
++        nccl_aborts += 1;
++        return 0;
++    }
++
++    fn launch(
++        fun: cuda.abi.Function,
++        _: c_uint,
++        _: c_uint,
++        _: c_uint,
++        _: c_uint,
++        _: c_uint,
++        _: c_uint,
++        _: c_uint,
++        _: cuda.abi.Stream,
++        args: ?[*]?*anyopaque,
++        _: ?[*]?*anyopaque,
++    ) callconv(.c) cuda.abi.Result {
++        const tag = @intFromPtr(fun);
++        if (tag == small_fn) {
++            small_launches += 1;
++            return cuda.abi.success;
++        }
++        if (tag == bulk_fn) {
++            bulk_launches += 1;
++            last_bulk_bytes = @as(*align(1) const i64, @ptrCast(args.?[2].?)).*;
++            const reg = @as(*align(1) const BulkRegion, @ptrCast(args.?[3].?)).*;
++            if (reg.stripes != 2 or reg.slot_bytes <= 0) return 1;
++            return cuda.abi.success;
++        }
++        return 1;
++    }
++};
++
++fn makeBulk(d: *cuda.Driver, mem: []align(4096) u8, rank: u8, world: u8, slot_bytes: usize) BulkChannel {
++    const layout = BulkLayout.of(slot_bytes, world);
++    @memset(mem, 0);
++    return .{
++        .gpa = t.allocator,
++        .d = d,
++        .lib = undefined,
++        .api = undefined,
++        .rank = rank,
++        .world = world,
++        .n_hca = 2,
++        .layout = layout,
++        .region = .{ .d = d, .bytes = mem[0..layout.total] },
++        .region_dev = 0x2000_0000,
++        .counters = .{ .d = d, .ptr = 0x3000_0000, .len = 256 },
++        .module = undefined,
++        .f_all_gather = .{ .d = d, .handle = @ptrFromInt(bulk_fn) },
++        .f_reduce_scatter = .{ .d = d, .handle = @ptrFromInt(0x203) },
++        .f_all_to_all = .{ .d = d, .handle = @ptrFromInt(0x204) },
++        .f_moe_combine_rs = .{ .d = d, .handle = @ptrFromInt(0x205) },
++        .plan = .{ .stripes = 2 },
++        .running = .init(true),
++    };
++}
++
++test "hybrid bulk route: <= max_bytes takes small RoCE, > max_bytes takes BulkChannel when active and NCCL when absent/mismatched/failing" {
++    const max_bytes: usize = 1024 * 1024;
++    const bulk_slot: usize = 65536;
++    const prefill_shard: usize = 4096 * 3072 * 2; // 25.17 MB prefill exchange
++
++    var d: cuda.Driver = .{ .lib = undefined, .api = undefined, .func_name = null };
++    d.api.cuLaunchKernel = Seen.launch;
++    var lib: cuda.nccl.Library = undefined;
++    lib.api.ncclAllGather = Seen.allGather;
++    lib.api.ncclCommGetAsyncError = Seen.asyncError;
++    lib.api.ncclCommAbort = Seen.commAbort;
++
++    // 2-rank RoCE path
++    const small_region = try t.allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), 16384);
++    defer t.allocator.free(small_region);
++    @memset(small_region, 0);
++    var r2: Roce = .{
++        .me = 0,
++        .slot_bytes = max_bytes,
++        .timeout_ns = 1000,
++        .region = small_region,
++        .mapping = small_region,
++        .wire = .{ .shm = .{ .peer = small_region, .layout = .{ .send = 8192, .recv = 8192, .flags = 4096, .slot = max_bytes, .len = small_region.len }, .local = small_region, .stripes = 2 } },
++        .cpu = null,
++        .d = &d,
++        .dev = 0x3000,
++        .state = .{ .d = &d, .ptr = 0x4000, .len = 16 },
++        .func = .{ .d = &d, .handle = @ptrFromInt(small_fn) },
++    };
++    var nccl2: Nccl = .{ .d = &d, .lib = &lib, .comm = null, .me = 0, .size = 2, .scratch = undefined, .stream = undefined };
++
++    const layout2 = BulkLayout.of(bulk_slot, 2);
++    const bulk_mem2 = try t.allocator.alignedAlloc(u8, .fromByteUnits(4096), layout2.total);
++    defer t.allocator.free(bulk_mem2);
++    var bulk2 = makeBulk(&d, bulk_mem2, 0, 2, bulk_slot);
++
++    // 1. Bulk disabled (null): <= max_bytes -> small, > max_bytes -> NCCL.
++    Seen.reset();
++    var route_off: hybrid.Hybrid = .{ .small = .{ .roce = &r2 }, .nccl = &nccl2, .bulk = null, .max_bytes = max_bytes };
++    try t.expect(!route_off.bulkFits(prefill_shard));
++    try route_off.iface().allGather(0x1000, 0x2000, max_bytes, .u8, null);
++    try route_off.iface().allGather(0x1000, 0x2000, prefill_shard / 2, .bf16, null);
++    try t.expectEqual(@as(usize, 1), Seen.small_launches);
++    try t.expectEqual(@as(usize, 0), Seen.bulk_launches);
++    try t.expectEqual(@as(usize, 1), Seen.nccl_gathers);
++
++    // 2. Bulk enabled: <= max_bytes -> small, > max_bytes -> BulkChannel.
++    Seen.reset();
++    var route_on: hybrid.Hybrid = .{ .small = .{ .roce = &r2 }, .nccl = &nccl2, .bulk = &bulk2, .max_bytes = max_bytes };
++    try t.expect(!route_on.bulkFits(max_bytes));
++    try t.expect(route_on.bulkFits(max_bytes + 16));
++    try t.expect(route_on.bulkFits(prefill_shard));
++    try route_on.iface().allGather(0x1000, 0x2000, 4096, .u8, null);
++    try route_on.iface().allGather(0x1000, 0x2000, max_bytes, .u8, null);
++    try route_on.iface().allGather(0x1000, 0x2000, prefill_shard / 2, .bf16, null);
++    try t.expectEqual(@as(usize, 2), Seen.small_launches);
++    try t.expectEqual(@as(usize, 1), Seen.bulk_launches);
++    try t.expectEqual(@as(i64, prefill_shard), Seen.last_bulk_bytes);
++    try t.expectEqual(@as(usize, 0), Seen.nccl_gathers);
++    try route_on.iface().check();
++
++    // 3. Mismatched world/rank on bulk falls back cleanly to NCCL.
++    Seen.reset();
++    bulk2.world = 4;
++    try t.expect(!route_on.bulkFits(prefill_shard));
++    try route_on.iface().allGather(0x1000, 0x2000, prefill_shard / 2, .bf16, null);
++    try t.expectEqual(@as(usize, 0), Seen.bulk_launches);
++    try t.expectEqual(@as(usize, 1), Seen.nccl_gathers);
++    bulk2.world = 2;
++
++    // 4. Stopped bulk proxy returns ChannelAborted and falls back cleanly to NCCL.
++    Seen.reset();
++    bulk2.running.store(false, .release);
++    try route_on.iface().allGather(0x1000, 0x2000, prefill_shard / 2, .bf16, null);
++    try t.expectEqual(@as(usize, 0), Seen.bulk_launches);
++    try t.expectEqual(@as(usize, 1), Seen.nccl_gathers);
++    bulk2.running.store(true, .release);
++
++    // 5. Latched bulk failure: falls back to NCCL and surfaces through comm.check().
++    Seen.reset();
++    bulk2.failed.store(true, .release);
++    try t.expect(bulk2.hasFailed());
++    try route_on.iface().allGather(0x1000, 0x2000, prefill_shard / 2, .bf16, null);
++    try t.expectEqual(@as(usize, 0), Seen.bulk_launches);
++    try t.expectEqual(@as(usize, 1), Seen.nccl_gathers);
++    try t.expectError(error.BackendFailed, route_on.iface().check());
++    bulk2.failed.store(false, .release);
++
++    // 6. Abort propagates to small, bulk, and NCCL; subsequent large gather returns Aborted without launching bulk.
++    Seen.reset();
++    route_on.iface().abort();
++    try t.expect(!bulk2.running.load(.acquire));
++    const bulk_ctrl: [*]u32 = @ptrCast(@alignCast(bulk2.region.bytes.ptr + layout2.ctrl));
++    try t.expectEqual(@as(u32, 1), bulk_ctrl[cuda.roce_bulk.c_abort]);
++    try t.expectEqual(@as(usize, 1), Seen.nccl_aborts);
++    try t.expectError(error.Aborted, route_on.iface().allGather(0x1000, 0x2000, prefill_shard / 2, .bf16, null));
++    try t.expectEqual(@as(usize, 0), Seen.bulk_launches);
++}
++
++test "hybrid bulk route: 4-rank roce_multi routes > max_bytes to BulkChannel and <= max_bytes to small wire" {
++    var f: Fabric = undefined;
++    try f.init(4, 2, 4096);
++    defer f.deinit();
++
++    var d: cuda.Driver = .{ .lib = undefined, .api = undefined, .func_name = null };
++    d.api.cuLaunchKernel = Seen.launch;
++    var lib: cuda.nccl.Library = undefined;
++    lib.api.ncclAllGather = Seen.allGather;
++    lib.api.ncclCommGetAsyncError = Seen.asyncError;
++    lib.api.ncclCommAbort = Seen.commAbort;
++
++    const layout4 = BulkLayout.of(65536, 4);
++    const bulk_mem4 = try t.allocator.alignedAlloc(u8, .fromByteUnits(4096), layout4.total);
++    defer t.allocator.free(bulk_mem4);
++    var bulk4 = makeBulk(&d, bulk_mem4, 1, 4, 65536);
++
++    var nccl4: Nccl = .{ .d = &d, .lib = &lib, .comm = null, .me = 1, .size = 4, .scratch = undefined, .stream = undefined };
++    var rm: RoceMulti = .{
++        .me = 1,
++        .world = 4,
++        .layout = f.layout,
++        .slot_bytes = 4096,
++        .timeout_ns = 1000,
++        .region = f.regions[1],
++        .mapping = f.regions[1],
++        .wire = .{ .verbs = f.wires[1] },
++        .cpu = null,
++        .d = &d,
++        .dev = 0x3000,
++        .state = .{ .d = &d, .ptr = 0x4000, .len = 16 },
++        .func = .{ .d = &d, .handle = @ptrFromInt(small_fn) },
++        .chunk_abi = true,
++    };
++    var route: hybrid.Hybrid = .{ .small = .{ .roce_multi = &rm }, .nccl = &nccl4, .bulk = &bulk4, .max_bytes = 4096 };
++    Seen.reset();
++    try route.iface().allGather(0x1000, 0x2000, 4096, .u8, null);
++    try route.iface().allGather(0x1000, 0x2000, 128 * 1024, .u8, null);
++    try t.expectEqual(@as(usize, 1), Seen.small_launches);
++    try t.expectEqual(@as(usize, 1), Seen.bulk_launches);
++    try t.expectEqual(@as(i64, 128 * 1024), Seen.last_bulk_bytes);
++    try t.expectEqual(@as(usize, 0), Seen.nccl_gathers);
++}
++
++test "roce bulk session: HCA selection precedence and probe agreement" {
++    var specs: [rv.max_hcas]rv.HcaSpec = undefined;
++    const n = try rv.parseSpecs("rocep1s0f1:3,roceP2p1s0f1:5", &specs);
++    var out: [cuda.roce_bulk.max_hcas]cuda.roce_bulk.HcaSpec = undefined;
++
++    // 1. Explicit TF_TP_ROCE_HCA wins even if NCCL_IB_HCA is set.
++    const explicit_cfg: Config = .{ .roce_hca = "rocep1s0f1:3,roceP2p1s0f1:5" };
++    const c1 = bulk_session.selectHcas(explicit_cfg, specs[0..n], true, &out);
++    try t.expectEqual(@as(usize, 2), c1.len);
++    try t.expectEqualStrings("rocep1s0f1", c1[0].name[0..c1[0].name_len]);
++    try t.expectEqual(@as(?c_int, 3), c1[0].gid);
++    try t.expectEqualStrings("roceP2p1s0f1", c1[1].name[0..c1[1].name_len]);
++    try t.expectEqual(@as(?c_int, 5), c1[1].gid);
++
++    // 2. Unset TF_TP_ROCE_HCA + set NCCL_IB_HCA/TF_ROCE_HCA returns empty so BulkChannel reads env directly.
++    const c2 = bulk_session.selectHcas(.{}, specs[0..n], true, &out);
++    try t.expectEqual(@as(usize, 0), c2.len);
++
++    // 3. Unset TF_TP_ROCE_HCA + unset env falls back to auto-picked specs.
++    const c3 = bulk_session.selectHcas(.{}, specs[0..n], false, &out);
++    try t.expectEqual(@as(usize, 2), c3.len);
++    try t.expectEqualStrings("rocep1s0f1", c3[0].name[0..c3[0].name_len]);
++
++    // Agreement requires every rank to report 1.
++    try t.expect(bulk_session.allAgreed(&.{ &.{1}, &.{1} }));
++    try t.expect(!bulk_session.allAgreed(&.{ &.{1}, &.{0} }));
++    try t.expect(!bulk_session.allAgreed(&.{}));
++    try t.expect(!bulk_session.allAgreed(&.{ &.{1}, &.{} }));
++}
++
++test "roce bulk session: clean fail-closed fallback over real bootstrap when kernels/verbs are unavailable" {
++    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
++    const l = try bootstrap.testListener();
++    defer sock.close(l.fd);
++    const Runner = struct {
++        port: u16,
++        lfd: sock.Fd,
++        errs: [2]?anyerror = .{ null, null },
++        bulk_active: [2]bool = .{ true, true },
++
++        fn run(self: *@This(), rank: u32) void {
++            self.errs[rank] = self.body(rank);
++        }
++
++        fn body(self: *@This(), rank: u32) ?anyerror {
++            const cfg: Config = .{ .world = 2, .rank = rank, .link_port = self.port, .connect_timeout_ns = 5 * std.time.ns_per_s, .backend = .roce, .roce_bulk = true, .roce_wire = .verbs };
++            var b = (if (rank == 0) Bootstrap.acceptOn(self.lfd, 2, 5 * std.time.ns_per_s) else Bootstrap.open(cfg)) catch |e| return e;
++            defer b.close();
++            var d: cuda.Driver = .{ .lib = undefined, .api = undefined };
++            var sess: struct {
++                cfg: Config,
++                roce_bulk: ?*BulkChannel = null,
++                route: struct { bulk: ?*BulkChannel = null } = .{},
++                nccl: Nccl = undefined,
++            } = .{ .cfg = cfg };
++            bulk_session.open(&sess, &d, &b, &.{}) catch |e| return e;
++            self.bulk_active[rank] = sess.roce_bulk != null or sess.route.bulk != null;
++            return null;
++        }
++    };
++    var r: Runner = .{ .port = l.port, .lfd = l.fd };
++    const th = try std.Thread.spawn(.{}, Runner.run, .{ &r, 1 });
++    r.run(0);
++    th.join();
++    for (r.errs) |e| try t.expectEqual(@as(?anyerror, null), e);
++    for (r.bulk_active) |active| try t.expect(!active);
++}
+diff --git a/zig/src/fabric/tp/roce_bulk_session.zig b/zig/src/fabric/tp/roce_bulk_session.zig
+new file mode 100644
+index 0000000000..9d88db5c7b
+--- /dev/null
++++ b/zig/src/fabric/tp/roce_bulk_session.zig
+@@ -0,0 +1,115 @@
++//! Opt-in BulkChannel bootstrap and NCCL bit-exact probe for fabric/tp (TF_TP_ROCE_BULK=1).
++const std = @import("std");
++const cuda = @import("cuda");
++const BulkChannel = cuda.roce_bulk.BulkChannel;
++const bootstrap = @import("bootstrap.zig");
++const Bootstrap = bootstrap.Bootstrap;
++const Config = @import("config.zig").Config;
++const rv = @import("roce_verbs.zig");
++const reference = @import("reference.zig");
++const log = @import("log.zig");
++
++const BootstrapExchange = struct {
++    b: *Bootstrap,
++    rank: usize,
++    world: usize,
++
++    pub fn gather(self: BootstrapExchange, comptime T: type, mine: T, out: []T) !void {
++        if (out.len != self.world or self.world > cuda.roce_bulk.max_world) return error.Protocol;
++        var blobs: [bootstrap.max_ranks][]const u8 = undefined;
++        var buf: [cuda.roce_bulk.max_world * @sizeOf(T)]u8 = undefined;
++        const all = try self.b.allGather(std.mem.asBytes(&mine), &buf, &blobs);
++        if (all.len != self.world) return error.Protocol;
++        for (all, 0..) |blob, r| {
++            if (blob.len != @sizeOf(T)) return error.Protocol;
++            @memcpy(std.mem.asBytes(&out[r]), blob);
++        }
++    }
++};
++
++fn hasRoceEnv() bool {
++    if (std.c.getenv("TF_ROCE_HCA")) |v| if (std.mem.span(v).len > 0) return true;
++    if (std.c.getenv("NCCL_IB_HCA")) |v| if (std.mem.span(v).len > 0) return true;
++    return false;
++}
++
++/// Precedence: explicit TF_TP_ROCE_HCA (`specs`), else TF_ROCE_HCA / NCCL_IB_HCA (empty slice), else auto-picked `specs`.
++pub fn selectHcas(
++    cfg: Config,
++    specs: []const rv.HcaSpec,
++    has_roce_env: bool,
++    out: *[cuda.roce_bulk.max_hcas]cuda.roce_bulk.HcaSpec,
++) []const cuda.roce_bulk.HcaSpec {
++    if (cfg.roce_hca == null and has_roce_env) return &.{};
++    const count = @min(specs.len, cuda.roce_bulk.max_hcas);
++    for (0..count) |i| {
++        out[i] = .{
++            .name = specs[i].name,
++            .name_len = specs[i].name_len,
++            .gid = if (specs[i].gid) |g| @intCast(g) else null,
++        };
++    }
++    return out[0..count];
++}
++
++pub fn allAgreed(blobs: []const []const u8) bool {
++    if (blobs.len == 0) return false;
++    for (blobs) |x| if (x.len != 1 or x[0] != 1) return false;
++    return true;
++}
++
++/// Brings up `BulkChannel` beside `roce` / `roce_multi`; any init or probe failure cleanly falls back to NCCL.
++pub fn open(s: anytype, d: *const cuda.Driver, b: *Bootstrap, specs: []const rv.HcaSpec) !void {
++    const cfg = s.cfg;
++    if (!cfg.roce_bulk or cfg.roce_wire != .verbs) return;
++    if (cfg.world < 2 or cfg.world > cuda.roce_bulk.max_world) {
++        if (cfg.rank == 0) log.warn("[tensorfold] tp roce bulk: world {d} outside 2..{d}; large all-gathers stay on NCCL", .{ cfg.world, cuda.roce_bulk.max_world });
++        return;
++    }
++    var hcas: [cuda.roce_bulk.max_hcas]cuda.roce_bulk.HcaSpec = undefined;
++    const chosen = selectHcas(cfg, specs, hasRoceEnv(), &hcas);
++    const ex: BootstrapExchange = .{ .b = b, .rank = cfg.rank, .world = cfg.world };
++    const bulk = (try BulkChannel.initOver(std.heap.page_allocator, null, d, ex, .{
++        .slot_bytes = cuda.roce_bulk.default_slot_bytes,
++        .hcas = chosen,
++        .traffic_class = cfg.roce_tc,
++    })) orelse {
++        if (cfg.rank == 0) log.warn("[tensorfold] tp roce bulk: unavailable; large all-gathers stay on NCCL", .{});
++        return;
++    };
++    const good = probe(s, d, bulk) catch false;
++    var blobs: [bootstrap.max_ranks][]const u8 = undefined;
++    var buf: [bootstrap.max_ranks]u8 = undefined;
++    if (!allAgreed(try b.allGather(&.{@intFromBool(good)}, &buf, &blobs))) {
++        bulk.deinit();
++        if (cfg.rank == 0) log.warn("[tensorfold] tp roce bulk: probe mismatch against NCCL; large all-gathers stay on NCCL", .{});
++        return;
++    }
++    s.roce_bulk = bulk;
++    s.route.bulk = bulk;
++    if (cfg.rank == 0) log.info("[tensorfold] tp roce bulk: active ({d} ranks, {d} HCA(s), {d} stripe(s), {d} KiB slot; shards > {d} KiB)", .{ cfg.world, bulk.n_hca, bulk.plan.stripes, bulk.layout.slot_bytes / 1024, cfg.mailbox_max_bytes / 1024 });
++}
++
++/// Multi-piece double-buffered bulk all-gather probed byte-for-byte against NCCL.
++fn probe(s: anytype, d: *const cuda.Driver, bulk: *BulkChannel) !bool {
++    const n: usize = 2 * bulk.layout.slot_bytes + 4096;
++    const w: usize = s.cfg.world;
++    var a = try cuda.DeviceBuffer.alloc(d, (1 + 2 * w) * n);
++    defer a.free();
++    var stream = try cuda.Stream.init(d, true);
++    defer stream.deinit();
++    const input = try std.heap.page_allocator.alloc(u8, n);
++    defer std.heap.page_allocator.free(input);
++    reference.fill(input, .bf16, s.cfg.rank, 0x6275_6c6b);
++    try a.uploadAsync(0, input, stream.handle);
++    try bulk.allGatherBulk(stream.handle, a.ptr, a.ptr + n, n);
++    try s.nccl.iface().allGather(a.ptr, a.ptr + (1 + w) * n, n, .u8, stream.handle);
++    try stream.synchronize();
++    try bulk.check();
++    const got = try std.heap.page_allocator.alloc(u8, 2 * w * n);
++    defer std.heap.page_allocator.free(got);
++    try a.download(n, got);
++    const eq = std.mem.eql(u8, got[0 .. w * n], got[w * n .. 2 * w * n]);
++    if (!eq) log.warn("[tensorfold] tp roce bulk probe: rank {d} gather DIFFERS from NCCL ({d} B/rank)", .{ s.cfg.rank, n });
++    return eq;
++}
+diff --git a/zig/src/fabric/tp/roce_multi_host.zig b/zig/src/fabric/tp/roce_multi_host.zig
+index afeac087e5..d3ab59e9e5 100644
+--- a/zig/src/fabric/tp/roce_multi_host.zig
++++ b/zig/src/fabric/tp/roce_multi_host.zig
+@@ -11,5 +11,6 @@ test {
+     _ = @import("roce_multi_route_test.zig");
+     _ = @import("roce_multi_wait_test.zig");
+     _ = @import("roce_multi_session.zig");
++    _ = @import("roce_bulk_route_test.zig");
+     _ = @import("roce_multi.zig");
+ }
+diff --git a/zig/src/fabric/tp/roce_multi_session.zig b/zig/src/fabric/tp/roce_multi_session.zig
+index 51b2969b45..e3d1e2531c 100644
+--- a/zig/src/fabric/tp/roce_multi_session.zig
++++ b/zig/src/fabric/tp/roce_multi_session.zig
+@@ -31,6 +31,7 @@ pub fn open(s: anytype, d: *const cuda.Driver, b: *Bootstrap, image: []const u8)
+     }
+     s.route = .{ .small = .{ .roce_multi = r }, .nccl = &s.nccl, .max_bytes = cfg.mailbox_max_bytes, .chunked_bytes = cfg.roce_chunked_bytes };
+     try keepIfAll(s, b, r, probe(s, d) catch false);
++    if (s.roce_multi != null) try @import("roce_bulk_session.zig").open(s, d, b, specs[0..n]);
+ }
+ 
+ /// The wire stays only when every rank's probe matched NCCL's bytes: one rank's mismatch drops it on every rank.
+diff --git a/zig/src/fabric/tp/tp.zig b/zig/src/fabric/tp/tp.zig
+index 4c978369fc..57e56350fc 100644
+--- a/zig/src/fabric/tp/tp.zig
++++ b/zig/src/fabric/tp/tp.zig
+@@ -43,6 +43,7 @@ pub const Session = struct {
+     mail: ?mailbox.Mailbox = null,
+     roce: ?*roce.Roce = null,
+     roce_multi: ?*roce_multi.Roce = null,
++    roce_bulk: ?*cuda.roce_bulk.BulkChannel = null,
+     route: hybrid.Hybrid = undefined,
+     /// The round plan's link (rank 0 sends, the others receive), on its own TCP connection.
+     plan: planlink.PlanLink = undefined,
+@@ -53,7 +54,7 @@ pub const Session = struct {
+         const cfg = requested.resolved();
+         var b = try Bootstrap.open(cfg);
+         defer b.close();
+-        try b.agree(&cfg.digest(), "settings (TF_TP_WORLD, TF_COMM_BACKEND, TF_TP_MAILBOX_MAX_KB, TF_TP_ROCE_RELAY_MAX_KB, TF_TP_ROCE_CHUNKED_KB, TF_TP_FAILFAST, TF_TP_ROCE_WIRE / _FALLBACK, TF_GRAPH_CACHE, family settings)");
++        try b.agree(&cfg.digest(), "settings (TF_TP_WORLD, TF_COMM_BACKEND, TF_TP_MAILBOX_MAX_KB, TF_TP_ROCE_RELAY_MAX_KB, TF_TP_ROCE_CHUNKED_KB, TF_TP_ROCE_BULK, TF_TP_FAILFAST, TF_TP_ROCE_WIRE / _FALLBACK, TF_GRAPH_CACHE, family settings)");
+         var diag = cuda.p2p_report.begin(cfg.rank, cfg.world);
+         defer diag.end();
+         var lib = try cuda.nccl.Library.openPath(cfg.nccl_lib);
+@@ -69,6 +70,7 @@ pub const Session = struct {
+         errdefer if (s.mail) |*m| m.deinit();
+         errdefer if (s.roce) |rr| rr.deinit();
+         errdefer if (s.roce_multi) |rr| rr.deinit();
++        errdefer if (s.roce_bulk) |rb| rb.deinit();
+         switch (cfg.backend) {
+             .nccl => {},
+             .mailbox => if (try mailbox.possible(&b, kernel_image, cfg.mailbox_ranks)) {
+@@ -120,6 +122,7 @@ pub const Session = struct {
+             s.roce = null;
+             return s.roceFallback(error.ProbeMismatch);
+         };
++        try @import("roce_bulk_session.zig").open(s, d, b, specs[0..n_specs]);
+     }
+ 
+     /// `Collective.varAgreed`: whether every rank's transport moves device lengths, agreed once a session.
+@@ -201,10 +204,16 @@ pub const Session = struct {
+     /// A normal stop: every rank calls it (rank 0 first marks the stop as expected with `fate.expectStop`).
+     pub fn close(s: *Session) void {
+         // a failed transport: every rank goes down (the peers stop posting) before this one lets go of anything
++        if (s.roce_bulk) |b| if (b.hasFailed()) if (s.fate) |*f| f.fatal("transport", error.BackendFailed);
+         if (s.roce_multi) |r| if (r.failed()) if (s.fate) |*f| f.fatal("transport", error.BackendFailed);
+         if (s.roce) |r| if (r.failed()) if (s.fate) |*f| f.fatal("transport", error.BackendFailed);
+         if (s.fate) |*f| f.close();
+         s.plan.close();
++        if (s.roce_bulk) |b| {
++            s.route.bulk = null;
++            b.deinit();
++            s.roce_bulk = null;
++        }
+         if (s.roce) |r| r.deinit();
+         if (s.roce_multi) |r| r.deinit();
+         if (s.mail) |*m| m.deinit();
+@@ -232,6 +241,7 @@ test {
+     _ = @import("roce_multi_route_test.zig");
+     _ = @import("roce_multi_wait_test.zig");
+     _ = @import("roce_multi_session.zig");
++    _ = @import("roce_bulk_route_test.zig");
+     _ = @import("roce_test.zig");
+     _ = @import("roce_post_test.zig");
+     _ = @import("roce_inflight_test.zig");
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index e059aef8f1..82a1b031e3 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -353,7 +353,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_REPEAT", .scope = .flashnext, .kind = .size, .forms = "a whole decode repeat count (default 1)" },
+     .{ .name = "TF_FLASHNEXT_SEED", .scope = .flashnext, .kind = .u64, .blank_default = false, .forms = "a whole unsigned 64-bit sampling seed (unset keeps sampling off)" },
+ } ++ @import("environment_deepseek.zig").rules(Rule) ++ @import("environment_nemotron_rules.zig").rules ++ @import("environment_remote.zig").rules(Rule) ++ @import("environment_qwen4_lazy.zig").rules(Rule);
+-pub const rules = stock_rules ++ @import("environment_load_direct.zig").rules(Rule) ++ @import("environment_safe_rules.zig").rules ++ @import("environment_dsv41_rules.zig").rules ++ @import("environment_inkling2_rules.zig").rules(Rule) ++ @import("environment_stage_rules.zig").rules ++ @import("environment_flashnext_rules.zig").rules ++ @import("environment_loop_rules.zig").rules ++ @import("environment_ernie5_5_rules.zig").rules ++ @import("environment_adaptive.zig").rules ++ @import("environment_qwen4_exl3_rules.zig").rules ++ @import("environment_path_b_rules.zig").rules ++ @import("environment_vulkan_rules.zig").rules;
++pub const rules = stock_rules ++ @import("environment_load_direct.zig").rules(Rule) ++ @import("environment_safe_rules.zig").rules ++ @import("environment_dsv41_rules.zig").rules ++ @import("environment_inkling2_rules.zig").rules(Rule) ++ @import("environment_stage_rules.zig").rules ++ @import("environment_flashnext_rules.zig").rules ++ @import("environment_loop_rules.zig").rules ++ @import("environment_ernie5_5_rules.zig").rules ++ @import("environment_adaptive.zig").rules ++ @import("environment_qwen4_exl3_rules.zig").rules ++ @import("environment_path_b_rules.zig").rules ++ @import("environment_vulkan_rules.zig").rules ++ @import("environment_tp_rules.zig").rules;
+ /// An alias the server refuses at `version` (semantic versions; a pre-release is before its release), else null.
+ pub fn retired(name: []const u8, version: []const u8) ?Rule {
+     for (rules) |r| if (std.mem.eql(u8, name, r.name)) {
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 2f2342d8b9..38323db989 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -162,7 +162,8 @@ test "environment: range, enum, whitespace and native prompt geometry refusals a
+         .{ "TF_GLM_KV_SPLIT", "true" },                           .{ "TF_PREFILL_CHUNK", "0" },
+         .{ "TF_PREFILL_CHUNK", "520" },                           .{ "TF_PREFILL_KEEP", "true" },
+         .{ "TF_PREFILL_AHEAD", "0" },                             .{ "TF_PREFILL_TIMEOUT_S", "0" },
+-        .{ "TF_PREFILL_TIMEOUT_S", "86401" },
++        .{ "TF_PREFILL_TIMEOUT_S", "86401" },                     .{ "TF_TP_ROCE_BULK", "2" },
++        .{ "TF_TP_ROCE_BULK", "true" },                           .{ "TF_TP_ROCE_BULK", "01" },
+     }) |c| try t.expectError(error.InvalidEnvironment, e.parse(c[0], c[1]));
+     try t.expectEqual(@as(?u64, null), try e.parse("TF_CUDA_DEVICE", "   "));
+     try t.expectEqual(@as(?u64, 0), try e.parse("TF_Q27_COPY_ROWS", "+0"));
+diff --git a/zig/src/platform/environment_tp_rules.zig b/zig/src/platform/environment_tp_rules.zig
+new file mode 100644
+index 0000000000..0eeb96c5be
+--- /dev/null
++++ b/zig/src/platform/environment_tp_rules.zig
+@@ -0,0 +1,6 @@
++//! Strict environment rules for fabric/tp transport options, outside environment.zig's cap.
++const Rule = @import("environment.zig").Rule;
++
++pub const rules = [_]Rule{
++    .{ .name = "TF_TP_ROCE_BULK", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 routes large RoCE all-gathers past TF_TP_MAILBOX_MAX_KB through pipelined dual-HCA BulkChannel)" },
++};
+diff --git a/zig/src/platform/environment_tp_valid.zig b/zig/src/platform/environment_tp_valid.zig
+new file mode 100644
+index 0000000000..4d3ed699b0
+--- /dev/null
++++ b/zig/src/platform/environment_tp_valid.zig
+@@ -0,0 +1,13 @@
++//! Valid parse cases for fabric/tp transport options.
++pub fn cases(comptime Case: type) @TypeOf(Cases(Case).all) {
++    return Cases(Case).all;
++}
++
++fn Cases(comptime Case: type) type {
++    return struct {
++        const all = [_]Case{
++            .{ .name = "TF_TP_ROCE_BULK", .raw = "0", .n = 0 },
++            .{ .name = "TF_TP_ROCE_BULK", .raw = "1", .n = 1 },
++        };
++    };
++}
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index a9dfd1a969..8cf9d20f38 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -579,7 +579,7 @@ pub const valid = [_]Case{
+     .{ .name = "TF_IMPRINT_MIN_TURNS", .raw = "0", .n = 0 },
+     .{ .name = "TF_IMPRINT_MIN_TURNS", .raw = "4", .n = 4 },
+     .{ .name = "TF_IMPRINT_MIN_TURNS", .raw = "4294967295", .n = std.math.maxInt(u32) },
+-} ++ @import("environment_exl3_small_m_valid.zig").cases(Case) ++ @import("environment_load_direct.zig").cases(Case) ++ @import("environment_inkling2_valid.zig").cases(Case) ++ @import("environment_glm_kv_valid.zig").cases(Case) ++ @import("environment_copy_cap_valid.zig").cases(Case) ++ @import("environment_qwen4_exl3_valid.zig").cases(Case) ++ @import("environment_switch_valid.zig").cases(Case) ++ @import("environment_lilicorr_valid.zig").cases(Case) ++ @import("environment_xpu_valid.zig").cases(Case) ++ @import("environment_xpu_ctrl_valid.zig").cases(Case) ++ @import("environment_vulkan_valid.zig").cases(Case) ++ @import("environment_cuda_volta_valid.zig").cases(Case) ++ @import("environment_qwen3_one_row_valid.zig").cases(Case) ++ @import("environment_qwen4_fast_valid.zig").cases(Case) ++ @import("environment_dense_rows_valid.zig").cases(Case) ++ @import("environment_stage_valid.zig").cases(Case) ++ @import("environment_qwen27_bytes_valid.zig").cases(Case) ++ @import("environment_cpu_valid.zig").cases(Case) ++ @import("environment_xpu_q4fast_valid.zig").cases(Case) ++ @import("environment_xpu_prefill_valid.zig").cases(Case) ++ @import("environment_recall_valid.zig").cases(Case) ++ @import("environment_remote.zig").validCases(Case) ++ @import("environment_bf16_matvec_valid.zig").cases(Case) ++ @import("environment_inkling2_serial_valid.zig").cases(Case) ++ @import("environment_dsv41_csa2_valid.zig").cases(Case) ++ @import("environment_exl3_fast_valid.zig").cases(Case) ++ @import("environment_qwen4_lazy.zig").cases(Case) ++ @import("environment_qmmf_exact_valid.zig").cases(Case) ++ @import("environment_step5_valid.zig").cases(Case) ++ @import("environment_glm_mtp_chain_valid.zig").cases(Case) ++ @import("environment_qwen27_twins_valid.zig").cases(Case) ++ @import("environment_glm_boundary_valid.zig").cases(Case) ++ @import("environment_round_valid.zig").cases(Case) ++ @import("environment_loop_valid.zig").cases(Case) ++ @import("environment_xpu_df2_valid.zig").cases(Case) ++ @import("environment_nvfp4_prefill_valid.zig").cases(Case) ++ @import("environment_qmmf_sk1_valid.zig").cases(Case) ++ @import("environment_xpu_tp_spin_valid.zig").cases(Case) ++ @import("environment_ernie5_5_valid.zig").cases(Case) ++ @import("environment_pair_valid.zig").cases(Case) ++ @import("environment_prefill_between_valid.zig").cases(Case) ++ @import("environment_adaptive.zig").cases(Case) ++ @import("environment_hip_exl3_valid.zig").cases(Case) ++ @import("environment_draft_vocab_valid.zig").cases(Case) ++ @import("environment_qwen35_tail_valid.zig").cases(Case) ++ @import("environment_qwen35_anchor_valid.zig").cases(Case) ++ @import("environment_path_b_valid.zig").cases(Case) ++ @import("environment_dsv41_idx_split_valid.zig").cases(Case) ++ @import("environment_dsv41_folds_valid.zig").cases(Case);
++} ++ @import("environment_exl3_small_m_valid.zig").cases(Case) ++ @import("environment_load_direct.zig").cases(Case) ++ @import("environment_inkling2_valid.zig").cases(Case) ++ @import("environment_glm_kv_valid.zig").cases(Case) ++ @import("environment_copy_cap_valid.zig").cases(Case) ++ @import("environment_qwen4_exl3_valid.zig").cases(Case) ++ @import("environment_switch_valid.zig").cases(Case) ++ @import("environment_lilicorr_valid.zig").cases(Case) ++ @import("environment_xpu_valid.zig").cases(Case) ++ @import("environment_xpu_ctrl_valid.zig").cases(Case) ++ @import("environment_vulkan_valid.zig").cases(Case) ++ @import("environment_cuda_volta_valid.zig").cases(Case) ++ @import("environment_qwen3_one_row_valid.zig").cases(Case) ++ @import("environment_qwen4_fast_valid.zig").cases(Case) ++ @import("environment_dense_rows_valid.zig").cases(Case) ++ @import("environment_stage_valid.zig").cases(Case) ++ @import("environment_qwen27_bytes_valid.zig").cases(Case) ++ @import("environment_cpu_valid.zig").cases(Case) ++ @import("environment_xpu_q4fast_valid.zig").cases(Case) ++ @import("environment_xpu_prefill_valid.zig").cases(Case) ++ @import("environment_recall_valid.zig").cases(Case) ++ @import("environment_remote.zig").validCases(Case) ++ @import("environment_bf16_matvec_valid.zig").cases(Case) ++ @import("environment_inkling2_serial_valid.zig").cases(Case) ++ @import("environment_dsv41_csa2_valid.zig").cases(Case) ++ @import("environment_exl3_fast_valid.zig").cases(Case) ++ @import("environment_qwen4_lazy.zig").cases(Case) ++ @import("environment_qmmf_exact_valid.zig").cases(Case) ++ @import("environment_step5_valid.zig").cases(Case) ++ @import("environment_glm_mtp_chain_valid.zig").cases(Case) ++ @import("environment_qwen27_twins_valid.zig").cases(Case) ++ @import("environment_glm_boundary_valid.zig").cases(Case) ++ @import("environment_round_valid.zig").cases(Case) ++ @import("environment_loop_valid.zig").cases(Case) ++ @import("environment_xpu_df2_valid.zig").cases(Case) ++ @import("environment_nvfp4_prefill_valid.zig").cases(Case) ++ @import("environment_qmmf_sk1_valid.zig").cases(Case) ++ @import("environment_xpu_tp_spin_valid.zig").cases(Case) ++ @import("environment_ernie5_5_valid.zig").cases(Case) ++ @import("environment_pair_valid.zig").cases(Case) ++ @import("environment_prefill_between_valid.zig").cases(Case) ++ @import("environment_adaptive.zig").cases(Case) ++ @import("environment_hip_exl3_valid.zig").cases(Case) ++ @import("environment_draft_vocab_valid.zig").cases(Case) ++ @import("environment_qwen35_tail_valid.zig").cases(Case) ++ @import("environment_qwen35_anchor_valid.zig").cases(Case) ++ @import("environment_path_b_valid.zig").cases(Case) ++ @import("environment_dsv41_idx_split_valid.zig").cases(Case) ++ @import("environment_dsv41_folds_valid.zig").cases(Case) ++ @import("environment_tp_valid.zig").cases(Case);
+ 
+ /// Flash Next defaults by backend and applegpu_gN generation; registered 0/1 values override every case.
+ pub const gx_shared_defaults = [_]struct { backend: []const u8, generation: u32 = 0, enabled: bool }{

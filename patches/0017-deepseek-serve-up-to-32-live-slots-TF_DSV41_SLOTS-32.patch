@@ -1,0 +1,748 @@
+From 169ae3456da102bf3bdbc3f84f53737f8695830b Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:13:59 +0700
+Subject: [PATCH 17/21] deepseek: serve up to 32 live slots (TF_DSV41_SLOTS=32)
+
+TF_DSV41_SLOTS now takes 1..32 (TF_DSV41_DRAFT_PLAIN_STREAMS 0..32).
+Every hardcoded 16-slot array and bound now reads one constant,
+draft/iface.max_slots = 32:
+
+- row windows: batch (pool needs, op_rows message, follower mix),
+  batch_target (mix, ranges, batched sampler segments), pool_growth;
+- prompt runs: forward_prefill_finish, forward_follow (op_pf_multi,
+  op_ced_multi), Lanes roundPieces / roundFinals and retired slots;
+- slot drafts: SlotPass asks, groups, armed windows and device rounds,
+  the device chain's programs, the twin drafter;
+- sampling_gpu.max_segments = 32; the dev CLIs' trace bounds.
+
+The device round's scratch keeps segs and acc for every slot and each
+group's members at its first slot (mem [S][3]): groups are disjoint
+ranges, so they no longer alias at 16. ds_accept_rows already takes up
+to 32 segments (one warp), so glue.cu is unchanged.
+---
+ zig/src/families/deepseek_v41/batch.zig       | 10 ++--
+ .../families/deepseek_v41/batch_target.zig    | 10 ++--
+ .../families/deepseek_v41/draft/calib_env.zig |  2 +-
+ zig/src/families/deepseek_v41/draft/iface.zig |  3 +
+ .../deepseek_v41/draft/lane_owner.zig         |  2 +-
+ zig/src/families/deepseek_v41/draft/lanes.zig |  8 +--
+ .../deepseek_v41/draft/plain_streams_test.zig |  6 +-
+ zig/src/families/deepseek_v41/draft/twin.zig  |  2 +-
+ zig/src/families/deepseek_v41/dspark_dev.zig  |  4 +-
+ zig/src/families/deepseek_v41/dspark_rows.zig |  2 +-
+ .../families/deepseek_v41/dspark_slots.zig    | 30 +++++-----
+ .../deepseek_v41/dspark_slots_device.zig      | 22 +++----
+ .../deepseek_v41/env_startup_test.zig         |  4 +-
+ .../families/deepseek_v41/forward_follow.zig  | 15 ++---
+ .../deepseek_v41/forward_prefill_finish.zig   | 11 ++--
+ zig/src/families/deepseek_v41/pool_growth.zig | 11 ++--
+ .../families/deepseek_v41/sampling_gpu.zig    |  2 +-
+ .../deepseek_v41/session_slots_cli.zig        |  2 +-
+ .../families/deepseek_v41/slot_drafts_cli.zig |  2 +-
+ .../deepseek_v41/slot_drafts_test.zig         | 57 +++++++++++++++++++
+ zig/src/families/deepseek_v41/slots_cli.zig   |  4 +-
+ zig/src/platform/environment_deepseek.zig     |  2 +-
+ zig/src/platform/environment_dsv41_rules.zig  |  2 +-
+ zig/src/platform/environment_test.zig         |  4 +-
+ 24 files changed, 141 insertions(+), 76 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+index ba1b8b580a..31aea5d195 100644
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -231,7 +231,7 @@ pub const Batch = struct {
+         pt.mark(.send);
+         // every slot's pages for its positions, the changed table rows up before the launches
+         const k = f.kv.?;
+-        var needs: [16]@import("pool_growth.zig").Need = undefined;
++        var needs: [iface.max_slots]@import("pool_growth.zig").Need = undefined;
+         for (mix, needs[0..mix.len]) |m, *need| {
+             need.* = .{ .slot = k.slots[m.slot], .end = m.start + m.rows };
+         }
+@@ -435,8 +435,8 @@ pub const Batch = struct {
+     pub const beginPrefill = batch_target.beginPrefill;
+ 
+     fn send(b: *Batch, mix: []const rowtab.Seg, ids: []const u32, more: bool) !void {
+-        var msg: [2 + 3 * 16 + 64]i64 = undefined;
+-        if (mix.len > 16 or ids.len > 64) return error.BadWindow;
++        var msg: [2 + 3 * iface.max_slots + 64]i64 = undefined;
++        if (mix.len > iface.max_slots or ids.len > 64) return error.BadWindow;
+         msg[0] = slots_mod.op_rows;
+         msg[1] = @as(i64, @intCast(mix.len)) | (@as(i64, @intFromBool(more)) << 8);
+         for (mix, 0..) |m, i| {
+@@ -464,8 +464,8 @@ pub const Batch = struct {
+             slots_mod.op_rows => {
+                 const k: usize = @intCast(msg[1] & 0xff);
+                 const more = (msg[1] >> 8) & 1 == 1;
+-                if (k == 0 or k > 16 or msg.len < 2 + 3 * k) return error.BadPlan;
+-                var mix: [16]rowtab.Seg = undefined;
++                if (k == 0 or k > iface.max_slots or msg.len < 2 + 3 * k) return error.BadPlan;
++                var mix: [iface.max_slots]rowtab.Seg = undefined;
+                 for (mix[0..k], 0..) |*m, i| m.* = .{ .slot = @intCast(msg[2 + 3 * i]), .start = @intCast(msg[3 + 3 * i]), .rows = @intCast(msg[4 + 3 * i]) };
+                 var ids: [64]u32 = undefined;
+                 const rest = msg[2 + 3 * k ..];
+diff --git a/zig/src/families/deepseek_v41/batch_target.zig b/zig/src/families/deepseek_v41/batch_target.zig
+index b9a07e0505..60f4c6cd39 100644
+--- a/zig/src/families/deepseek_v41/batch_target.zig
++++ b/zig/src/families/deepseek_v41/batch_target.zig
+@@ -10,8 +10,8 @@ const lp = @import("logprob_gpu.zig");
+ 
+ /// Target.window: the segments as one round (several forwards past the cap); each row's greedy or keyed choice.
+ pub fn targetWindow(b: *Batch, segments: []const iface.Segment, choices: [][]u32, sampler: ?*samp.GpuSampler, grammar: ?*gg.Masks) !void {
+-    if (segments.len == 0 or segments.len > 16) return error.Slots;
+-    var mix: [16]rowtab.Seg = undefined;
++    if (segments.len == 0 or segments.len > iface.max_slots) return error.Slots;
++    var mix: [iface.max_slots]rowtab.Seg = undefined;
+     var masked: [gg.max_rows]gg.Row = undefined;
+     for (segments, mix[0..segments.len]) |sg, *m| {
+         if (sg.parents != null) return error.TreeWindow;
+@@ -24,7 +24,7 @@ pub fn targetWindow(b: *Batch, segments: []const iface.Segment, choices: [][]u32
+         if (b.pend[sg.slot]) |p| if (sg.start != p.start + p.n) return error.NotAChain;
+         m.* = .{ .slot = sg.slot, .start = sg.start, .rows = @intCast(sg.tokens.len) };
+     }
+-    var ranges: [16][2]usize = undefined;
++    var ranges: [iface.max_slots][2]usize = undefined;
+     const nf = try rowtab.pack(mix[0..segments.len], b.cap, &ranges);
+     var ids: [64]u32 = undefined;
+     var picks: [64]u32 = undefined;
+@@ -43,9 +43,9 @@ pub fn targetWindow(b: *Batch, segments: []const iface.Segment, choices: [][]u32
+         for (segments[rg[0]..rg[1]]) |sg| greedy_rows = greedy_rows or !samp.sampled(sg.sampling);
+         if (greedy_rows) try b.f.greedy(picks[0..n]);
+         // TF_DSV41_SAMP_BATCH: the forward's keyed segments in one sampler call (two or more), others one each
+-        var many: [16]samp.Seg = undefined;
++        var many: [iface.max_slots]samp.Seg = undefined;
+         var nm: usize = 0;
+-        var batched: [16]bool = @splat(false);
++        var batched: [iface.max_slots]bool = @splat(false);
+         if (sampler) |x| if (x.batch) {
+             var a: usize = 0;
+             for (segments[rg[0]..rg[1]], choices[rg[0]..rg[1]], 0..) |sg, ch, i| {
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+index 643682a1d6..8f9dccb519 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -208,7 +208,7 @@ pub fn store(gpa: Allocator, io: std.Io, dir: []const u8, want: Shape, c: Costs,
+ }
+ 
+ /// TF_DSV41_DRAFT_PLAIN_STREAMS' largest value: the most slots a server runs (TF_DSV41_SLOTS).
+-pub const max_plain_streams = 16;
++pub const max_plain_streams = @import("iface.zig").max_slots;
+ 
+ /// The depth's knobs (TF_DSV41_DEPTH, _DRAFT_DEPTH, _DRAFT_SKIP, _DEPTH_JOINT, _DEPTH_FAIR, _DEPTH_HOST_MS, rows cap).
+ pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings {
+diff --git a/zig/src/families/deepseek_v41/draft/iface.zig b/zig/src/families/deepseek_v41/draft/iface.zig
+index 31447ba959..075fa77856 100644
+--- a/zig/src/families/deepseek_v41/draft/iface.zig
++++ b/zig/src/families/deepseek_v41/draft/iface.zig
+@@ -182,6 +182,9 @@ pub const Target = struct {
+     }
+ };
+ 
++/// The most live slots (TF_DSV41_SLOTS' largest): a round's asks, segments and pieces at most.
++pub const max_slots = 32;
++
+ /// One slot of a DSpark pass: its anchor (the pending token) at P and the keyed draft parameters.
+ pub const Ask = struct { slot: u32, anchor: u32, start: u64, params: dspark.Params };
+ 
+diff --git a/zig/src/families/deepseek_v41/draft/lane_owner.zig b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+index eab32191e5..4d7ebe67a3 100644
+--- a/zig/src/families/deepseek_v41/draft/lane_owner.zig
++++ b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+@@ -9,7 +9,7 @@ pub fn init(gpa: std.mem.Allocator, target: iface.Target, pass: iface.Pass, pric
+     var opts = opts_in;
+     const b = opts.shape.block;
+     const c = opts.shape.candidates;
+-    if (b == 0 or b > ln.max_block or c == 0 or c > 1024 or opts.slots == 0 or opts.slots > 16 or opts.siblings > @import("tree.zig").max_siblings) return error.BadOptions;
++    if (b == 0 or b > ln.max_block or c == 0 or c > 1024 or opts.slots == 0 or opts.slots > iface.max_slots or opts.siblings > @import("tree.zig").max_siblings) return error.BadOptions;
+     const x = try gpa.create(ln.Lanes);
+     errdefer gpa.destroy(x);
+     const set = blk: {
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 735c448f32..37d32d994b 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -83,8 +83,8 @@ pub const Lanes = struct {
+     spec: ?spec_mod.Spec = null,
+     /// each slot's stream state (null: free)
+     by_slot: []?*St,
+-    retired: [16]bool = @splat(false),
+-    release_requested: [16]bool = @splat(false),
++    retired: [iface.max_slots]bool = @splat(false),
++    release_requested: [iface.max_slots]bool = @splat(false),
+     pub const init = @import("lane_owner.zig").init;
+     pub const deinit = @import("lane_owner.zig").deinit;
+ 
+@@ -243,7 +243,7 @@ pub const Lanes = struct {
+     fn roundPieces(ptr: *anyopaque, list: []const be.Backend.Piece) anyerror!void {
+         const x = self(ptr);
+         try x.settle();
+-        var ps: [16]iface.Target.Piece = undefined;
++        var ps: [iface.max_slots]iface.Target.Piece = undefined;
+         if (list.len > ps.len) return error.TooManySlots;
+         for (list, ps[0..list.len]) |p, *q| {
+             const st = try x.get(p.stream);
+@@ -256,7 +256,7 @@ pub const Lanes = struct {
+     fn roundFinals(ptr: *anyopaque, streams: []const *Stream) anyerror!void {
+         const x = self(ptr);
+         try x.settle();
+-        var fs: [16]iface.Target.Final = undefined;
++        var fs: [iface.max_slots]iface.Target.Final = undefined;
+         if (streams.len > fs.len) return error.TooManySlots;
+         for (streams, fs[0..streams.len]) |s, *q| q.* = .{ .slot = (try x.get(s)).slot, .ids = s.prompt() };
+         return x.target.runReplays(fs[0..streams.len]);
+diff --git a/zig/src/families/deepseek_v41/draft/plain_streams_test.zig b/zig/src/families/deepseek_v41/draft/plain_streams_test.zig
+index b3e7e6e533..e1a4397230 100644
+--- a/zig/src/families/deepseek_v41/draft/plain_streams_test.zig
++++ b/zig/src/families/deepseek_v41/draft/plain_streams_test.zig
+@@ -24,11 +24,11 @@ fn plainStreams(raw: []const u8) !usize {
+     return (try calib_env.depthSettings(&Env.get)).plain_streams;
+ }
+ 
+-test "TF_DSV41_DRAFT_PLAIN_STREAMS: 0 when unset, 0 to 16 taken, anything else refused by name" {
++test "TF_DSV41_DRAFT_PLAIN_STREAMS: 0 when unset, 0 to 32 taken, anything else refused by name" {
+     Env.pairs = &.{};
+     try t_.expectEqual(@as(usize, 0), (try calib_env.depthSettings(&Env.get)).plain_streams);
+-    for ([_][]const u8{ "0", "3", " 16 " }, [_]usize{ 0, 3, 16 }) |raw, want| try t_.expectEqual(want, try plainStreams(raw));
+-    for ([_][]const u8{ "17", "4294967296", "18446744073709551616", "-1", "oops", "3x" }) |raw|
++    for ([_][]const u8{ "0", "3", " 16 ", "32" }, [_]usize{ 0, 3, 16, 32 }) |raw, want| try t_.expectEqual(want, try plainStreams(raw));
++    for ([_][]const u8{ "33", "4294967296", "18446744073709551616", "-1", "oops", "3x" }) |raw|
+         try t_.expectError(error.InvalidEnvironment, plainStreams(raw));
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/draft/twin.zig b/zig/src/families/deepseek_v41/draft/twin.zig
+index 24d7675d5b..c671b7b758 100644
+--- a/zig/src/families/deepseek_v41/draft/twin.zig
++++ b/zig/src/families/deepseek_v41/draft/twin.zig
+@@ -408,7 +408,7 @@ pub const Drafter = struct {
+     fn begin(ptr: *anyopaque, asks: []const iface.Ask) anyerror!void {
+         const x = self(ptr);
+         if (x.begun) return error.PassBegun;
+-        var props: [16]iface.Proposal = undefined;
++        var props: [iface.max_slots]iface.Proposal = undefined;
+         if (asks.len > props.len or asks.len * x.shape.block > x.stash_drafts.len) return error.TooManySlots;
+         for (props[0..asks.len], 0..) |*p, i| p.* = x.stashed(i);
+         try propose(ptr, asks, props[0..asks.len]);
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index 1678e2a645..9c18b81189 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -300,7 +300,7 @@ pub const Chain = struct {
+     /// pinned: ipar i64 [slots][4], anchor i32 [slots], fpar f32 [slots][3]; draft i32 [slots][n], conf f32 [slots][n]
+     host: cuda.HostBuffer,
+     arena: std.heap.ArenaAllocator,
+-    programs: [16]?[]const calls.Call = @splat(null),
++    programs: [@import("draft/iface.zig").max_slots]?[]const calls.Call = @splat(null),
+     /// the slots of the round whose chain is in flight (0: none; the host chain runs)
+     launched: usize = 0,
+     /// a launch failed (no AOT variant, ...): the host's chain from then on
+@@ -325,7 +325,7 @@ pub const Chain = struct {
+     const roles = [_][]const u8{ emit.chain_roles.cand, emit.chain_roles.cval, emit.chain_roles.hid, emit.chain_roles.anchor, emit.chain_roles.ipar, emit.chain_roles.fpar, emit.chain_roles.draft, emit.chain_roles.conf, emit.chain_roles.scr };
+ 
+     pub fn init(gpa: std.mem.Allocator, r: *run.Runner, n: usize, slots: usize, c: usize, hidden: usize, conf: bool) !*Chain {
+-        if (c > emit.chain_kp or slots > 16) return error.Shape;
++        if (c > emit.chain_kp or slots > @import("draft/iface.zig").max_slots) return error.Shape;
+         const x = try gpa.create(Chain);
+         errdefer gpa.destroy(x);
+         const rows = n * slots;
+diff --git a/zig/src/families/deepseek_v41/dspark_rows.zig b/zig/src/families/deepseek_v41/dspark_rows.zig
+index d9e1d1ace1..0f5a200d99 100644
+--- a/zig/src/families/deepseek_v41/dspark_rows.zig
++++ b/zig/src/families/deepseek_v41/dspark_rows.zig
+@@ -161,7 +161,7 @@ pub fn stageRowsMirror(lay: emit.Layout, n: u32, window: u32, ring: u32, noise:
+     }
+ }
+ 
+-/// The leader's op_propose message for `ms` into `buf` (2 + 3 x 16 words).
++/// The leader's op_propose message for `ms` into `buf` (2 + 3 x its members' words).
+ pub fn proposeMsg(ms: []const Member, buf: []i64) ![]const i64 {
+     if (ms.len == 0 or 2 + 3 * ms.len > buf.len) return error.BadPlan;
+     buf[0] = op_propose;
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index d933f9548f..9a8fc0ab6a 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -63,12 +63,12 @@ pub const SlotPass = struct {
+     /// the speculative pass's asks (sorted by slot) and its groups, between `begin` and `collect`
+     begun: ?Begun = null,
+     begun_host: bool = false,
+-    order: [16]usize = undefined,
+-    begun_asks: [16]iface.Ask = undefined,
++    order: [iface.max_slots]usize = undefined,
++    begun_asks: [iface.max_slots]iface.Ask = undefined,
+ 
+     /// the speculative round from the row window's device pick: the row windows' state, armed windows, scratch
+     bat: ?*const batch.Batch = null,
+-    armed: [16]?Arm = @splat(null),
++    armed: [iface.max_slots]?Arm = @splat(null),
+     dl: ?Dl = null,
+     begun_dev: bool = false,
+     dscr: ?cuda.DeviceBuffer = null,
+@@ -90,17 +90,17 @@ pub const SlotPass = struct {
+ 
+     const Side = struct { stream: cuda.Stream, done: cuda.Event, mark: cuda.Event, rounds: u64 = 0, slots: u64 = 0, serial: u64 = 0 };
+ 
+-    pub const Begun = struct { n: usize, groups: [16][2]usize, ng: usize };
++    pub const Begun = struct { n: usize, groups: [iface.max_slots][2]usize, ng: usize };
+ 
+     const Arm = struct { start: u64, n: u32, sampled: bool, chosen: bool = false };
+-    const Dl = struct { k: usize, slots: [16]u32 };
+-    /// dscr / hscr layout (i64): ids [64], picks [64], segs [16][3], acc [16][3], mem [16][16][3]
++    const Dl = struct { k: usize, slots: [iface.max_slots]u32 };
++    /// dscr / hscr layout (i64): ids [64], picks [64], segs [S][3], acc [S][3], mem [S][3] (a group at its first slot)
+     pub const scr_ids = 0;
+     pub const scr_picks = 64;
+     pub const scr_segs = 128;
+-    pub const scr_acc = scr_segs + 48;
+-    pub const scr_mem = scr_acc + 48;
+-    pub const scr_len = scr_mem + 16 * 48;
++    pub const scr_acc = scr_segs + 3 * iface.max_slots;
++    pub const scr_mem = scr_acc + 3 * iface.max_slots;
++    pub const scr_len = scr_mem + 3 * iface.max_slots;
+ 
+     /// The roles several-slot passes add to the forward's plan: stacked rings, each pass size's statics and rows.
+     pub fn plan(a: std.mem.Allocator, f: *const fwd.Forward, p: *buffers.Plan, nslots: u32, group: u32) !void {
+@@ -202,7 +202,7 @@ pub const SlotPass = struct {
+                 x.dev = try dsd.Dev.init(gpa, r.d, f.comm, r.stream, mode, one.k, f.cfg.hidden, n * nslots, one.conf != null, dsd.Dev.regionBytes(@intCast(lay.len64), @intCast(lay.len32)), nslots, (try @import("partition.zig").share(f.cfg.vocab, f.opts.rank, f.comm.world())).lo);
+                 // the speculative round from the row window's device pick: this pass takes the forward's hook over
+                 const ko = r.kernels.others(r.stream).f;
+-                if (ko.ds_accept_rows != null and ko.ds_stage_rows != null and nslots <= 16) {
++                if (ko.ds_accept_rows != null and ko.ds_stage_rows != null and nslots <= iface.max_slots) {
+                     x.bat = b;
+                     x.dscr = try cuda.DeviceBuffer.alloc(r.d, 8 * scr_len);
+                     x.hscr = try cuda.HostBuffer.alloc(r.d, 8 * scr_len);
+@@ -380,10 +380,10 @@ pub const SlotPass = struct {
+             try x.devLaunchRound(asks);
+             return x.devFinishRound(asks, out);
+         }
+-        var order: [16]usize = undefined;
++        var order: [iface.max_slots]usize = undefined;
+         for (order[0..asks.len], 0..) |*o, i| o.* = i;
+         std.sort.insertion(usize, order[0..asks.len], asks, bySlot);
+-        var gs: [16][2]usize = undefined;
++        var gs: [iface.max_slots][2]usize = undefined;
+         const ng = rows.groups(asks.len, x.group, &gs);
+         const n: usize = x.f.cfg.dspark_block;
+         const c: usize = x.f.comm.world() * x.one.k;
+@@ -391,14 +391,14 @@ pub const SlotPass = struct {
+         var scratch = std.heap.ArenaAllocator.init(x.gpa);
+         defer scratch.deinit();
+         for (gs[0..ng]) |g| {
+-            var ms: [16]rows.Member = undefined;
++            var ms: [iface.max_slots]rows.Member = undefined;
+             const idx = order[g[0]..g[1]];
+             for (idx, ms[0..idx.len]) |i, *m| {
+                 const a = asks[i];
+                 if (a.slot >= x.nslots) return error.Slots;
+                 m.* = .{ .slot = a.slot, .anchor = a.anchor, .start = a.start, .valid = x.valid[a.slot] };
+             }
+-            var buf: [2 + 3 * 16]i64 = undefined;
++            var buf: [2 + 3 * iface.max_slots]i64 = undefined;
+             try x.sendOp(try rows.proposeMsg(ms[0..idx.len], &buf));
+             try x.runGroup(ms[0..idx.len]);
+             // each slot's chain over its own rows of the pass
+@@ -476,7 +476,7 @@ pub const SlotPass = struct {
+                 try e.run(e.ptr, msg);
+             },
+             rows.op_propose => {
+-                var ms: [16]rows.Member = undefined;
++                var ms: [iface.max_slots]rows.Member = undefined;
+                 if (x.devOn()) {
+                     // the leader's group, run alike at its row of the round: same graph keys and order on every rank
+                     if (msg.len < 3) return error.BadPlan;
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index d4182f6113..b1b71e5ff9 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -81,7 +81,7 @@ pub fn afterSample(ctx: *anyopaque, row0: u32, n: u32, chosen: u64) anyerror!voi
+ pub fn tryLaunch(x: *SlotPass) !void {
+     const b = x.bat orelse return;
+     if (x.begun != null or !x.devReady()) return;
+-    var slots: [16]u32 = undefined;
++    var slots: [iface.max_slots]u32 = undefined;
+     var k: usize = 0;
+     for (x.armed[0..x.nslots], 0..) |am, sl| if (am) |a| {
+         const pd = b.pend[sl] orelse continue;
+@@ -97,7 +97,7 @@ pub fn tryLaunch(x: *SlotPass) !void {
+     const n: u32 = f.cfg.dspark_block;
+     if (x.capture_first and d.active == .graphs) {
+         // TF_DSV41_DRAFT_CAPTURE: a group whose pass no regular round has issued yet: the regular path this round
+-        var gs0: [16][2]usize = undefined;
++        var gs0: [iface.max_slots][2]usize = undefined;
+         for (gs0[0..rows.groups(k, x.group, &gs0)]) |g| if (!x.wasSeen(passKey(g[1] - g[0], g[0] * n))) {
+             x.armed = @splat(null);
+             x.declined += 1;
+@@ -134,16 +134,16 @@ pub fn tryLaunch(x: *SlotPass) !void {
+         if (x.side) |*sd| sd.serial += 1;
+     }
+     // the groups as devLaunchRound forms them (slots sorted, rows.groups), each staged on the device and launched
+-    var gs: [16][2]usize = undefined;
++    var gs: [iface.max_slots][2]usize = undefined;
+     const ng = rows.groups(k, x.group, &gs);
+     const W: u32 = f.cfg.window;
+     const ring: u32 = @intCast(emit.ringRows(f.cfg));
+     const s64 = r.addressOf("w.ds.i64") orelse return error.Unbound;
+     const s32 = r.addressOf("w.ds.i32") orelse return error.Unbound;
+     for (gs[0..ng]) |g| {
+-        var ms: [16]rows.Member = undefined;
++        var ms: [iface.max_slots]rows.Member = undefined;
+         const gk = g[1] - g[0];
+-        const mem = h[scr_mem + 48 * (g[0] % 16) ..][0 .. 3 * gk];
++        const mem = h[scr_mem + 3 * g[0] ..][0 .. 3 * gk];
+         for (slots[g[0]..g[1]], ms[0..gk], 0..) |sl, *m, i| {
+             m.* = .{ .slot = sl, .anchor = 0, .start = b.pend[sl].?.start, .valid = x.valid[sl] };
+             mem[3 * i ..][0..3].* = .{ @intCast(g[0] + i), sl, @intCast(x.valid[sl]) };
+@@ -154,7 +154,7 @@ pub fn tryLaunch(x: *SlotPass) !void {
+         rows.stage(lay, n, W, ring, x.one.shape.noise, ms[0..gk], sv[0], sv[1]);
+         try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = s64, .len = 8 * @as(usize, @intCast(lay.len64)) }, 0, std.mem.sliceAsBytes(sv[0]), r.stream.handle);
+         try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = s32, .len = 4 * @as(usize, @intCast(lay.end32)) }, 0, std.mem.sliceAsBytes(sv[1][0..@intCast(lay.end32)]), r.stream.handle);
+-        const moff = 8 * (scr_mem + 48 * (g[0] % 16));
++        const moff = 8 * (scr_mem + 3 * g[0]);
+         try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = dev + moff, .len = 8 * 3 * gk }, 0, std.mem.sliceAsBytes(mem), r.stream.handle);
+         try ops.dsStageRows(dev + 8 * scr_acc, dev + moff, gk, s64, s32, n, W, ring, x.one.shape.noise, .{ lay.ids, lay.positions, lay.tokens, lay.counts, lay.lo, lay.hi });
+         x.stats.passes += 1;
+@@ -248,7 +248,7 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+     b.ng = rows.groups(asks.len, x.group, &b.groups);
+     const n: usize = x.f.cfg.dspark_block;
+     for (b.groups[0..b.ng], 0..) |g, gi| {
+-        var ms: [16]rows.Member = undefined;
++        var ms: [iface.max_slots]rows.Member = undefined;
+         const idx = x.order[g[0]..g[1]];
+         for (idx, ms[0..idx.len]) |i, *m| {
+             const a = asks[i];
+@@ -256,8 +256,8 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+             m.* = .{ .slot = a.slot, .anchor = a.anchor, .start = a.start, .valid = x.valid[a.slot] };
+         }
+         // the device path's op carries the group's first row of the round (its region and graph key), last
+-        var buf: [3 + 3 * 16]i64 = undefined;
+-        const msg = try rows.proposeMsg(ms[0..idx.len], buf[0 .. 2 + 3 * 16]);
++        var buf: [3 + 3 * iface.max_slots]i64 = undefined;
++        const msg = try rows.proposeMsg(ms[0..idx.len], buf[0 .. 2 + 3 * iface.max_slots]);
+         buf[msg.len] = @intCast(g[0] * n);
+         try x.sendOp(buf[0 .. msg.len + 1]);
+         _ = gi;
+@@ -277,8 +277,8 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+ /// TF_DSV41_DRAFT_CHAIN: the round's chain on the device after its passes, slot order; false: host chain later.
+ pub fn launchChain(x: *SlotPass, asks: []const iface.Ask) !bool {
+     const ch = (x.dev orelse return false).chain orelse return false;
+-    var an: [16]u32 = undefined;
+-    var ps: [16]dspark.Params = undefined;
++    var an: [iface.max_slots]u32 = undefined;
++    var ps: [iface.max_slots]dspark.Params = undefined;
+     for (x.order[0..asks.len], 0..) |i, j| {
+         an[j] = asks[i].anchor;
+         ps[j] = asks[i].params;
+diff --git a/zig/src/families/deepseek_v41/env_startup_test.zig b/zig/src/families/deepseek_v41/env_startup_test.zig
+index 1570300f77..a0b60e9fab 100644
+--- a/zig/src/families/deepseek_v41/env_startup_test.zig
++++ b/zig/src/families/deepseek_v41/env_startup_test.zig
+@@ -271,7 +271,9 @@ test "DeepSeek strict env: context, slots, pool and layers read blank as unset a
+     try t.expectEqual(@as(u32, 1), try @import("slots.zig").countFromEnv());
+     try t.expect(try @import("cuda_kv.zig").optionsFromEnv(4096, 2) == null);
+     try t.expect(try model.layersEnv(t.allocator) == null);
+-    for (names, [_][:0]const u8{ "0", "17", "1x", "3" }) |name, raw| _ = env.setenv(name, raw, 1);
++    _ = env.setenv("TF_DSV41_SLOTS", "32", 1);
++    try t.expectEqual(@as(u32, 32), try @import("slots.zig").countFromEnv());
++    for (names, [_][:0]const u8{ "0", "33", "1x", "3" }) |name, raw| _ = env.setenv(name, raw, 1);
+     try t.expectError(error.InvalidEnvironment, model.contextEnv());
+     try t.expectError(error.InvalidEnvironment, @import("slots.zig").countFromEnv());
+     try t.expectError(error.InvalidEnvironment, @import("cuda_kv.zig").optionsFromEnv(4096, 2));
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index 3f75be5e85..c7eebca549 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -1,6 +1,7 @@
+ //! The forward's plan link: the leader's operation messages and a follower's loop that runs them.
+ 
+ const std = @import("std");
++const max_slots = @import("draft/iface.zig").max_slots;
+ const cuda = @import("cuda");
+ const hooks = @import("forward_hooks.zig");
+ const ft = @import("forward_types.zig");
+@@ -44,8 +45,8 @@ pub const op_ced_multi: i64 = 53;
+ /// Several slots' CED decoder replays in one run (TF_DSV41_REPLAY_RUNS), every rank; `out`: tails, taps.
+ pub fn replayMulti(f: *Forward, slots: []const u32, out: []ft.Replayed) !void {
+     if (f.leads()) {
+-        var msg: [2 + 16]i64 = undefined;
+-        if (slots.len > 16) return error.BadWindow;
++        var msg: [2 + max_slots]i64 = undefined;
++        if (slots.len > max_slots) return error.BadWindow;
+         msg[0] = op_ced_multi;
+         msg[1] = @intCast(slots.len);
+         for (slots, msg[2 .. 2 + slots.len]) |s, *y| y.* = s;
+@@ -306,8 +307,8 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
+         },
+         op_pf_multi => {
+             const ns: usize = @intCast(msg[1]);
+-            if (ns == 0 or ns > 16 or msg.len < 2 + 3 * ns) return error.BadPlan;
+-            var segs: [16]ft.MultiSeg = undefined;
++            if (ns == 0 or ns > max_slots or msg.len < 2 + 3 * ns) return error.BadPlan;
++            var segs: [max_slots]ft.MultiSeg = undefined;
+             prompt.clearRetainingCapacity();
+             for (msg[2 + 3 * ns ..]) |t| try prompt.append(f.gpa, @intCast(t));
+             var at: usize = 0;
+@@ -322,10 +323,10 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
+         },
+         op_ced_multi => {
+             const ns: usize = @intCast(msg[1]);
+-            if (ns < 2 or ns > 16 or msg.len != 2 + ns) return error.BadPlan;
+-            var slots: [16]u32 = undefined;
++            if (ns < 2 or ns > max_slots or msg.len != 2 + ns) return error.BadPlan;
++            var slots: [max_slots]u32 = undefined;
+             for (msg[2..], slots[0..ns]) |x, *y| y.* = @intCast(x);
+-            var out: [16]ft.Replayed = undefined;
++            var out: [max_slots]ft.Replayed = undefined;
+             try f.replayMulti(slots[0..ns], &out);
+         },
+         op_ced_finish => {
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_finish.zig b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+index fee6b3c514..7649c807a6 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_finish.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+@@ -1,6 +1,7 @@
+ //! Multi-segment prefill runs, the CED decoder replay and a segment's commit.
+ 
+ const std = @import("std");
++const max_slots = @import("draft/iface.zig").max_slots;
+ const block_prefill = @import("block_prefill.zig");
+ const longpf = @import("longpf.zig");
+ const image_opts = @import("image_opts.zig");
+@@ -25,7 +26,7 @@ const ready = pf_glue.ready;
+ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
+     const st = pf.state(f);
+     const sw = f.pf_switch orelse return error.Unsupported;
+-    if (segs.len == 0 or segs.len > 16) return error.BadWindow;
++    if (segs.len == 0 or segs.len > max_slots) return error.BadWindow;
+     var sa = std.heap.ArenaAllocator.init(f.gpa);
+     defer sa.deinit();
+     const a = sa.allocator();
+@@ -50,7 +51,7 @@ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
+     try ready(f);
+     // the pages of every segment's positions, before any launch (each on its slot's table)
+     if (f.kv) |kx| {
+-        var needs: [16]@import("pool_growth.zig").Need = undefined;
++        var needs: [max_slots]@import("pool_growth.zig").Need = undefined;
+         for (segs, needs[0..segs.len]) |sg, *need| {
+             need.* = .{ .slot = kx.slots[sg.slot], .end = sg.start + sg.ids.len };
+         }
+@@ -80,7 +81,7 @@ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
+ 
+ /// Whether a multi-segment run takes `segs` (promptMulti's refusals), checked before the leader sends it.
+ pub fn runnable(f: *Forward, segs: []const MultiSeg) !bool {
+-    if (f.pf_switch == null or segs.len < 2 or segs.len > 16) return false;
++    if (f.pf_switch == null or segs.len < 2 or segs.len > max_slots) return false;
+     var sa = std.heap.ArenaAllocator.init(f.gpa);
+     defer sa.deinit();
+     const a = sa.allocator();
+@@ -104,7 +105,7 @@ pub const Replayed = @import("forward_types.zig").Replayed;
+ 
+ /// Whether a batched decoder replay takes `segs`, checked before the leader sends it (emitMulti's refusals).
+ pub fn replayRunnable(f: *Forward, segs: []const MultiSeg) !bool {
+-    if (f.pf_switch == null or pf.state(f).mode != .replay or segs.len < 2 or segs.len > 16) return false;
++    if (f.pf_switch == null or pf.state(f).mode != .replay or segs.len < 2 or segs.len > max_slots) return false;
+     var sa = std.heap.ArenaAllocator.init(f.gpa);
+     defer sa.deinit();
+     const a = sa.allocator();
+@@ -126,7 +127,7 @@ pub fn replayRunnable(f: *Forward, segs: []const MultiSeg) !bool {
+ pub fn finishMulti(f: *Forward, slots: []const u32, out: []Replayed) !void {
+     const st = pf.state(f);
+     const sw = f.pf_switch orelse return error.Unsupported;
+-    if (st.mode != .replay or slots.len < 2 or slots.len > 16 or out.len < slots.len) return error.BadWindow;
++    if (st.mode != .replay or slots.len < 2 or slots.len > max_slots or out.len < slots.len) return error.BadWindow;
+     var sa = std.heap.ArenaAllocator.init(f.gpa);
+     defer sa.deinit();
+     const a = sa.allocator();
+diff --git a/zig/src/families/deepseek_v41/pool_growth.zig b/zig/src/families/deepseek_v41/pool_growth.zig
+index c2d936b39f..3043176457 100644
+--- a/zig/src/families/deepseek_v41/pool_growth.zig
++++ b/zig/src/families/deepseek_v41/pool_growth.zig
+@@ -2,16 +2,17 @@
+ 
+ const sessions = @import("kv").sessions;
+ const lockstep = @import("lockstep.zig");
++const max_slots = @import("draft/iface.zig").max_slots;
+ 
+ pub const Need = struct { slot: *sessions.Slot, end: u64 };
+ 
+ /// No device table or model state is changed here; failed agreement retains ownership for fatal teardown.
+ pub fn reserve(agree: ?lockstep.Agree, needs: []const Need) !void {
+-    if (needs.len > 16) return error.Slots;
+-    var before: [16]u64 = undefined;
+-    var over: [16]u32 = undefined;
+-    var quota: [16]?u32 = undefined;
+-    var origin: [16]@TypeOf(@as(sessions.Slot, undefined).origin) = undefined;
++    if (needs.len > max_slots) return error.Slots;
++    var before: [max_slots]u64 = undefined;
++    var over: [max_slots]u32 = undefined;
++    var quota: [max_slots]?u32 = undefined;
++    var origin: [max_slots]@TypeOf(@as(sessions.Slot, undefined).origin) = undefined;
+     for (needs, 0..) |n, i| {
+         if (n.end > @as(u64, n.slot.max_pages) * n.slot.pool.page) return error.PastCapacity;
+         before[i] = n.slot.tokens();
+diff --git a/zig/src/families/deepseek_v41/sampling_gpu.zig b/zig/src/families/deepseek_v41/sampling_gpu.zig
+index 8d10f5cbd6..631d4ec2e3 100644
+--- a/zig/src/families/deepseek_v41/sampling_gpu.zig
++++ b/zig/src/families/deepseek_v41/sampling_gpu.zig
+@@ -66,7 +66,7 @@ pub const GpuSampler = struct {
+     }
+ 
+     /// The most segments one op_sample_many carries.
+-    pub const max_segments = 16;
++    pub const max_segments = 32;
+     const seg_words = 8;
+ 
+     /// Rank 0: several keyed segments of "w.logits" in one call (op 13 first), each choosing from the one gather.
+diff --git a/zig/src/families/deepseek_v41/session_slots_cli.zig b/zig/src/families/deepseek_v41/session_slots_cli.zig
+index f9ef3d2909..32f8624351 100644
+--- a/zig/src/families/deepseek_v41/session_slots_cli.zig
++++ b/zig/src/families/deepseek_v41/session_slots_cli.zig
+@@ -59,7 +59,7 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []cons
+     defer arena.deinit();
+     const a = arena.allocator();
+     const cwd = std.Io.Dir.cwd();
+-    if (refs.len == 0 or refs.len > 16) return error.BadRefs;
++    if (refs.len == 0 or refs.len > @import("draft/iface.zig").max_slots) return error.BadRefs;
+     const chats = try a.alloc(Ref, refs.len);
+     for (chats, refs) |*c, dir| {
+         const text = try cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ dir, "ref.json" }), a, .limited(1 << 28));
+diff --git a/zig/src/families/deepseek_v41/slot_drafts_cli.zig b/zig/src/families/deepseek_v41/slot_drafts_cli.zig
+index 38986ad59c..ab900aed2c 100644
+--- a/zig/src/families/deepseek_v41/slot_drafts_cli.zig
++++ b/zig/src/families/deepseek_v41/slot_drafts_cli.zig
+@@ -99,7 +99,7 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []cons
+         while (it.next()) |l| try lines.append(a, try std.json.parseFromSliceLeaky(Line, a, l, .{ .ignore_unknown_fields = true }));
+     }
+     const n = lines.items.len;
+-    if (n == 0 or n > 16) return error.BadTrace;
++    if (n == 0 or n > @import("draft/iface.zig").max_slots) return error.BadTrace;
+     const s = try se.Served.open(gpa, io, pack, assets, true, null, null);
+     defer se.Served.close(s);
+     if (s.m.slot_pass == null) return error.SlotDraftsOff; // TF_DSV41_SLOTS > 1 and TF_DSV41_SLOT_DRAFTS=1
+diff --git a/zig/src/families/deepseek_v41/slot_drafts_test.zig b/zig/src/families/deepseek_v41/slot_drafts_test.zig
+index 1d1be5cf1f..2a47e13d16 100644
+--- a/zig/src/families/deepseek_v41/slot_drafts_test.zig
++++ b/zig/src/families/deepseek_v41/slot_drafts_test.zig
+@@ -339,3 +339,60 @@ test "the slot passes' device start: ds_accept_rows / ds_stage_rows over the pla
+         try testing.expectEqualSlices(i32, want32[0..l32], got32[0..l32]);
+     }
+ }
++
++test "32 live slots: a row window over every slot, its accept, the groups' messages and the device scratch" {
++    const iface = @import("draft/iface.zig");
++    const sp = @import("dspark_slots.zig").SlotPass;
++    const S = iface.max_slots;
++    try testing.expectEqual(@as(usize, 32), S);
++    // one 2-row window a slot: 64 rows, one forward under a 64-row cap, four under 16
++    var mix: [S]rowtab.Seg = undefined;
++    for (&mix, 0..) |*m, i| m.* = .{ .slot = @intCast(S - 1 - i), .start = 100 * i, .rows = 2 };
++    try rowtab.check(&mix, S, 1 << 20);
++    try testing.expectError(error.SlotRange, rowtab.check(&mix, S - 1, 1 << 20));
++    try testing.expectEqual(@as(?u32, 64), rowtab.bucketRows(rowtab.totalRows(&mix), 64));
++    var ranges: [S][2]usize = undefined;
++    try testing.expectEqual(@as(usize, 1), try rowtab.pack(&mix, 64, &ranges));
++    try testing.expectEqual(@as(usize, 4), try rowtab.pack(&mix, 16, &ranges));
++    // ds_accept_rows' mirror over every slot: even slots accept their draft, odd ones none
++    var ids: [2 * S]i64 = undefined;
++    var picks: [2 * S]i64 = undefined;
++    var segs: [S][3]i64 = undefined;
++    for (0..S) |j| {
++        ids[2 * j] = @intCast(10 * j);
++        ids[2 * j + 1] = @intCast(10 * j + 1);
++        picks[2 * j] = if (j % 2 == 0) ids[2 * j + 1] else -1;
++        picks[2 * j + 1] = @intCast(7000 + j);
++        segs[j] = .{ @intCast(2 * j), 2, @intCast(100 * j) };
++    }
++    var acc: [S][3]i64 = undefined;
++    rows.acceptMirror(&picks, &ids, &segs, &acc);
++    for (acc, 0..) |a, j| {
++        const c: i64 = if (j % 2 == 0) 1 else 0;
++        try testing.expectEqual([3]i64{ c, picks[2 * j + @as(usize, @intCast(c))], @as(i64, @intCast(100 * j)) + c + 1 }, a);
++    }
++    // the scratch: segs and acc hold every slot; each group's members at its first slot, disjoint, within scr_len
++    try testing.expectEqual(@as(usize, 3 * S), sp.scr_acc - sp.scr_segs);
++    try testing.expectEqual(@as(usize, 3 * S), sp.scr_mem - sp.scr_acc);
++    for ([_]usize{ 1, 2, 3, 4, 7, S }) |most| {
++        var gs: [S][2]usize = undefined;
++        const ng = rows.groups(S, most, &gs);
++        var next: usize = sp.scr_mem;
++        for (gs[0..ng]) |g| {
++            try testing.expect(g[1] - g[0] <= most);
++            try testing.expectEqual(next, sp.scr_mem + 3 * g[0]);
++            next += 3 * (g[1] - g[0]);
++        }
++        try testing.expectEqual(@as(usize, sp.scr_len), next);
++    }
++    // the leader's op_propose for every slot, read back by a follower
++    var ms: [S]rows.Member = undefined;
++    for (&ms, 0..) |*m, i| m.* = .{ .slot = @intCast(i), .anchor = @intCast(500 + i), .start = 9 * i, .valid = 0 };
++    var buf: [2 + 3 * S]i64 = undefined;
++    const msg = try rows.proposeMsg(&ms, &buf);
++    var valid: [S]u64 = @splat(3);
++    var out: [S]rows.Member = undefined;
++    const got = try rows.proposeOf(msg, &valid, &out);
++    try testing.expectEqual(@as(usize, S), got.len);
++    try testing.expectEqual(@as(u32, 531), got[31].anchor);
++}
+diff --git a/zig/src/families/deepseek_v41/slots_cli.zig b/zig/src/families/deepseek_v41/slots_cli.zig
+index 0eedfc4316..6de697a078 100644
+--- a/zig/src/families/deepseek_v41/slots_cli.zig
++++ b/zig/src/families/deepseek_v41/slots_cli.zig
+@@ -44,7 +44,7 @@ fn firstDiff(got: []const u32, want: []const u32) i64 {
+ 
+ /// Submits lines[i] for each i in `which` at once and waits for all of them.
+ fn submitAll(eng: api.Engine, io: std.Io, lines: []const Line, which: []const usize, boxes: []Box, id0: api.Id, drafts: bool) !void {
+-    var reqs: [16]api.Request = undefined;
++    var reqs: [@import("draft/iface.zig").max_slots]api.Request = undefined;
+     if (which.len > reqs.len) return error.TooManyLines;
+     for (which, 0..) |i, k| {
+         reqs[k] = .{ .prompt = lines[i].prompt, .max_tokens = @intCast(lines[i].tokens.len), .drafts = drafts };
+@@ -67,7 +67,7 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []cons
+     var it = std.mem.tokenizeScalar(u8, text, '\n');
+     while (it.next()) |l| try lines.append(a, try std.json.parseFromSliceLeaky(Line, a, l, .{ .ignore_unknown_fields = true }));
+     const n = lines.items.len;
+-    if (n == 0 or n > 16) return error.BadTrace;
++    if (n == 0 or n > @import("draft/iface.zig").max_slots) return error.BadTrace;
+     const drafts = try @import("sys").environment.read(bool, "TF_DSV41_DRAFTS", false);
+     const s = try se.Served.open(gpa, io, pack, assets, drafts, null, null);
+     defer se.Served.close(s);
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index ea16be4f6c..3625f53bd4 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -121,7 +121,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_DEPTH_JOINT", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "false", "1", "on", "true", "2" }, .word_values = &.{ 0, 0, 0, 1, 1, 1, 2 }, .fold = true, .trim = " \t\r\n", .forms = "0 or off or false or 1 or on or true or 2" },
+             .{ .name = "TF_DSV41_DEPTH_FAIR", .scope = .dsv41, .kind = .real, .max = 4, .trim = " \t\r\n", .forms = "a finite number from 0 to 4 (default existing fair term)" },
+             .{ .name = "TF_DSV41_DEPTH_HOST_MS", .scope = .dsv41, .kind = .real, .max = 100, .trim = " \t\r\n", .forms = "a finite number from 0 to 100 (default existing host term)" },
+-            .{ .name = "TF_DSV41_DRAFT_PLAIN_STREAMS", .scope = .dsv41, .kind = .size, .max = 16, .trim = " \t\r\n", .forms = "a whole count 0..16 (default 0)" },
++            .{ .name = "TF_DSV41_DRAFT_PLAIN_STREAMS", .scope = .dsv41, .kind = .size, .max = 32, .trim = " \t\r\n", .forms = "a whole count 0..32 (default 0)" },
+             .{ .name = "TF_DSV41_LOOKUP_MIN", .scope = .dsv41, .kind = .u64, .min = 1, .max = 64, .trim = " ", .empty_default_only = true, .forms = "a whole count 1..64 (default 4)" },
+             .{ .name = "TF_DSV41_MAX_ROWS", .scope = .dsv41, .kind = .u64, .min = 2, .max = 16, .trim = " ", .empty_default_only = true, .forms = "a whole count 2..16 (default 16)" },
+             .{ .name = "TF_DSV41_TREE", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 2, 3, 4 }, .trim = " \t", .forms = "a whole count 0 / 2 / 3 / 4 (default 0)" },
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 06ed9b3112..97f79d8ec2 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -66,7 +66,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ENGRAM_READERS", .scope = .dsv41, .kind = .u32, .max = 32, .forms = "a whole reader-thread count from 0 to 32 (0 reads serially)" },
+     .{ .name = "TF_DSV41_GEN_STREAMS", .scope = .dsv41, .kind = .size, .min = 1, .forms = "a whole request count from 1 to the native size maximum" },
+     .{ .name = "TF_DSV41_CONTEXT", .scope = .dsv41, .kind = .u64, .min = 1, .max = std.math.maxInt(i64), .forms = "a whole position count from 1 to 9223372036854775807" },
+-    .{ .name = "TF_DSV41_SLOTS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole slot count from 1 to 16" },
++    .{ .name = "TF_DSV41_SLOTS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 32, .forms = "a whole slot count from 1 to 32" },
+     .{ .name = "TF_DSV41_NUCLEUS", .scope = .dsv41, .kind = .u32, .forms = "a whole candidate count from 0 to 4294967295 (0 disables the nucleus)" },
+     .{ .name = "TF_DSV41_POOL_TOKENS", .scope = .dsv41, .kind = .u64, .forms = "a whole unsigned 64-bit token count" },
+     .{ .name = "TF_DSV41_KV_SPLIT_UNION_MIB", .scope = .dsv41, .kind = .u64, .max = std.math.maxInt(i64) >> 20, .forms = "a whole MiB count from 0 to 8796093022207" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 38323db989..92e3e2314f 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -327,9 +327,9 @@ test "environment: ranges, word lists and whole-number bounds refuse ignored tai
+     try t.expectEqual(@as(?u64, 1), try e.parse("TF_DSV41_IMAGES", " native "));
+     try t.expectEqual(@as(?u64, 0), try e.parse("TF_DSV41_IMAGES", "0"));
+     for ([_][]const u8{ "Native", "1", "nativee" }) |raw| try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_IMAGES", raw));
+-    for ([_][2][]const u8{ .{ "TF_DSV41_ENGRAM_READERS", "32" }, .{ "TF_DSV41_SLOTS", "16" }, .{ "TF_DSV41_ROWS_CAP", "12" }, .{ "TF_DSV41_CONTEXT", "9223372036854775807" } }) |c|
++    for ([_][2][]const u8{ .{ "TF_DSV41_ENGRAM_READERS", "32" }, .{ "TF_DSV41_SLOTS", "32" }, .{ "TF_DSV41_ROWS_CAP", "12" }, .{ "TF_DSV41_CONTEXT", "9223372036854775807" } }) |c|
+         try t.expect(try e.parse(c[0], c[1]) != null);
+-    for ([_][2][]const u8{ .{ "TF_DSV41_ENGRAM_READERS", "33" }, .{ "TF_DSV41_SLOTS", "0" }, .{ "TF_DSV41_SLOTS", "17" }, .{ "TF_DSV41_ROWS_CAP", "9" }, .{ "TF_DSV41_CONTEXT", "9223372036854775808" }, .{ "TF_DSV41_PREFILL_ADAPT_MIN", "15" } }) |c|
++    for ([_][2][]const u8{ .{ "TF_DSV41_ENGRAM_READERS", "33" }, .{ "TF_DSV41_SLOTS", "0" }, .{ "TF_DSV41_SLOTS", "33" }, .{ "TF_DSV41_ROWS_CAP", "9" }, .{ "TF_DSV41_CONTEXT", "9223372036854775808" }, .{ "TF_DSV41_PREFILL_ADAPT_MIN", "15" } }) |c|
+         try t.expectError(error.InvalidEnvironment, e.parse(c[0], c[1]));
+ }
+ 
