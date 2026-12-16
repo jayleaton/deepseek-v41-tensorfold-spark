@@ -304,6 +304,24 @@ If you invoke `tensorfold-dsv41` or `tf-dsv41` directly without `scripts/run-zig
 profile setting you rely on (including `TF_DSV41_ENGRAM_CACHE`) yourself — otherwise the engine
 refuses to start (`TF_EXPERIMENTAL`) or silently falls back to defaults.
 
+### Vision sidecar and runtime notes
+
+- **Enabling vision:** both the server's `--vision` CLI flag and `TF_DSV41_VISION_ADDR` (on rank 0)
+  are required to enable multimodal vision serving. On bare-metal setups, run
+  `scripts/vision/vision_encoder.py` from a separate CUDA-enabled Python venv (e.g. `vision-venv`),
+  since the Triton AOT generator venv (`triton-venv`) uses `torch+cpu`.
+- **Large multi-page documents:** for large multi-page PDFs (e.g. 40–50 pages at 1,024 tokens each),
+  raise `--vision-max-pixels 67108864` (128 MiP/req), `--vision-max-image-bytes 33554432`
+  (64 MiB/req), and `TF_DSV41_VISION_MAX_ROWS=51200` (plus `--max-rows 51200` on the sidecar) above
+  the default `16 MiP` / `40000`, because `image_share=request` divides the request budget by
+  `n_images`.
+- **Engram lazy-init logs with cached calibration:** when booting with an existing cached
+  `calib-zig-*.json`, Engram lazy-init log lines (`engram: rows from ...` / `engram gate: on`)
+  appear on the first incoming request rather than during startup.
+- **Sampling for long reasoning tasks:** native sampling (`temperature=1.0`, `top_p=1.0`) is
+  recommended over greedy decoding (`temperature=0.0`) on long reasoning tasks to avoid repetition
+  loops.
+
 ## Optional preflight
 
 `PREFLIGHT=1` runs `scripts/preflight.py` before starting a rank. Exit 1 warnings remain visible; exit 2 failures

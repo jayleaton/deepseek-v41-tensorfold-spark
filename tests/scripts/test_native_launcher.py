@@ -786,6 +786,26 @@ def test_run_zig_native_forwards_env_maps_paths_and_runs_without_docker(tmp_path
     assert tainted.returncode == 78
     assert secret not in tainted.stdout + tainted.stderr
 
+    # Non-leading NATIVE_PREFIX/lib in LD_LIBRARY_PATH is still prepended so earlier dirs cannot shadow it.
+    other_lib = str(tmp_path / "shadow-lib")
+    late_ld = f"{other_lib}:{prefix / 'lib'}"
+    late = subprocess.run(["bash", "scripts/run-zig-native.sh", "0", "--dry-run"],
+                          cwd=ROOT, env=dict(env, LD_LIBRARY_PATH=late_ld),
+                          text=True, capture_output=True)
+    assert late.returncode == 0, late.stderr
+    assert f"LD_LIBRARY_PATH={prefix / 'lib'}:{late_ld}" in late.stdout
+
+    # Mapping /prepared/* without PREPARED_DIR refuses with exit 2 instead of rewriting to /calib.
+    prep_cfg = tmp_path / "native-prep.env"
+    prep_cfg.write_text(config.read_text().replace("TF_DSV41_CALIB_DIR=/state/calib-zig",
+                                                   "TF_DSV41_CALIB_DIR=/prepared/calib"))
+    bad_prep = subprocess.run(["bash", "scripts/run-zig-native.sh", "0", "--dry-run"],
+                              cwd=ROOT, env=dict(env, CONFIG=str(prep_cfg)),
+                              text=True, capture_output=True)
+    assert bad_prep.returncode == 2
+    assert "PREPARED_DIR" in bad_prep.stderr
+    assert "/calib" not in bad_prep.stdout
+
 
 def test_run_zig_forwards_token_cache_and_rejects_taint(launcher):
     env, _, _ = launcher

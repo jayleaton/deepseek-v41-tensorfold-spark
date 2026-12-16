@@ -99,12 +99,18 @@ if [[ -n "${PREPARED_DIR:-}" && "$PREPARED_DIR" == *'<'* ]]; then
 fi
 
 map_host_path() {
-    local val=$1
+    local val=$1 var=${2:-}
     case "$val" in
         /model|/model/*) printf '%s%s' "$MODEL_DIR" "${val#/model}" ;;
         /engram|/engram/*) printf '%s%s' "$ENGRAM_DIR" "${val#/engram}" ;;
         /assets|/assets/*) printf '%s%s' "$ASSETS_DIR" "${val#/assets}" ;;
-        /prepared|/prepared/*) printf '%s%s' "${PREPARED_DIR:-}" "${val#/prepared}" ;;
+        /prepared|/prepared/*)
+            if [[ -z "${PREPARED_DIR:-}" ]]; then
+                echo "set required native setting PREPARED_DIR when ${var:-a path setting} uses /prepared" >&2
+                return 2
+            fi
+            printf '%s%s' "$PREPARED_DIR" "${val#/prepared}"
+            ;;
         /sessions|/sessions/*) printf '%s%s' "$STATE_DIR/sessions" "${val#/sessions}" ;;
         /state|/state/*) printf '%s%s' "$STATE_DIR" "${val#/state}" ;;
         /cache|/cache/*) printf '%s%s' "$CACHE_DIR" "${val#/cache}" ;;
@@ -114,7 +120,7 @@ map_host_path() {
 
 for path_var in TF_DSV41_PREPARED TF_DSV41_SESSION_DISK TENSORFOLD_REQUEST_LOG TF_DSV41_PF_DENSE_TABLE TF_DSV41_CALIB_DIR; do
     if [[ -n "${!path_var:-}" ]]; then
-        mapped=$(map_host_path "${!path_var}")
+        mapped=$(map_host_path "${!path_var}" "$path_var") || exit 2
         printf -v "$path_var" '%s' "$mapped"
         export "$path_var"
     fi
@@ -194,7 +200,7 @@ kernel_image="$native_prefix/share/tp_mailbox.fatbin"
 ld_path="$native_prefix/lib"
 if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then
     case ":$LD_LIBRARY_PATH:" in
-        *":$native_prefix/lib:"*) ld_path=$LD_LIBRARY_PATH ;;
+        ":$native_prefix/lib:"*) ld_path=$LD_LIBRARY_PATH ;;
         *) ld_path="$native_prefix/lib:$LD_LIBRARY_PATH" ;;
     esac
 fi
