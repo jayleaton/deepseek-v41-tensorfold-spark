@@ -140,3 +140,23 @@ def test_empty_aot_manifest_is_refused(rank):
     (rank.assets / 'aot/aot.json').write_text('{"kernels":[]}')
     with pytest.raises(ValueError, match='manifest is empty'):
         assets.identity(rank)
+
+
+def test_identity_supports_arbitrary_valid_world(rank, monkeypatch):
+    for world in (1, 4):
+        part = 24 // world
+        for r in range(world):
+            lo, hi = r * part * 2, (r + 1) * part * 2
+            (rank.engram / f'engram-l1-r{r}of{world}.bin').write_bytes(
+                struct.pack('<6Q', 0x31344E4531565344, 1, lo, hi, 48, 264) + bytes(4096 - 48 + (hi - lo) * 264))
+        monkeypatch.setenv('TF_TP_WORLD', str(world))
+        ids = []
+        for r in range(world):
+            rank.rank = r
+            rank.world = world
+            ids.append(assets.identity(rank))
+        assert len(set(ids)) == 1
+    rank.world = 5
+    rank.rank = 0
+    with pytest.raises(ValueError, match='invalid rank/world'):
+        assets.identity(rank)

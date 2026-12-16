@@ -500,3 +500,101 @@ def test_cuda_compat_override_is_absent_unless_set_and_checked(launcher):
                             cwd=ROOT, env=env, text=True, capture_output=True, check=False)
     assert result.returncode == 2 and "TF_CUDA_COMPAT must be 0 or 1" in result.stderr
     assert not argv_file.exists()
+
+
+def _install_fake_uname(env, tmp_path, arch):
+    bindir = tmp_path / f"uname-{arch}"
+    bindir.mkdir(exist_ok=True)
+    uname = bindir / "uname"
+    uname.write_text(f"#!/bin/sh\necho {arch}\n")
+    uname.chmod(0o700)
+    return dict(env, PATH=str(bindir) + os.pathsep + env["PATH"])
+
+
+def test_rtx_tpx_gpu_subset_no_ib_and_roce_stripping(launcher, tmp_path):
+    env, _, values = launcher
+    rtx_cfg = tmp_path / "rtx.env"
+    rtx_values = {
+        "IMAGE": "fixture-sm120", "CUDA_SM": "120", "TF_TP_WORLD": "4",
+        "GPU_DEVICES": "0,1,2,3", "TF_TP_MASTER": "127.0.0.1", "TF_COMM_BACKEND": "mailbox",
+        "TF_TP_INBOX": "host", "TF_TP_ROCE_FAST": "1", "NCCL_IB_HCA": "mlx5_0",
+        "TF_CUDA_HOST_WFE": "1", "TF_DSV41_L2PF": "0", "TF_DSV41_L2PF_PACE_GBPS": "150",
+        "MODEL_DIR": values["MODEL_DIR"], "ENGRAM_DIR": values["ENGRAM_DIR"],
+        "ASSETS_DIR": values["ASSETS_DIR"], "PREPARED_DIR": values["PREPARED_DIR"],
+        "STATE_DIR": values["STATE_DIR"], "CACHE_DIR": values["CACHE_DIR"],
+    }
+    rtx_cfg.write_text("".join(f"{k}={v}\n" for k, v in rtx_values.items()))
+    x86_env = _install_fake_uname(dict(env, CONFIG=str(rtx_cfg), TF_TP_DEVICE="2"), tmp_path, "x86_64")
+    res = subprocess.run(["bash", "scripts/run-zig.sh", "2", "--dry-run"],
+                         cwd=ROOT, env=x86_env, text=True, capture_output=True)
+    assert res.returncode == 0, res.stderr
+    argv = shlex.split(res.stdout)
+    assert argv[argv.index("--gpus") + 1] == '"device=0,1,2,3"'
+    assert "/dev/infiniband" not in argv
+    assert "TF_TP_WORLD=4" in argv and "TF_TP_RANK=2" in argv and "TF_TP_DEVICE=2" in argv
+    assert "TF_COMM_BACKEND=mailbox" in argv
+    names = forwarded_names(argv)
+    assert "TF_TP_ROCE_FAST" not in names and "TF_TP_ROCE_HCA" not in names and "NCCL_IB_HCA" not in names
+    assert "TF_CUDA_HOST_WFE" not in names
+    assert "TF_DSV41_L2PF_PACE_GBPS" not in names
+    # Out-of-range logical TF_TP_DEVICE is refused.
+    bad_env = dict(x86_env, TF_TP_DEVICE="4")
+    bad = subprocess.run(["bash", "scripts/run-zig.sh", "2", "--dry-run"],
+                         cwd=ROOT, env=bad_env, text=True, capture_output=True)
+    assert bad.returncode == 2 and "out of range" in bad.stderr
+
+
+def test_wfe_and_l2pf_pace_kept_on_aarch64_gb10(launcher, tmp_path):
+    env, _, _ = launcher
+    with Path(env["CONFIG"]).open("a") as stream:
+        stream.write("TF_CUDA_HOST_WFE=1\nTF_DSV41_L2PF_PACE_GBPS=150\n")
+    arm_env = _install_fake_uname(env, tmp_path, "aarch64")
+    res = subprocess.run(["bash", "scripts/run-zig.sh", "0", "--dry-run"],
+                         cwd=ROOT, env=arm_env, text=True, capture_output=True)
+    assert res.returncode == 0, res.stderr
+    names = forwarded_names(shlex.split(res.stdout))
+    assert "TF_CUDA_HOST_WFE" in names and "TF_DSV41_L2PF_PACE_GBPS" in names
+    x86_env = _install_fake_uname(env, tmp_path, "x86_64")
+    res_x = subprocess.run(["bash", "scripts/run-zig.sh", "0", "--dry-run"],
+                           cwd=ROOT, env=x86_env, text=True, capture_output=True)
+    assert res_x.returncode == 0, res_x.stderr
+    names_x = forwarded_names(shlex.split(res_x.stdout))
+    assert "TF_CUDA_HOST_WFE" not in names_x and "TF_DSV41_L2PF_PACE_GBPS" not in names_x
+
+
+def test_roce_dry_run_and_shm_wire_infiniband(launcher):
+    env, _, _ = launcher
+    # --dry-run succeeds without /dev/infiniband and includes --device /dev/infiniband for verbs RoCE.
+    dry = subprocess.run(["bash", "scripts/run-zig.sh", "0", "--dry-run"],
+                         cwd=ROOT, env=env, text=True, capture_output=True)
+    assert dry.returncode == 0 and "/dev/infiniband" in shlex.split(dry.stdout)
+    with Path(env["CONFIG"]).open("a") as stream:
+        stream.write("TF_TP_ROCE_WIRE=shm\n")
+    shm = subprocess.run(["bash", "scripts/run-zig.sh", "0", "--dry-run"],
+                         cwd=ROOT, env=env, text=True, capture_output=True)
+    assert shm.returncode == 0 and "/dev/infiniband" not in shlex.split(shm.stdout)
+
+
+def test_run_zig_local_dry_run_and_gpu_count(launcher, tmp_path):
+    env, _, values = launcher
+    cfg = tmp_path / "local.env"
+    vals = {
+        "IMAGE": "fixture-sm120", "CUDA_SM": "120", "TF_TP_WORLD": "2",
+        "GPU_DEVICES": "2,3", "TF_TP_MASTER": "127.0.0.1", "TF_COMM_BACKEND": "nccl",
+        "MODEL_DIR": values["MODEL_DIR"], "ENGRAM_DIR": values["ENGRAM_DIR"],
+        "ASSETS_DIR": values["ASSETS_DIR"], "PREPARED_DIR": values["PREPARED_DIR"],
+        "STATE_DIR": values["STATE_DIR"], "CACHE_DIR": values["CACHE_DIR"],
+    }
+    cfg.write_text("".join(f"{k}={v}\n" for k, v in vals.items()))
+    local_env = dict(env, CONFIG=str(cfg))
+    res = subprocess.run(["bash", "scripts/run-zig-local.sh", "--dry-run"],
+                         cwd=ROOT, env=local_env, text=True, capture_output=True)
+    assert res.returncode == 0, res.stderr
+    assert "TF_TP_RANK=0 TF_TP_DEVICE=0" in res.stdout.replace("-e ", "")
+    assert "TF_TP_RANK=1 TF_TP_DEVICE=1" in res.stdout.replace("-e ", "")
+    assert '"device=2,3"' in res.stdout
+    vals["GPU_DEVICES"] = "0"
+    cfg.write_text("".join(f"{k}={v}\n" for k, v in vals.items()))
+    bad = subprocess.run(["bash", "scripts/run-zig-local.sh", "--dry-run"],
+                         cwd=ROOT, env=local_env, text=True, capture_output=True)
+    assert bad.returncode == 2 and "need at least TF_TP_WORLD=2" in bad.stderr

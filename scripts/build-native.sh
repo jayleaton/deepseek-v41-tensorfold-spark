@@ -61,4 +61,6 @@ if [[ -n "${TENSORFOLD_SOURCE:-}" ]]; then
 fi
 build_args=(--build-arg "TENSORFOLD_REV=$rev" --build-arg "TENSORFOLD_REPO=$repo")
 [[ ${#series[@]} == 0 ]] || build_args+=(--build-arg "TENSORFOLD_PATCHES=$last" --build-arg "TENSORFOLD_TREE=$tree")
+[[ -z "${CUDA_SM:-}" ]] || build_args+=(--build-arg "CUDA_SM=$CUDA_SM")
+[[ -z "${ARCH:-}" ]] || build_args+=(--build-arg "ARCH=$ARCH")
 safe_command docker build -f docker/zig/Dockerfile "${build_args[@]}" "$@" "$context"

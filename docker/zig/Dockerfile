@@ -3,21 +3,26 @@
 ARG CUDA_DEVEL=nvcr.io/nvidia/cuda:13.0.1-devel-ubuntu24.04
 ARG CUDA_RUNTIME=nvcr.io/nvidia/cuda:13.0.1-base-ubuntu24.04
 FROM ${CUDA_DEVEL} AS build
+ARG TARGETARCH
+ARG ARCH=
+ARG CUDA_SM=121
 ARG TENSORFOLD_REV
 ARG TENSORFOLD_REPO=https://github.com/ashhart/TensorFold.git
 ARG TENSORFOLD_PATCHES=
 ARG TENSORFOLD_TREE=
 ARG ZIG_VERSION=0.17.0
 ARG ZIG_URL=
-ARG ZIG_TARGET=aarch64-linux-gnu
-ARG ZIG_CPU=baseline+sha2+aes
+ARG ZIG_SHA256=
+ARG ZIG_TARGET=
+ARG ZIG_CPU=
 ARG XGRAMMAR_TAG=v0.2.8
 ARG XGRAMMAR_COMMIT=97787376faee5ed8466cfad57c99855e4ce2f6aa
 ARG JPEG_TURBO_VERSION=3.1.4.1
 ARG JPEG_TURBO_SHA256=ecae8008e2cc9ade2f2c1bb9d5e6d4fb73e7c433866a056bd82980741571a022
 ARG WEBP_VERSION=1.6.0
 ARG WEBP_SHA256=e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564
-RUN apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates xz-utils python3 cmake make \
+RUN set -eu; extra=""; case "$(uname -m)" in x86_64|amd64) extra="nasm" ;; esac; \
+    apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates xz-utils python3 cmake make $extra \
     && rm -rf /var/lib/apt/lists/*
 COPY docker/zig/fetch-source.sh /ctx/recipe/docker/zig/fetch-source.sh
 COPY scripts/safe_exec.py scripts/safe_quote.py scripts/safe_output.py scripts/redact.py scripts/safe_shell.sh scripts/watchdog_io.py /ctx/recipe/scripts/
@@ -25,23 +30,50 @@ COPY docker/zig/source/ /engine-source/
 COPY patches/ /ctx/recipe/patches/
 RUN set -eu; if [ -n "$TENSORFOLD_TREE" ]; then set -- /ctx/recipe/patches "$TENSORFOLD_PATCHES" "$TENSORFOLD_TREE"; fi; \
     bash /ctx/recipe/docker/zig/fetch-source.sh "$TENSORFOLD_REV" /ctx/src /engine-source/engine.bundle "$TENSORFOLD_REPO" "$@"
-RUN set -eu; url="${ZIG_URL:-https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-linux-${ZIG_VERSION}.tar.xz}"; \
-    mkdir -p /opt/zig && curl -fsSL "$url" | tar -xJ -C /opt/zig --strip-components=1; \
+RUN set -eu; \
+    raw_arch="${ARCH:-${TARGETARCH:-$(uname -m)}}"; \
+    case "$raw_arch" in \
+        aarch64|arm64) zig_arch=aarch64; default_target=aarch64-linux-gnu; default_cpu=baseline+sha2+aes; \
+            pin_sha=9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8 ;; \
+        x86_64|amd64) zig_arch=x86_64; default_target=x86_64-linux-gnu; default_cpu=baseline; \
+            pin_sha=1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026 ;; \
+        *) echo "unsupported ARCH=$raw_arch (expected aarch64/arm64 or x86_64/amd64)" >&2; exit 2 ;; \
+    esac; \
+    printf 'ZIG_TARGET=%s\nZIG_CPU=%s\nZIG_ARCH=%s\n' \
+        "${ZIG_TARGET:-$default_target}" "${ZIG_CPU:-$default_cpu}" "$zig_arch" > /opt/zig-target.env; \
+    url="${ZIG_URL:-https://ziglang.org/download/${ZIG_VERSION}/zig-${zig_arch}-linux-${ZIG_VERSION}.tar.xz}"; \
+    sha="$ZIG_SHA256"; \
+    if [ -z "$sha" ]; then \
+        if [ "$ZIG_VERSION" = "0.17.0" ]; then sha="$pin_sha"; \
+        else echo "set ZIG_SHA256 when overriding ZIG_VERSION ($ZIG_VERSION)" >&2; exit 2; fi; \
+    fi; \
+    mkdir -p /opt/zig; \
+    curl -fsSL -o /tmp/zig.tar.xz "$url"; \
+    echo "$sha  /tmp/zig.tar.xz" | sha256sum -c -; \
+    tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1; \
+    rm -f /tmp/zig.tar.xz; \
     test "$(/opt/zig/zig version)" = "$ZIG_VERSION"
 ENV PATH=/opt/zig:/usr/local/cuda/bin:$PATH
 WORKDIR /ctx/src
-RUN set -eu; test "$(cat .zig-version)" = "$ZIG_VERSION"; \
-    nvcc -fatbin -O3 -std=c++17 -gencode=arch=compute_121,code=sm_121 \
+RUN set -eu; . /opt/zig-target.env; \
+    case "$CUDA_SM" in \
+        80|89|90|120|121) ;; \
+        *) echo "unsupported CUDA_SM=$CUDA_SM (expected 80, 89, 90, 120, or 121)" >&2; exit 2 ;; \
+    esac; \
+    if [ "$CUDA_SM" -lt 90 ]; then \
+        echo "note: CUDA_SM=$CUDA_SM builds, but DeepSeek-V4.1 native CUDA kernels require sm >= 90 at runtime (DeepSeekRequiresSm90)" >&2; \
+    fi; \
+    test "$(cat .zig-version)" = "$ZIG_VERSION"; \
+    nvcc -fatbin -O3 -std=c++17 -gencode="arch=compute_${CUDA_SM},code=sm_${CUDA_SM}" \
         -o /tp_mailbox.fatbin zig/src/fabric/tp/mailbox.cu; \
     zig build dsv41-serve -Dtarget="$ZIG_TARGET" -Dcpu="$ZIG_CPU" \
         -Dnvcc=/usr/local/cuda/bin/nvcc -Ddsv41-nvcc=/usr/local/cuda/bin/nvcc \
-        -Dtp-fatbin=/tp_mailbox.fatbin -Dsm=121 -Doptimize=ReleaseSafe -j2 --prefix /out; \
-    zig build runner-frontend-check -Dtarget="$ZIG_TARGET" -Dcpu="$ZIG_CPU" -Doptimize=ReleaseSafe -j2 --prefix /out; \
-    test -x /out/bin/tensorfold-dsv41 && test -x /out/bin/tf-dsv41 && test -x /out/bin/tf-runner-frontend-check
+        -Dtp-fatbin=/tp_mailbox.fatbin -Dsm="$CUDA_SM" -Doptimize=ReleaseSafe -j2 --prefix /out; \
+    test -x /out/bin/tensorfold-dsv41 && test -x /out/bin/tf-dsv41
 # The engine loads these from lib/ beside bin/ (packaging/RUNTIME.md): libtfgrammar for structured output and required
 # tool calls (HTTP 400 without it), over the xgrammar release the engine pins; the pinned JPEG and WebP decoders for
 # native image input.
-RUN set -eu; mkdir -p /out/lib /out/licenses; \
+RUN set -eu; . /opt/zig-target.env; mkdir -p /out/lib /out/licenses; \
     git clone -q --branch "$XGRAMMAR_TAG" --recurse-submodules https://github.com/mlc-ai/xgrammar /deps/xgrammar; \
     test "$(git -C /deps/xgrammar rev-parse HEAD)" = "$XGRAMMAR_COMMIT"; \
     zig build grammar -Dxgrammar=/deps/xgrammar -Dtarget="$ZIG_TARGET" -Dcpu="$ZIG_CPU" -j2 --prefix /grammar; \
@@ -82,6 +114,7 @@ assert b"libjpeg-turbo version 3.1.4.1 (build " in open("/out/lib/libturbojpeg.s
 print("runtime libraries:", {n: len(s) for n, s in need.items()})'
 
 FROM ${CUDA_RUNTIME}
+ARG CUDA_SM=121
 ARG TENSORFOLD_REV
 ARG TENSORFOLD_TREE=
 # libnccl2 from the CUDA apt repo the nvidia images ship configured; libibverbs + the mlx5 provider for RoCE; cuBLAS /
@@ -95,9 +128,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libnccl2 libibv
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /ctx/src/LICENSE /ctx/src/NOTICE /ctx/src/THIRD_PARTY_NOTICES.md /opt/tensorfold/licenses/
 COPY --from=build /ctx/src/LICENSES/ /opt/tensorfold/licenses/LICENSES/
-# tf-runner-frontend-check is the in-model runner's compiler self-test; scripts/build-runner-image.sh adds the compiler,
-# circuit and bank it checks (the default profile's runner needs them; this image alone serves the rollback profiles).
-COPY --from=build /out/bin/tensorfold-dsv41 /out/bin/tf-dsv41 /out/bin/tf-runner-frontend-check /opt/tensorfold/bin/
+COPY --from=build /out/bin/tensorfold-dsv41 /out/bin/tf-dsv41 /opt/tensorfold/bin/
 COPY --from=build /out/lib/ /opt/tensorfold/lib/
 COPY --from=build /out/licenses/ /opt/tensorfold/licenses/runtime-deps/
 COPY --from=build /tp_mailbox.fatbin /opt/tensorfold/share/tp_mailbox.fatbin
@@ -108,12 +139,22 @@ COPY <<'EOF' /opt/tensorfold/share/libproof.sh
 #!/bin/bash
 set -u
 need="libnccl.so.2 libibverbs.so.1 libcublas.so.13 libcublasLt.so.13 libtfgrammar.so libturbojpeg.so.0 libwebpdecoder.so.3"
-pins="8062c27c479c249292b48c4bc73af1deb22edee4dfff191fb48a7491ac506410  libcublas.so.13.6.0.2
-4198b8726952fbf25a4e78f07178d66509aca4919b7324e935fe3915bff3efc8  libcublasLt.so.13.6.0.2"
+case "$(uname -m)" in
+    aarch64|arm64)
+        pins="8062c27c479c249292b48c4bc73af1deb22edee4dfff191fb48a7491ac506410  libcublas.so.13.6.0.2
+4198b8726952fbf25a4e78f07178d66509aca4919b7324e935fe3915bff3efc8  libcublasLt.so.13.6.0.2" ;;
+    x86_64|amd64)
+        pins="01dd70979e68625846e9a5edcba531d3798498b866aa1c925cc25d60f63fe680  libcublas.so.13.6.0.2
+93c275af70b6d39fbd9b78cbc925ad9a9a0a81189aaec1521a951119ebe72da3  libcublasLt.so.13.6.0.2" ;;
+    *)
+        echo "libproof: unsupported architecture $(uname -m)" >&2
+        exit 1 ;;
+esac
 # platform/optional_libraries.zig: features this CUDA image does not request. HIP (RCCL ranks, rocBLAS / hipBLASLt
-# projections, MIOpen convolutions, AOTriton attention), FFmpeg video inputs and PDFium PDF inputs (--vision-pdf).
+# projections, MIOpen convolutions, AOTriton attention), FFmpeg video inputs, PDFium PDF inputs (--vision-pdf),
+# MP3/Opus speech replies, and ZONOS3 text normalization.
 optional=" librccl.so librccl.so.1 librocblas.so librocblas.so.5 libhipblaslt.so libhipblaslt.so.1 libMIOpen.so \
-libMIOpen.so.1 libaotriton_v2.so.0.11.1 libtfvideo.so libpdfium.so "
+libMIOpen.so.1 libaotriton_v2.so.0.11.1 libtfvideo.so libpdfium.so libmp3lame.so.0 libopus.so.0 libzyphra_textnorm.so "
 known=" libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 libcuda.so.1 libcublas.so libcublasLt.so $need "
 fail=0
 # Token boundaries keep the debug symbol video_library.soname from reading as library.so.
@@ -144,4 +185,5 @@ ENV PATH=/opt/tensorfold/bin:$PATH \
     TF_TP_KERNEL_IMAGE=/opt/tensorfold/share/tp_mailbox.fatbin
 LABEL org.tensorfold.revision="${TENSORFOLD_REV}"
 LABEL org.tensorfold.tree="${TENSORFOLD_TREE}"
+LABEL org.tensorfold.cuda_sm="${CUDA_SM}"
 LABEL org.opencontainers.image.source="https://github.com/ashhart/TensorFold"

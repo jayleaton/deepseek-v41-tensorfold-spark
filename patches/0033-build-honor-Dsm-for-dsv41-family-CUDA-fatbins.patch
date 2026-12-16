@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 10:32:46 +0700
+Subject: [PATCH] build: honor -Dsm for dsv41 family CUDA fatbins
+
+Pass options.cuda(b).sms (default 121) into dsv41_images.images instead
+of hardcoding "121" so fatbins-dsv41 and dsv41-serve emit fatbins for
+the requested CUDA SM (e.g. -Dsm=120 for RTX PRO 6000 Blackwell or
+-Dsm=90 for Hopper) while keeping sm_121 as the default.
+---
+ zig/build/dsv41_cuda.zig   | 3 ++-
+ zig/build/dsv41_images.zig | 8 ++++----
+ 2 files changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/zig/build/dsv41_cuda.zig b/zig/build/dsv41_cuda.zig
+index 5389dc980c..85bf66ee15 100644
+--- a/zig/build/dsv41_cuda.zig
++++ b/zig/build/dsv41_cuda.zig
+@@ -52,7 +52,8 @@ pub fn assemble(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
+     return m;
+ }
+ pub fn steps(b: *std.Build) void {
+-    const real = @import("dsv41_images.zig").images(b, b.option([]const u8, "dsv41-nvcc", "Optional family nvcc compiler"), b.option([]const u8, "dsv41-fatbins", "Optional complete family prebuilt image directory"));
++    const sms = @import("options.zig").cuda(b).sms;
++    const real = @import("dsv41_images.zig").images(b, b.option([]const u8, "dsv41-nvcc", "Optional family nvcc compiler"), b.option([]const u8, "dsv41-fatbins", "Optional complete family prebuilt image directory"), sms);
+     _ = @import("dsv41_images.zig").module(b, b.graph.host, .Debug, runtime(b, b.graph.host, false), null);
+     const check_target = b.resolveTargetQuery(.{ .cpu_arch = b.graph.host.result.cpu.arch, .os_tag = .linux, .abi = .gnu });
+     const heads_check = b.addExecutable(.{ .name = "tf-dsv41-prefill-heads", .root_module = module(b, check_target, "prefill_heads_check.zig", false) });
+diff --git a/zig/build/dsv41_images.zig b/zig/build/dsv41_images.zig
+index 87cc20f2b9..71a29c181a 100644
+--- a/zig/build/dsv41_images.zig
++++ b/zig/build/dsv41_images.zig
+@@ -7,8 +7,8 @@ const extra = list.optional ++ list.release;
+ pub const Images = struct { units: [list.units.len]std.Build.LazyPath, optional: [extra.len]?std.Build.LazyPath };
+ /// The images `images` resolved in this build, for the installable pair (dsv41_serve.zig); null without a source.
+ pub var built: ?*const Images = null;
+-pub fn images(b: *std.Build, nvcc: ?[]const u8, prebuilt: ?[]const u8) ?*const Images {
+-    const step = b.step("fatbins-dsv41", "Build or install the complete family images, sm_121 only");
++pub fn images(b: *std.Build, nvcc: ?[]const u8, prebuilt: ?[]const u8, sms: []const u8) ?*const Images {
++    const step = b.step("fatbins-dsv41", "Build or install the complete family images for -Dsm (default 121)");
+     const result = b.allocator.create(Images) catch @panic("OOM");
+     if (prebuilt) |dir| {
+         for (list.units, &result.units) |unit, *path| {
+@@ -25,8 +25,8 @@ pub fn images(b: *std.Build, nvcc: ?[]const u8, prebuilt: ?[]const u8) ?*const I
+         }
+     } else if (nvcc) |compiler| {
+         const version = b.addSystemCommand(&.{ compiler, "--version" }).captureStdOut(.{});
+-        for (list.units, &result.units) |unit, *path| path.* = cuda_build.fatbin(b, compiler, version, unit, "121");
+-        for (extra, &result.optional) |unit, *path| path.* = cuda_build.fatbin(b, compiler, version, unit, "121");
++        for (list.units, &result.units) |unit, *path| path.* = cuda_build.fatbin(b, compiler, version, unit, sms);
++        for (extra, &result.optional) |unit, *path| path.* = cuda_build.fatbin(b, compiler, version, unit, sms);
+     } else {
+         step.dependOn(&b.addFail("fatbins-dsv41 needs -Ddsv41-nvcc=PATH or -Ddsv41-fatbins=DIR").step);
+         return null;
+-- 
+2.56.0
+

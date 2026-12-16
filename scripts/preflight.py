@@ -15,7 +15,7 @@ Checks (each ok / warn / fail / info; the exit code is 0 all ok, 1 a warning, 2 
   engram-fs       ENGRAM_DIR is on a local filesystem: not NFS / CIFS / sshfs / another network or FUSE mount, and not
                   tmpfs (95 GB of RAM). A decode round reads many random 4 KiB Engram rows; Mia's recipe measured 942 us
                   a read over NFS against 90 us from a local copy.
-  engram-files    this rank's engram-l{L}-r{rank}of2.bin shards are there, their 4 KiB headers are valid
+  engram-files    this rank's engram-l{L}-r{rank}of{world}.bin shards are there, their 4 KiB headers are valid
                   (scripts/pack_engram.py's format), each size is header + rows x 264 bytes, and, when MODEL_DIR's
                   config.json is readable, their row ranges are the ones the pack's Engram layout gives this rank.
                   Leftover *.bin.tmp files (an interrupted pack) warn.
@@ -69,7 +69,7 @@ RANK = {OK: 0, INFO: 0, WARN: 1, FAIL: 2}
 ENGRAM_MAGIC = 0x31344E4531565344  # b"DSV41EN1" little-endian
 ENGRAM_HEADER = 4096
 ENGRAM_ROW = 264
-DEFAULT_LAYERS = (1, 14)  # docs/ZIG-SERVE.md: engram-l{1,14}-r{rank}of2.bin
+DEFAULT_LAYERS = (1, 14)  # docs/ZIG-SERVE.md: engram-l{1,14}-r{rank}of{world}.bin
 NETWORK_FS = {
     "nfs",
     "nfs4",
@@ -253,7 +253,8 @@ def engram_layout(cfg: dict, rank: int, world: int) -> dict[int, tuple[int, int,
                 seen.add(cur)
                 primes.append(cur)
         part = (len(primes) + world - 1) // world
-        h0, h1 = rank * part, min(rank * part + part, len(primes))
+        h0 = min(rank * part, len(primes))
+        h1 = min(h0 + part, len(primes))
         out[layer] = (sum(primes[:h0]), sum(primes[:h1]), sum(primes))
     return out
 
@@ -790,7 +791,6 @@ def main(argv: list[str] | None = None, *, latency_probe=None) -> int:
     ap.add_argument(
         "--rank",
         type=int,
-        choices=(0, 1),
         default=None,
         help="this node's rank (default: TF_TP_RANK, "
         "else inferred from the Engram shards)",
@@ -841,6 +841,10 @@ def main(argv: list[str] | None = None, *, latency_probe=None) -> int:
         if a.rank is not None
         else (int(env["TF_TP_RANK"]) if env.get("TF_TP_RANK", "").isdigit() else None)
     )
+    if a.world < 1 or a.world > 64:
+        ap.error("--world must be in 1..64")
+    if rank is not None and (rank < 0 or rank >= a.world):
+        ap.error(f"--rank must be in 0..{a.world - 1} for --world {a.world}")
     rep = Report()
     rep.add(
         "settings",
