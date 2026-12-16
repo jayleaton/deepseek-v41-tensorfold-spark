@@ -118,7 +118,7 @@ map_host_path() {
     esac
 }
 
-for path_var in TF_DSV41_PREPARED TF_DSV41_SESSION_DISK TENSORFOLD_REQUEST_LOG TF_DSV41_PF_DENSE_TABLE TF_DSV41_CALIB_DIR; do
+for path_var in TF_DSV41_PREPARED TF_DSV41_SESSION_DISK TENSORFOLD_REQUEST_LOG TF_DSV41_PF_DENSE_TABLE TF_DSV41_CALIB_DIR TF_DSV41_PROFILE TF_DSV41_PHASES_OUT; do
     if [[ -n "${!path_var:-}" ]]; then
         mapped=$(map_host_path "${!path_var}" "$path_var") || exit 2
         printf -v "$path_var" '%s' "$mapped"
@@ -353,8 +353,10 @@ if [[ "$comm_backend" == roce && "${TF_TP_ROCE_WIRE:-verbs}" != shm && ! -d /dev
 fi
 mkdir_targets=("$STATE_DIR/sessions")
 [[ -z "${PREPARED_DIR:-}" ]] || mkdir_targets+=("$PREPARED_DIR")
-if [[ -n "${TENSORFOLD_REQUEST_LOG:-}" && "$TENSORFOLD_REQUEST_LOG" == */* ]]; then
-    mkdir_targets+=("${TENSORFOLD_REQUEST_LOG%/*}")
-fi
+for out_var in TENSORFOLD_REQUEST_LOG TF_DSV41_PROFILE TF_DSV41_PHASES_OUT; do
+    if [[ -n "${!out_var:-}" && "${!out_var}" == */* ]]; then
+        mkdir_targets+=("${!out_var%/*}")
+    fi
+done
 safe_command mkdir -p "${mkdir_targets[@]}"
 safe_command "${args[@]}"

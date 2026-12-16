@@ -806,6 +806,20 @@ def test_run_zig_native_forwards_env_maps_paths_and_runs_without_docker(tmp_path
     assert "PREPARED_DIR" in bad_prep.stderr
     assert "/calib" not in bad_prep.stdout
 
+    # TF_DSV41_PROFILE and TF_DSV41_PHASES_OUT map container paths and preserve raw host paths.
+    prof_cfg = tmp_path / "native-prof.env"
+    prof_cfg.write_text(
+        config.read_text()
+        + "TF_DSV41_PROFILE=/state/prof/r0.json\n"
+        + "TF_DSV41_PHASES_OUT=/tmp/native-phases-r0.txt\n"
+    )
+    prof_dry = subprocess.run(["bash", "scripts/run-zig-native.sh", "0", "--dry-run"],
+                              cwd=ROOT, env=dict(env, CONFIG=str(prof_cfg)),
+                              text=True, capture_output=True)
+    assert prof_dry.returncode == 0, prof_dry.stderr
+    assert f"TF_DSV41_PROFILE={dirs['STATE_DIR'] / 'prof/r0.json'}" in prof_dry.stdout
+    assert "TF_DSV41_PHASES_OUT=/tmp/native-phases-r0.txt" in prof_dry.stdout
+
 
 def test_run_zig_forwards_token_cache_and_rejects_taint(launcher):
     env, _, _ = launcher
