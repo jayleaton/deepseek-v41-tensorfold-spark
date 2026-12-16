@@ -1,0 +1,107 @@
+From a0f0b3baba4cdb98ea25bcf4651f09924ab81588 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 11:07:53 +0700
+Subject: [PATCH] cuda(dsv41): zero-spill L2 evict_first on pfdense_fp8 and
+ x3gm3 weight loads
+
+Extend L2 evict_first trellis-weight streaming (common/l2_policy.cuh cp16_l2)
+to pfdense_fp8.cuh and x3gm3.cu, closing the gap left by Wave 1 patch 0004.
+
+Scope x3gm3.cu with evict_w = (MATS == 1) || (MTL == 1 && XM == 2) and leave
+x3gm.cu / x3gm2.cuh untouched so all modified sm_121 kernels remain at 0 B
+stack and 0 B spills (including production v3_default gu/dn) while the four
+pre-existing spilling kernels in dsv41_x3gm3 stay bit-identical in register
+and stack usage. Update sm_121 contract register counts in dsv41_pending_1.zig
+and dsv41_pending_2.zig to match ptxas -v.
+---
+ zig/kernels/cuda/exl3_block/pfdense_fp8.cuh | 4 +++-
+ zig/kernels/cuda/exl3_block/x3gm3.cu        | 8 +++++++-
+ zig/src/core/contract/dsv41_pending_1.zig   | 6 +++---
+ zig/src/core/contract/dsv41_pending_2.zig   | 6 +++---
+ 4 files changed, 16 insertions(+), 8 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh b/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
+index 5d1e5b415c..9468c69f4c 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
+@@ -207,9 +207,11 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+     };
+     auto load_w = [&](int s, int slot) {
+         uint32_t* W = reinterpret_cast<uint32_t*>(smem + slot * L::STAGE + L::A_BYTES);
++        const uint64_t w_pol = tf_common::l2_evict_first_policy();
+         for (int i = threadIdx.x; i < L::W_CHUNKS; i += THREADS) {
+             const int kk = i / (8 * K2), q = i % (8 * K2);
+-            tf_common::cp16(W + kk * 8 * TW + q * 4, Tb + (size_t)(s * fp8::KT16 + kk) * a.stride_k + q * 4);
++            tf_common::cp16_l2(W + kk * 8 * TW + q * 4, Tb + (size_t)(s * fp8::KT16 + kk) * a.stride_k + q * 4, true,
++                               w_pol);
+         }
+     };
+     auto words_of = [&](int slot) { return reinterpret_cast<const uint32_t*>(smem + slot * L::STAGE + L::A_BYTES); };
+diff --git a/zig/kernels/cuda/exl3_block/x3gm3.cu b/zig/kernels/cuda/exl3_block/x3gm3.cu
+index b977237f34..11c18f756d 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm3.cu
++++ b/zig/kernels/cuda/exl3_block/x3gm3.cu
+@@ -2,6 +2,7 @@
+ 
+ #define DSV41_X3GM_NO_INSTANCES
+ #include "x3gm.cu"
++#include "common/l2_policy.cuh"
+ 
+ namespace dsv41_x3gm {  // each element: one mma chain over ascending k from +0.0, gm_kernel's epilogue: v2's bits
+ 
+@@ -154,12 +155,17 @@ __device__ __forceinline__ void gm3_item(const Args& a, unsigned char* smem, con
+             }
+         }
+         const size_t ws = (size_t)s * KS * NTILES * TW;
++        constexpr bool evict_w = (MATS == 1) || (MTL == 1 && XM == 2);
++        [[maybe_unused]] const uint64_t w_pol = evict_w ? tf_common::l2_evict_first_policy() : 0ull;
+ #pragma unroll
+         for (int j = 0; j < WPT; ++j) {
+             const int i = threadIdx.x + j * THREADS;
+             if (WCH % THREADS == 0 || i < WCH) {
+                 const int q = i % K2, n = (i / K2) % NB, kk = (i / (K2 * NB)) % KS, m = i / (K2 * NB * KS);
+-                cp_async16(rw + ((m * KS + kk) * NB + n) * TW + q * 4, (m ? te1 : te0) + ws + w_src[j], true);
++                uint32_t* dst = rw + ((m * KS + kk) * NB + n) * TW + q * 4;
++                const uint32_t* src = (m ? te1 : te0) + ws + w_src[j];
++                if constexpr (evict_w) tf_common::cp16_l2(dst, src, true, w_pol);
++                else cp_async16(dst, src, true);
+             }
+         }
+     };
+diff --git a/zig/src/core/contract/dsv41_pending_1.zig b/zig/src/core/contract/dsv41_pending_1.zig
+index 9f365f2891..74e1c4e037 100644
+--- a/zig/src/core/contract/dsv41_pending_1.zig
++++ b/zig/src/core/contract/dsv41_pending_1.zig
+@@ -212,11 +212,11 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm10gm3_kernelILi2ELi2ELi1ELi8ELi4ELi3ELi4ELi1EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm10gm3_kernelILi2ELi2ELi1ELi8ELi4ELi3ELi4ELi1EEEvNS_4ArgsE", .threads = 512, .dynamic = 79872, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 544, .bound = 512 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
+     .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm10gm3_kernelILi2ELi1ELi2ELi8ELi4ELi3ELi4ELi1EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm10gm3_kernelILi2ELi1ELi2ELi8ELi4ELi3ELi4ELi1EEEvNS_4ArgsE", .threads = 256, .dynamic = 49152, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 544, .bound = 256 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
+     .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm10gm3_kernelILi2ELi1ELi1ELi8ELi4ELi3ELi4ELi1EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm10gm3_kernelILi2ELi1ELi1ELi8ELi4ELi3ELi4ELi1EEEvNS_4ArgsE", .threads = 512, .dynamic = 55296, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 544, .bound = 512 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
+-    .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi2ELi8ELi4ELi4ELi8ELi0EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi2ELi8ELi4ELi4ELi8ELi0EEEvNS_4ArgsE", .threads = 128, .dynamic = 49152, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 243, .static = 544, .bound = 128 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
+-    .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi2ELi8ELi4ELi4ELi8ELi1EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi2ELi8ELi4ELi4ELi8ELi1EEEvNS_4ArgsE", .threads = 128, .dynamic = 49152, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 243, .static = 544, .bound = 128 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
++    .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi2ELi8ELi4ELi4ELi8ELi0EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi2ELi8ELi4ELi4ELi8ELi0EEEvNS_4ArgsE", .threads = 128, .dynamic = 49152, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 241, .static = 544, .bound = 128 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
++    .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi2ELi8ELi4ELi4ELi8ELi1EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi2ELi8ELi4ELi4ELi8ELi1EEEvNS_4ArgsE", .threads = 128, .dynamic = 49152, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 241, .static = 544, .bound = 128 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
+     .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi4ELi4ELi8ELi0EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi4ELi4ELi8ELi0EEEvNS_4ArgsE", .threads = 256, .dynamic = 49152, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 544, .bound = 256 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
+     .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi4ELi4ELi8ELi1EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi4ELi4ELi8ELi1EEEvNS_4ArgsE", .threads = 256, .dynamic = 49152, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 544, .bound = 256 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
+-    .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi2ELi6ELi8ELi1EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi2ELi6ELi8ELi1EEEvNS_4ArgsE", .threads = 256, .dynamic = 39936, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 127, .static = 544, .bound = 256 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
++    .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi2ELi6ELi8ELi1EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi2ELi6ELi8ELi1EEEvNS_4ArgsE", .threads = 256, .dynamic = 39936, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 544, .bound = 256 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
+     .{ .launch = .{ .name = "dsv41_x3gm_plan _ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_", .image = "dsv41_x3gm_plan", .symbol = "_ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_", .threads = 512, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 53, .static = 38980, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm _ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li1EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .image = "dsv41_x3gm", .symbol = "_ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li1EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 24, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm _ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li2EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .image = "dsv41_x3gm", .symbol = "_ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li2EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 29, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index 91e496044e..f7fc919034 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -233,10 +233,10 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_pfdense_k12 _ZN9dsv41_pfd10pfd_kernelILi12ELb1ENS_3CfgILi256ELi4ELi2ELi2ELi3EEEEEvNS_4ArgsE", .image = "dsv41_pfdense_k12", .symbol = "_ZN9dsv41_pfd10pfd_kernelILi12ELb1ENS_3CfgILi256ELi4ELi2ELi2ELi3EEEEEvNS_4ArgsE", .threads = 256, .dynamic = 74752, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 242, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k12 _ZN9dsv41_pfd18pfd_dequant_kernelILi12ELb1EEEvPKjxxP6__halfi", .image = "dsv41_pfdense_k12", .symbol = "_ZN9dsv41_pfd18pfd_dequant_kernelILi12ELb1EEEvPKjxxP6__halfi", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 32, .static = 11264, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_rot_quant_e4m3", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_rot_quant_e4m3", .threads = 256, .dynamic = 32768, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 32, .static = 128, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_fp8_k10", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_fp8_k10", .threads = 256, .dynamic = 43008, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 124, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_fp8_k10", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_fp8_k10", .threads = 256, .dynamic = 43008, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_fp8_lanes_k10", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_fp8_lanes_k10", .threads = 256, .dynamic = 43008, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 122, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_pfdense_k12 tf_dsv41_pfd_fp8_k12", .image = "dsv41_pfdense_k12", .symbol = "tf_dsv41_pfd_fp8_k12", .threads = 256, .dynamic = 45056, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 124, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_pfdense_k12 tf_dsv41_pfd_fp8_lanes_k12", .image = "dsv41_pfdense_k12", .symbol = "tf_dsv41_pfd_fp8_lanes_k12", .threads = 256, .dynamic = 45056, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 124, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_pfdense_k12 tf_dsv41_pfd_fp8_k12", .image = "dsv41_pfdense_k12", .symbol = "tf_dsv41_pfd_fp8_k12", .threads = 256, .dynamic = 45056, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_pfdense_k12 tf_dsv41_pfd_fp8_lanes_k12", .image = "dsv41_pfdense_k12", .symbol = "tf_dsv41_pfd_fp8_lanes_k12", .threads = 256, .dynamic = 45056, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 123, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k16 _ZN9dsv41_pfd10pfd_kernelILi16ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi3EEEEEvNS_4ArgsE", .image = "dsv41_pfdense_k16", .symbol = "_ZN9dsv41_pfd10pfd_kernelILi16ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi3EEEEEvNS_4ArgsE", .threads = 256, .dynamic = 53248, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 132, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k16 _ZN9dsv41_pfd10pfd_kernelILi16ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi4EEEEEvNS_4ArgsE", .image = "dsv41_pfdense_k16", .symbol = "_ZN9dsv41_pfd10pfd_kernelILi16ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi4EEEEEvNS_4ArgsE", .threads = 256, .dynamic = 65536, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 130, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k16 _ZN9dsv41_pfd10pfd_kernelILi16ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi3EEEEEvNS_4ArgsE", .image = "dsv41_pfdense_k16", .symbol = "_ZN9dsv41_pfd10pfd_kernelILi16ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi3EEEEEvNS_4ArgsE", .threads = 256, .dynamic = 53248, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },

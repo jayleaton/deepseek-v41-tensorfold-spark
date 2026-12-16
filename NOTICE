@@ -131,6 +131,22 @@ MiaAI-Lab DeepSeek-V4.1-Flash-1214 2x DGX Sparks recipe (patches/0021, patches/0
       `op_sess_vision` TP sync, whole-prompt and piece-prefill/SchedHost paths, NVMe `session_codec.zig`
       virtual-ID validation, never altering model input token IDs), bounded in-memory LRU cache and
       clean unloader shutdown in `vision_encoder.py`, and pre-alloc/errdefer/vid-range/doc follow-ups.
+    - patches/0033 (Apache License 2.0, original TensorFold-derived extension of patches/0001 and
+      patches/0004): adds L2 evict_first streaming (`common/l2_policy.cuh` `cp16_l2`) to
+      `pfdense_fp8.cuh` and the zero-spill `x3gm3.cu` variants (`evict_w = (MATS == 1) || (MTL == 1 &&
+      XM == 2)`), leaving `x3gm.cu` and `x3gm2.cuh` untouched, and updates `sm_121` kernel contract
+      register bounds in `dsv41_pending_1.zig` and `dsv41_pending_2.zig`. (Upstream
+      ashhart/TensorFold PR #8050, commit 48d5318d52, Apache-2.0, was already present via
+      patches/0001.)
+    - patches/0034 (Apache License 2.0, original work): opt-in 8,064-row (`63 x 128`) replay prefill
+      workspace segments (`TF_DSV41_PF_8K=1` + `TF_DSV41_PF_8K_MEMORY_OK=1`, mutually exclusive with
+      `TF_DSV41_PF_4K=1`, default off), reusing the existing `RING=8192` SWA staging ring and 161-cubin
+      Triton AOT bundle with zero new cubins.
+    - patches/0035 (Apache License 2.0, clean-room original work derived solely from TensorFold's own
+      `x3gm3.cu`, `pfdense_fp8.cuh`, and `common/l2_policy.cuh`; no AGPL-3.0-only or third-party MoE
+      FP8 code was read or reused): opt-in E4M3 tensor-core routed-MoE prefill (`x3gm_fp8.cuh`,
+      `TF_DSV41_GM_FP8=1`, default off) covering all seven `GM2_WIDTHS` `K2 in {3,4,5,6,7,8,10}`
+      (including half-bit 1.5/2.5/3.5 bpw `mul1` weights).
 
 MMLU (bench/data/mmlu200.jsonl)
   200 questions of the MMLU test set (Hendrycks et al., https://github.com/hendrycks/test), MIT License.
