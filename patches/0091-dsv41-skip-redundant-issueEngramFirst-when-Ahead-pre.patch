@@ -1,0 +1,163 @@
+From 593d7b95423ebafcb796ccad959f7f471e482c5a Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 05:00:25 +0700
+Subject: [PATCH 91/91] dsv41: skip redundant issueEngramFirst when Ahead
+ prefetched next segment
+
+Track prefetched_next on forward_prefill.State, set strictly after an in-slice Ahead.run completes inside runWindow (at + n < ids.len) on both the profiled (ProfAhead) and unprofiled paths, and cleared on prompt() entry/exit (including errors/cancellation), runWindow entry (including glue and ProfAhead.end errors), segmentPair Unsupported fallback, cross-prompt next_piece boundaries (at + n == ids.len), and each consumption.
+
+When prefetched_next is true, segment() and segmentPair() skip the redundant synchronous issueEngramFirst() call for the first Engram layer (already issued across all Engram layers by the preceding segment's Ahead.run with the same lookback tail). Because issueEngramFirst() is strictly a prefetch hint, any cache eviction or transient prefetch error still falls back cleanly to on-demand reads inside fillEngramRows() -> Rows.rows().
+
+Extend forward_engram.zig's deferred Ahead test to verify prefetched_next across unprofiled/profiled in-slice windows, ProfAhead.end errors, last-segment next_piece boundaries, absent next_ahead, and window glue errors.
+---
+ .../families/deepseek_v41/forward_engram.zig  | 36 ++++++++++++++++---
+ .../families/deepseek_v41/forward_prefill.zig | 20 ++++++++---
+ 2 files changed, 48 insertions(+), 8 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/forward_engram.zig b/zig/src/families/deepseek_v41/forward_engram.zig
+index 410d673d91..c79a52086f 100644
+--- a/zig/src/families/deepseek_v41/forward_engram.zig
++++ b/zig/src/families/deepseek_v41/forward_engram.zig
+@@ -250,8 +250,9 @@ test "forward_engram: issueEngramFirst and deferred Ahead preserve order, respec
+         events: [16]u8 = undefined,
+         len: usize = 0,
+         last_n: usize = 0,
+-        last_li: [8]usize = undefined,
++        last_li: [16]usize = undefined,
+         fail_glue: bool = false,
++        fail_end: bool = false,
+         fn push(x: *@This(), tag: u8) void {
+             x.events[x.len] = tag;
+             x.len += 1;
+@@ -292,6 +293,7 @@ test "forward_engram: issueEngramFirst and deferred Ahead preserve order, respec
+         fn onEnd(ptr: *anyopaque, _: cuda.Stream) anyerror!void {
+             const x: *@This() = @ptrCast(@alignCast(ptr));
+             x.push('E');
++            if (x.fail_end) return error.EndBoom;
+         }
+     };
+     const prev_gate = hooks.set.gate;
+@@ -336,7 +338,7 @@ test "forward_engram: issueEngramFirst and deferred Ahead preserve order, respec
+     st.next_ahead = .{ .ids = &ids, .at = 0, .n = 3, .seg = 3, .next_piece = &.{} };
+     try pf.runWindow(&f, &st, 0, &cs, true);
+     try t.expectEqualStrings("0G01", tr.events[0..tr.len]);
+-    try t.expect(st.next_ahead == null);
++    try t.expect(st.next_ahead == null and st.prefetched_next);
+ 
+     // With profiler timer: deferred ahead fires after glue and before base.end syncs.
+     tr.len = 0;
+@@ -346,14 +348,40 @@ test "forward_engram: issueEngramFirst and deferred Ahead preserve order, respec
+     try pf.runWindow(&f, &st, 0, &cs, true);
+     try t.expectEqualStrings("G01E", tr.events[0..tr.len]);
+     try t.expectEqual(@intFromPtr(&tr), @intFromPtr(runner.prof.?.ptr));
++    try t.expect(st.prefetched_next);
+ 
+-    // Error during window skips deferred ahead and clears next_ahead.
++    // Profiler end error clears prefetched_next even though deferred ahead fired before base.end.
++    tr.len = 0;
++    tr.fail_end = true;
++    st.next_ahead = .{ .ids = &ids, .at = 0, .n = 3, .seg = 3, .next_piece = &.{} };
++    try t.expectError(error.EndBoom, pf.runWindow(&f, &st, 0, &cs, true));
++    try t.expectEqualStrings("G01E", tr.events[0..tr.len]);
++    try t.expect(st.next_ahead == null and !st.prefetched_next);
++    tr.fail_end = false;
++
++    // Last in-slice segment (even with next_piece) and missing next_ahead leave prefetched_next false.
++    tr.len = 0;
++    runner.prof = null;
++    const tail_piece = [_]u32{ 7, 8, 9 };
++    st.prefetched_next = true;
++    st.next_ahead = .{ .ids = &ids, .at = 3, .n = 3, .seg = 3, .next_piece = &tail_piece };
++    try pf.runWindow(&f, &st, 0, &cs, true);
++    try t.expectEqualStrings("G01", tr.events[0..tr.len]);
++    try t.expect(!st.prefetched_next);
++    tr.len = 0;
++    st.prefetched_next = true;
++    try pf.runWindow(&f, &st, 0, &cs, true);
++    try t.expectEqualStrings("G", tr.events[0..tr.len]);
++    try t.expect(!st.prefetched_next);
++
++    // Error during window skips deferred ahead and clears next_ahead and prefetched_next.
+     tr.len = 0;
+     tr.fail_glue = true;
++    st.prefetched_next = true;
+     st.next_ahead = .{ .ids = &ids, .at = 0, .n = 3, .seg = 3, .next_piece = &.{} };
+     try t.expectError(error.Boom, pf.runWindow(&f, &st, 0, &cs, true));
+     try t.expectEqualStrings("G", tr.events[0..tr.len]);
+-    try t.expect(st.next_ahead == null);
++    try t.expect(st.next_ahead == null and !st.prefetched_next);
+     runner.prof = null;
+ 
+     // First-call readAhead honors TF_DSV41_ENGRAM_PREFETCH=0 after opening source.
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index 8c191a8434..b2a37a4660 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -40,6 +40,7 @@ pub const State = struct {
+     /// TF_DSV41_PREFETCH_AHEAD: current first Engram layer before launch; next segment's after calls are queued
+     ahead: bool = false,
+     next_ahead: ?fe.Ahead = null,
++    prefetched_next: bool = false,
+     /// long prompts' buffers (longpf.zig)
+     long: longpf.State = .{},
+     /// TF_DSV41_PF_TBO: micro-batch B's own long-prompt buffers, and the pair in flight
+@@ -311,6 +312,8 @@ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
+     st.ws_ok = true;
+     if (st.k4 or (st.mode == .replay and f.opts.pf_tbo)) st.ws_ok = try wsAgreed(f);
+     const seg: usize = segmentRows(f);
++    st.prefetched_next = false;
++    defer st.prefetched_next = false;
+     defer st.next.clearRetainingCapacity();
+     var at: usize = 0;
+     while (at < ids.len) {
+@@ -323,6 +326,7 @@ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
+                 at += n;
+                 continue;
+             }
++            st.prefetched_next = false;
+         }
+         const n = @min(seg, ids.len - at);
+         st.next_ahead = if (st.ahead) .{ .ids = ids, .at = at, .n = n, .seg = seg, .next_piece = st.next.items } else null;
+@@ -369,7 +373,8 @@ fn segmentPair(f: *Forward, ia: []const u32, ib: []const u32) !bool {
+     const cs = try wsPair(a, plain, big);
+     try k4Acquire(f);
+     try reserve(f, start + na + nb);
+-    if (st.ahead) fe.issueEngramFirst(f, ia, f.slot.tail[0..f.slot.tail_len], layers);
++    if (st.ahead and !st.prefetched_next) fe.issueEngramFirst(f, ia, f.slot.tail[0..f.slot.tail_len], layers);
++    st.prefetched_next = false;
+     // the micro-batches' host sides: B's Engram tail is the slot's after A's ids (tailOf, as A's commit leaves it)
+     var pair: Pair = .{ .a = .{ .ids = ia, .pending = .{ .start = start, .n = na }, .tail = .{} }, .b = .{ .ids = ib, .pending = .{ .start = start + na, .n = nb }, .tail = .{} } };
+     pair.a.tail.len = f.slot.tail_len;
+@@ -421,7 +426,8 @@ fn segment(f: *Forward, ids: []const u32, head: bool) !void {
+     const layers = if (replay) try encoderLayers(f, try f.backbone(a)) else try f.backbone(a);
+     const start = f.slot.pos;
+     try reserve(f, start + n);
+-    if (st.ahead) fe.issueEngramFirst(f, ids, f.slot.tail[0..f.slot.tail_len], layers);
++    if (st.ahead and !st.prefetched_next) fe.issueEngramFirst(f, ids, f.slot.tail[0..f.slot.tail_len], layers);
++    st.prefetched_next = false;
+     // TF_DSV41_PF_4K: a segment past the forward's rows runs in the workspace (its own roles: block_prefill.ownCalls)
+     const big = st.k4 and st.ws_ok and n > f.opts.prefill_rows;
+     const o = if (big) k4OptionsRows(image_opts.segmentOptions(f, ids), st.k4ws.seg_rows) else image_opts.segmentOptions(f, ids);
+@@ -465,14 +471,20 @@ pub fn runWindow(f: *Forward, st: *State, start: u64, cs: []const calls.Call, ce
+     defer if (ce_on) f.comm.setCopyEngineScope(false);
+     const pending = st.next_ahead;
+     st.next_ahead = null;
++    st.prefetched_next = false;
+     if (pending) |a| if (f.runner.prof) |base| {
+         var wrap: fe.ProfAhead = .{ .base = base, .f = f, .ahead = a };
+         f.runner.prof = wrap.timer();
+         defer f.runner.prof = base;
+-        return longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
++        try longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
++        st.prefetched_next = a.at + a.n < a.ids.len;
++        return;
+     };
+     try longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
+-    if (pending) |a| a.run(f);
++    if (pending) |a| {
++        a.run(f);
++        st.prefetched_next = a.at + a.n < a.ids.len;
++    }
+ }
+ 
+ /// Pool pages agreed before any device table upload or model launch, on the same stream as the program.

@@ -2,7 +2,7 @@
 
 The recipe builds unmodified upstream [TensorFold](https://github.com/ashhart/TensorFold) at the exact commit in
 [`config/tensorfold.rev`](../config/tensorfold.rev) (`1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`, tree
-`9f06b3c28187aefcffb8bfda4d0052a2f976cd63` after patches `0001`–`0090`, including Wave 4B `0033`–`0035`, patch `0036`
+`307825bd9c65e63d2f614a0cebad84063803ea58` after patches `0001`–`0091`, including Wave 4B `0033`–`0035`, patch `0036`
 forwarding `-Dsm` into `dsv41_images.zig`, Wave 5A `0037`–`0038`, Wave 5D `0039`–`0045`, Wave 6A–6E `0046`–`0067`,
 clean-room Apache-2.0 Wave 7A–7C `0068`–`0075` (routed-MoE `x3gm_fp8` BF16 down/combine, fused `1x128` gateup E4M3
 quant, pipelined decode + opt-in `BM=128` `TF_DSV41_GM_FP8_V2`, opt-in bit-exact fused/row-sharded prefill mHC
@@ -13,11 +13,13 @@ expert-grouped grid, opt-in `TF_DSV41_X3LD_GU_SK`, SM-aware `dspark_emit.mainPro
 split-K / `min_tiles` `TF_DSV41_DENSE_NON_POW2_SK`/`TF_DSV41_DENSE_MIN_TILES`, opt-in native CUDA BF16 CSA2/SWA
 prefill attention `TF_DSV41_ATTN_PF_CUDA`, and `0083` Wave 8D `x3gm_fp8_*` spill fix replacing nested
 non-`__forceinline__` lambdas and tightening live registers with zero new env flags), and clean-room Apache-2.0
-Wave 9A–9C `0084`–`0090` (`x3gm_fp8` `kloop` `undef` `ae0` PHI elimination + `ClaimAhead`/`Loader` scalarization,
+Wave 9A–9C & 9.1 `0084`–`0091` (`x3gm_fp8` `kloop` `undef` `ae0` PHI elimination + `ClaimAhead`/`Loader` scalarization,
 Engram current-layer-first + deferred prefill read-ahead via `shardIndexAll` and `io_uring` full CQ drain + bounded
 2-slot staging-buffer recycling under `TF_DSV41_PREFETCH_AHEAD=1`, decode `x3ld` `nexp` clamp to `min(P, Et)`, `x3ld`
 `uids`/`members` `__ldcg` guard behind `u < cnt`, opt-in `M <= 8` `dense3` `WK=4` 4-CTA/SM kernels
-`TF_DSV41_DENSE3_MINB4`, and `router_gemv` fallback `select_row`/`prune_pass` register trims; historical notes below
+`TF_DSV41_DENSE3_MINB4`, bounded 8-thread Linux Engram LUT decode across dedup and non-dedup paths, and skipping
+redundant `issueEngramFirst` when `Ahead` already prefetched the next in-slice segment — dropping Wave 9's regressed
+`router_gemv` fallback trims; historical notes below
 describe the earlier `f212eeabd` pin), fetched from
 [`config/tensorfold.repo`](../config/tensorfold.repo), and applies this recipe's patch series over it:
 [`patches/`](../patches/) `0001` to the number in [`config/tensorfold.patches`](../config/tensorfold.patches), in
