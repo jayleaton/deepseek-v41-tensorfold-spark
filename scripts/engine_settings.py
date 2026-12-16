@@ -38,6 +38,7 @@ CALLER_EXPECTED = frozenset({"TF_EXPERIMENTAL", "NCCL_CUMEM_ENABLE", "NCCL_CUMEM
 LAUNCHER_OWNED = frozenset({
     "TF_TP_WORLD", "TF_TP_RANK", "TF_TP_DEVICE", "TF_TP_MASTER", "TF_TP_PORT", "TF_COMM_BACKEND",
     "TF_DSV41_ASSETS", "TF_DSV41_ENGRAM_DIR", "TF_TP_KERNEL_IMAGE",
+    "TF_CUDA_HOST_WFE", "TF_DSV41_L2PF_PACE_GBPS", "TF_RANK_SECRET_FILE",
 })
 # The pair identity holds everything both ranks must agree on to start. The engine's
 # Config.digest (fabric/tp/config.zig) is only the minimum it checks after connecting;
@@ -45,26 +46,28 @@ LAUNCHER_OWNED = frozenset({
 # connects on master:link_port before any digest compare. So a setting is common unless the
 # engine source shows it is per-rank. `family` is a family's own agreement bytes (DeepSeek-V4.1:
 # TF_DSV41_IDX_SPLIT, cuda_model.zig), a forwarded setting the pair identity already shares.
-DIGEST_FIELDS = frozenset({"world", "backend", "mailbox_max_bytes", "roce_chunked_bytes", "failfast",
+DIGEST_FIELDS = frozenset({"world", "backend", "mailbox_max_bytes", "mailbox_ranks", "roce_chunked_bytes", "failfast",
                            "roce_wire", "roce_fallback", "graph_cache", "graph_cache_env", "family",
-                           "roce_relay", "roce_relay_max_bytes"})
+                           "roce_relay", "roce_relay_max_bytes", "roce_bulk"})
 # Config fields Bootstrap.open reads (bootstrap.zig:34-53): world, rank and master/port are
 # launcher-owned (master and port are hashed as transport); link_port is TF_TP_PLAN_PORT;
-# connect_timeout_ns is this rank's own deadline (bootstrap.zig:26-30).
-BOOTSTRAP_FIELDS = frozenset({"world", "rank", "master", "link_port", "connect_timeout_ns"})
+# listen is rank 0's local bind address; connect_timeout_ns is this rank's own deadline (bootstrap.zig:26-30).
+BOOTSTRAP_FIELDS = frozenset({"world", "rank", "master", "listen", "link_port", "connect_timeout_ns", "secret"})
 TRANSPORT_COMMON = frozenset({
-    # Config.digest inputs (world and backend are launcher-owned)
-    "TF_TP_MAILBOX_MAX_KB", "TF_TP_ROCE_CHUNKED_KB", "TF_TP_FAILFAST", "TF_TP_ROCE_WIRE",
-    "TF_TP_ROCE_FALLBACK", "TF_GRAPH_CACHE", "TF_TP_ROCE_RELAY", "TF_TP_ROCE_RELAY_MAX_KB",
-    # the bootstrap endpoint: both ranks meet on master:TF_TP_PLAN_PORT before the digest
+    # Config.digest / mailbox agreement inputs (world and backend are launcher-owned)
+    "TF_TP_MAILBOX_MAX_KB", "TF_TP_MAILBOX_LL_KB", "TF_TP_MAILBOX_CE_KB", "TF_TP_INBOX",
+    "TF_TP_ROCE_CHUNKED_KB", "TF_TP_FAILFAST", "TF_TP_ROCE_WIRE",
+    "TF_TP_ROCE_FALLBACK", "TF_GRAPH_CACHE", "TF_TP_ROCE_RELAY", "TF_TP_ROCE_RELAY_MAX_KB", "TF_TP_ROCE_BULK",
+    # the bootstrap endpoint: all ranks meet on master:TF_TP_PLAN_PORT before the digest
     "TF_TP_PLAN_PORT",
     # not proven per-rank: the HCA stripe count feeds the peer port exchange (roce_pick.zig),
     # the RoCE traffic class, the cuda/roce.zig protocol switches, test and other-family switches
     "TF_TP_ROCE_HCAS", "TF_TP_ROCE_TC", "TF_ROCE", "TF_ROCE_MAX_KB",
-    "TF_TP_ALLOW_HOST_ONLY", "TF_TP_LOCAL", "TF_TP_STATS", "TF_TP_TRACE",
+    "TF_TP_ALLOW_HOST_ONLY", "TF_TP_LOCAL", "TF_TP_STATS", "TF_TP_TRACE", "TF_TP_HOST_SYNC",
 })
 # Per-rank settings, forwarded but not hashed, each shown per-rank by the engine source.
 RANK_LOCAL = frozenset({
+    "TF_TP_LISTEN", "TF_TP_LINK",  # rank 0 bind address (config.zig:36); benchmark link label (config.zig:68)
     "TF_TP_ROCE_CPU", "TF_TP_PLAN_PIN",  # thread placement on this host (tp.zig:80-81, roce opts .cpu)
     "TF_TP_PLAN_LINK", "TF_TP_PLAN_SPIN_US",  # only the follower's poll spin (config.zig plan_spin_ns)
     "TF_TP_ROCE_FAST", "TF_TP_ROCE_POLLERS", "TF_TP_ROCE_STAGGER_NS",  # config.zig: roce_fast is local

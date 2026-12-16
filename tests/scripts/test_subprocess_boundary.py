@@ -33,6 +33,7 @@ ADAPTERS = {'safe_command', 'safe_capture', 'safe_filter', 'safe_shell', 'safe_m
 SOURCES = {
     'scripts/serve.sh': {'"$safe_dir/safe_shell.sh"', '"$CONFIG"'},
     'scripts/run-zig.sh': {'"$safe_dir/safe_shell.sh"', '"$config"'},
+    'scripts/run-zig-local.sh': {'"$safe_dir/safe_shell.sh"', '"$config"'},
     'scripts/guard-watch-zig.sh': {'"$safe_dir/safe_shell.sh"', '"$config"'},
     'scripts/build-native.sh': {'"$safe_dir/safe_shell.sh"'},
     'scripts/check-zig-image.sh': {'"$safe_dir/safe_shell.sh"'},

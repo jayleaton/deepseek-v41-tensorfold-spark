@@ -88,9 +88,39 @@ verified against the pinned repository; no full source download or production pa
 was performed for this migration. For another release, pin its own source/index
 and inspect its output rather than reusing this index or its shard numbers.
 
-Each rank keeps its half of the hash heads on local NVMe (about 47 GiB per layer,
-94 GiB per node). The packer writes `engram-l{1,14}-r{rank}of2.bin` from raw source
-bytes. `--check` verifies headers and sampled rows; it is not an exhaustive hash of
+Each rank keeps `24 / world` of the 24 hash heads on local NVMe (`~188.8 GiB` total across all
+ranks: `94.415 GiB` for layer 1 and `94.418 GiB` for layer 14 — **not** duplicated `world` times;
+e.g. `~94.4 GiB`/rank at `TP=2`, `~47.2 GiB`/rank at `TP=4`, `~23.6 GiB`/rank at `TP=8`). The packer
+writes `engram-l{1,14}-r{rank}of{world}.bin` from raw source bytes. Pass `--world X` (default `2`,
+any divisor of 24: `1, 2, 3, 4, 6, 8, 12, 24`) and `--all-ranks` (or `--rank <r>`).
+
+### Tight-disk sequential packing (single-host `TP=X`)
+
+On a single host, all ranks share `ENGRAM_DIR` (distinct `-r{rank}of{world}.bin` filenames). With
+the 2.25 bpw EXL3 pack (`154.58 GiB`) plus packed Engram (`~188.8 GiB`), steady-state storage is
+**`~343.4 GiB`** (excluding optional prepared weights). Downloading one raw Engram shard at a time
+(`~94.4 GiB` each), packing all ranks for that layer, and passing `--remove-source` keeps peak
+temporary overhead to **1 raw shard (`~94.4 GiB`)** instead of both (`~188.8 GiB`) — peak Engram
+usage is `~283.3 GiB` while packing layer 14 (layer 1 packed + layer 14 raw + layer 14 packed).
+A single `320 GiB` free volume cannot hold both `MODEL_DIR` and `ENGRAM_DIR` together (`~343.4 GiB`
+steady-state, `~437.8 GiB` peak if combined); place them on separate volumes (or keep only
+`ENGRAM_DIR`'s `~283.3 GiB` peak on that volume):
+
+```bash
+WORLD=2
+for LAYER in 1 14; do
+    for shard in $(python3 scripts/pack_engram.py --src "$SRC" --list --layer "$LAYER"); do
+        hf download "$SOURCE_REPO" "$shard" --revision "$SOURCE_REV" --local-dir "$SRC"
+    done
+    python3 scripts/pack_engram.py --src "$SRC" --config "$MODEL/config.json" \
+        --out "$ENGRAM_DIR" --world "$WORLD" --all-ranks --layer "$LAYER"
+    python3 scripts/pack_engram.py --src "$SRC" --config "$MODEL/config.json" \
+        --check "$ENGRAM_DIR" --world "$WORLD" --all-ranks --layer "$LAYER"
+    # Or add --remove-source to the pack command above to delete the raw shard immediately after packing.
+done
+```
+
+`--check` verifies headers and sampled rows; it is not an exhaustive hash of
 all source bytes. Synthetic tests cover both ranks and corruption detection. The
 historical measured runs used the MiaAI-Lab kit's equivalent format; they do not
 qualify a newly generated full checkpoint. Copy the rank-1 output to the worker's

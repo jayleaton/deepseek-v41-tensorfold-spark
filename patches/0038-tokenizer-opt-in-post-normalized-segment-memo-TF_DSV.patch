@@ -1,0 +1,488 @@
+From c38ebb23d3f2552ef13758fbea9c6fb395913843 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:43:17 +0700
+Subject: [PATCH 38/45] tokenizer: opt-in post-normalized segment memo
+ (TF_DSV41_TOKEN_CACHE)
+
+Add opt-in TF_DSV41_TOKEN_CACHE=1 (default off, bit-exact) attaching a separate 64 MiB tokenizer.Memo (piece_memo) in HfText.load that caches pre_tokenizer + model.tokenize output on post-normalized segments between added tokens inside Tokenizer.encodeTextMasked.
+
+In DeepSeek-V4.1, chat role and formatting delimiters (<|System|>, <|User|>, <|Assistant|>, <think>, </think>, DSML, etc.) are normalized added tokens absent from model.vocab, so every masked chat turn triggers Tokenizer.encodeMaskedCounted's normalized_masked branch and bypasses the existing raw-gap memo (0% hit rate across the 3-4 renders per request and across multi-turn chats). Keeping piece_memo strictly separate from memo prevents cross-domain collision between pre-split raw gaps and post-split plain segments; Memo.append verifies exact (first, text) bytes, refuseAdded still runs on masked hits, only accepted encodes are inserted, and overrideSplit resets both memos via Memo.reset.
+
+Verified on the real DeepSeek-V4.1 tokenizer.json (29,799-token 20-turn masked chat, ReleaseFast): plain_memo_hits=0 -> piece_memo_hits=62, 24.794 ms -> 0.384 ms (64.6x), bit-exact cold and warm. Added unit coverage in piece_memo_test.zig and hf_text_token_cache_test.zig.
+
+Source/license inspiration: unpopulist/TensorPop-2xDGX-Sparks-DS4.1-Flash-1017 @ 7cb8670288da2b36c192c4b6efcbf201c2e65170 (Apache-2.0, post-split PieceCache idea); implemented by reusing TensorFold's existing core/tokenizer/memo.zig.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/src/core/tokenizer/memo.zig               |   9 +
+ zig/src/core/tokenizer/piece_memo_test.zig    | 222 ++++++++++++++++++
+ zig/src/core/tokenizer/tokenizer.zig          |  20 +-
+ zig/src/core/tokenizer/tokenizer_test.zig     |   1 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ zig/src/server/hf_text.zig                    |   8 +
+ zig/src/server/hf_text_token_cache_test.zig   |  54 +++++
+ 10 files changed, 311 insertions(+), 8 deletions(-)
+ create mode 100644 zig/src/core/tokenizer/piece_memo_test.zig
+ create mode 100644 zig/src/server/hf_text_token_cache_test.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index cfe72d3071..f2abd3ad09 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -595,6 +595,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_STREAM_RB` | tool, test | other |
+ | `TF_DSV41_SYNC_EACH` | tool, test | other |
+ | `TF_DSV41_TAIL_JOIN` | tool, test | other |
++| `TF_DSV41_TOKEN_CACHE` | release, tool, test | other |
+ | `TF_DSV41_TOOL_GRAMMAR` | release, tool, test | other |
+ | `TF_DSV41_TRACE_TOKENS` | tool, test | writes-content |
+ | `TF_DSV41_TREE` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 893d4531dd..9290a734b8 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -681,6 +681,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_DENSE` | off or 0 or no or false or fused (case-insensitive) |
+ | `TF_DSV41_PF_DENSE_FP8` | 0 or 1 |
+ | `TF_DSV41_GM_FP8` | 0 or 1 |
++| `TF_DSV41_TOKEN_CACHE` | 0 or 1 (1 enables a 64 MiB LRU cache of post-normalized tokenizer segments between added tokens; default 0) |
+ | `TF_DSV41_GM_V2` | 0 or 1 or split |
+ | `TF_DSV41_PF_DENSE_CFG` | configuration id 0-7, optionally followed by group 1-1024 (default 8) |
+ | `TF_DSV41_PF_OVERLAP` | a whole count 0..8 (default 0) |
+diff --git a/zig/src/core/tokenizer/memo.zig b/zig/src/core/tokenizer/memo.zig
+index 7d499f98bc..52d207e4f0 100644
+--- a/zig/src/core/tokenizer/memo.zig
++++ b/zig/src/core/tokenizer/memo.zig
+@@ -39,6 +39,15 @@ pub const Memo = struct {
+         m.gpa.destroy(m);
+     }
+ 
++    /// Replaces a populated memo slot with an empty memo of the same allocator and cap (or null on OOM).
++    pub fn reset(slot: *?*Memo) void {
++        const m = slot.* orelse return;
++        const gpa = m.gpa;
++        const cap = m.cap;
++        m.destroy();
++        slot.* = create(gpa, cap) catch null;
++    }
++
+     /// Appends `text`'s kept ids to `ids` and returns true, or returns false when none are kept.
+     pub fn append(m: *Memo, text: []const u8, first: bool, a: Allocator, ids: *std.ArrayList(u32)) !bool {
+         m.lock();
+diff --git a/zig/src/core/tokenizer/piece_memo_test.zig b/zig/src/core/tokenizer/piece_memo_test.zig
+new file mode 100644
+index 0000000000..e337486ee0
+--- /dev/null
++++ b/zig/src/core/tokenizer/piece_memo_test.zig
+@@ -0,0 +1,222 @@
++//! Unit tests for Tokenizer.piece_memo (opt-in post-normalized segment cache, TF_DSV41_TOKEN_CACHE).
++const std = @import("std");
++const t = std.testing;
++const tok = @import("tokenizer.zig");
++const Memo = tok.Memo;
++
++fn makeBody(a: std.mem.Allocator, seed: u8, len: usize) ![]u8 {
++    const buf = try a.alloc(u8, len);
++    const alpha = "abcd aabb ccdd ";
++    for (buf, 0..) |*ch, i| ch.* = alpha[(i + seed) % alpha.len];
++    return buf;
++}
++
++test "piece_memo: hits on masked DeepSeek-style normalized turns where raw memo misses, and stays bit-exact" {
++    const a = t.allocator;
++    const json =
++        \\{"added_tokens":[
++        \\  {"id":100,"content":"<BOS>","special":true,"normalized":false},
++        \\  {"id":101,"content":"<EOS>","special":true,"normalized":false},
++        \\  {"id":102,"content":"<USER>","special":false,"normalized":true},
++        \\  {"id":103,"content":"<ASST>","special":false,"normalized":true},
++        \\  {"id":104,"content":"<THINK>","special":false,"normalized":true}
++        \\],
++        \\"normalizer":{"type":"Sequence","normalizers":[]},
++        \\"pre_tokenizer":{"type":"Sequence","pretokenizers":[
++        \\  {"type":"Split","pattern":{"Regex":" ?\\S+|\\s+"},"behavior":"Isolated","invert":false},
++        \\  {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}
++        \\]},
++        \\"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,"ignore_merges":false,
++        \\  "vocab":{"a":0,"b":1,"c":2,"d":3,"Ġ":4,"<":5,"U":6,"S":7,"E":8,"R":9,">":10,"ab":11,"Ġa":12,"Ġab":13,"cd":14,"Ġc":15,"Ġcd":16},
++        \\  "merges":["Ġ a","a b","Ġa b","c d","Ġ c","Ġc d"]}}
++    ;
++    var cached = try tok.parse(a, json);
++    defer cached.deinit();
++    cached.memo = try Memo.create(a, 1 << 20);
++    cached.piece_memo = try Memo.create(a, 1 << 20);
++    var fresh = try tok.parse(a, json);
++    defer fresh.deinit();
++
++    const user1 = try makeBody(a, 0, 128);
++    defer a.free(user1);
++    const asst1 = try makeBody(a, 3, 128);
++    defer a.free(asst1);
++    const user2 = try makeBody(a, 5, 128);
++    defer a.free(user2);
++
++    const p1 = try std.fmt.allocPrint(a, "<BOS><USER>{s}<ASST>{s}<EOS><USER>{s}<ASST><THINK>", .{ user1, asst1, user2 });
++    defer a.free(p1);
++    const s1 = [_]tok.Span{
++        .{ 11, 11 + user1.len },
++        .{ 11 + user1.len + 6, 11 + user1.len + 6 + asst1.len },
++        .{ 11 + user1.len + 6 + asst1.len + 11, 11 + user1.len + 6 + asst1.len + 11 + user2.len },
++    };
++
++    const ref1 = try fresh.encodeMasked(a, p1, &s1);
++    defer a.free(ref1);
++    const got1 = try cached.encodeMasked(a, p1, &s1);
++    defer a.free(got1);
++    try t.expectEqualSlices(u32, ref1, got1);
++    try t.expectEqual(@as(u64, 0), cached.memo.?.hits);
++    try t.expectEqual(@as(u64, 0), cached.piece_memo.?.hits);
++
++    // Mutating turn-3 suffix hits user1 and asst1, misses user2 (no stale leakage); raw memo stays 0.
++    const user2_edit = try a.dupe(u8, user2);
++    defer a.free(user2_edit);
++    user2_edit[user2_edit.len - 1] = if (user2_edit[user2_edit.len - 1] == 'a') 'b' else 'a';
++    const p2 = try std.fmt.allocPrint(a, "<BOS><USER>{s}<ASST>{s}<EOS><USER>{s}<ASST>", .{ user1, asst1, user2_edit });
++    defer a.free(p2);
++    const ref2 = try fresh.encodeMasked(a, p2, &s1);
++    defer a.free(ref2);
++    const got2 = try cached.encodeMasked(a, p2, &s1);
++    defer a.free(got2);
++    try t.expectEqualSlices(u32, ref2, got2);
++    const cmp_len = @min(ref1.len, got2.len);
++    try t.expect(!std.mem.eql(u32, ref1[0..cmp_len], got2[0..cmp_len]));
++    try t.expectEqual(@as(u64, 0), cached.memo.?.hits);
++    try t.expectEqual(@as(u64, 2), cached.piece_memo.?.hits);
++
++    // Mutating 1 byte in turn 1 misses turn 1 while asst1 and user2_edit remain hits.
++    const user1_edit = try a.dupe(u8, user1);
++    defer a.free(user1_edit);
++    user1_edit[40] = if (user1_edit[40] == 'a') 'd' else 'a';
++    const p3 = try std.fmt.allocPrint(a, "<BOS><USER>{s}<ASST>{s}<EOS><USER>{s}<ASST>", .{ user1_edit, asst1, user2_edit });
++    defer a.free(p3);
++    const ref3 = try fresh.encodeMasked(a, p3, &s1);
++    defer a.free(ref3);
++    const got3 = try cached.encodeMasked(a, p3, &s1);
++    defer a.free(got3);
++    try t.expectEqualSlices(u32, ref3, got3);
++    try t.expectEqual(@as(u64, 4), cached.piece_memo.?.hits);
++
++    // Short (< min_bytes) segment is never inserted into piece_memo.
++    const short_p = "<BOS><USER>ab cd<ASST>";
++    const before_count = cached.piece_memo.?.map.count();
++    for (0..2) |_| {
++        const ids = try cached.encodeMasked(a, short_p, &.{.{ 11, 16 }});
++        a.free(ids);
++    }
++    try t.expectEqual(before_count, cached.piece_memo.?.map.count());
++}
++
++test "piece_memo: mask isolation from raw memo, literal added token in request span, and refuseAdded on hit" {
++    const a = t.allocator;
++    const json =
++        \\{"added_tokens":[{"content":"<S>","special":true,"normalized":true}],
++        \\"model":{"type":"WordLevel","unk_token":"?","vocab":{"?":0,"a":1,"b":2,"<S>":3}}}
++    ;
++    var cached = try tok.parse(a, json);
++    defer cached.deinit();
++    cached.memo = try Memo.create(a, 1 << 20);
++    cached.piece_memo = try Memo.create(a, 1 << 20);
++    const special = cached.specialTokenId("<S>").?;
++
++    // Unmasked encode caches the full string in `memo`; masked encode must NOT hit it or emit <S>.
++    const src = try a.alloc(u8, 256);
++    defer a.free(src);
++    @memset(src, 'a');
++    @memcpy(src[100..103], "<S>");
++    const open = try cached.encode(a, src);
++    defer a.free(open);
++    try t.expect(std.mem.indexOfScalar(u32, open, special) != null);
++    const raw_hits = cached.memo.?.hits;
++    const masked1 = try cached.encodeMasked(a, src, &.{.{ 100, 103 }});
++    defer a.free(masked1);
++    try t.expectEqual(raw_hits, cached.memo.?.hits);
++    try t.expect(std.mem.indexOfScalar(u32, masked1, special) == null);
++    try t.expectEqual(@as(u64, 0), cached.piece_memo.?.hits);
++
++    // Second masked encode of the same literal <S> segment hits piece_memo and keeps <S> suppressed.
++    const masked2 = try cached.encodeMasked(a, src, &.{.{ 100, 103 }});
++    defer a.free(masked2);
++    try t.expectEqualSlices(u32, masked1, masked2);
++    try t.expectEqual(@as(u64, 1), cached.piece_memo.?.hits);
++
++    // Cached entry aliasing an added-token id is still refused under encodeMasked.
++    const alias_text = try a.alloc(u8, 96);
++    defer a.free(alias_text);
++    @memset(alias_text, 'a');
++    const alias_json = try std.fmt.allocPrint(a,
++        \\{{"added_tokens":[{{"content":"<S>","special":true,"normalized":true}}],
++        \\"model":{{"type":"WordLevel","unk_token":"?","vocab":{{"?":0,"<S>":1,"{s}":1}}}}}}
++    , .{alias_text});
++    defer a.free(alias_json);
++    var alias_tok = try tok.parse(a, alias_json);
++    defer alias_tok.deinit();
++    alias_tok.piece_memo = try Memo.create(a, 1 << 20);
++    // Unmasked encode caches alias_text at first=false; masked encode must hit piece_memo and still refuse id 1.
++    const wrapped = try std.fmt.allocPrint(a, "<S>{s}", .{alias_text});
++    defer a.free(wrapped);
++    const open_wrapped = try alias_tok.encode(a, wrapped);
++    defer a.free(open_wrapped);
++    try t.expectEqualSlices(u32, &.{ 1, 1 }, open_wrapped);
++    try t.expectError(error.UnsafeAddedTokenMask, alias_tok.encodeMasked(a, wrapped, &.{.{ 3, 3 + alias_text.len }}));
++    try t.expectEqual(@as(u64, 1), alias_tok.piece_memo.?.hits);
++}
++
++test "piece_memo: honors first flag, invalidates on overrideSplit, and bounds LRU capacity" {
++    const a = t.allocator;
++    // Metaspace prepend_scheme=first depends on `seg.start < zero`.
++    const meta_json =
++        \\{"added_tokens":[{"id":4,"content":"<E>","special":true,"normalized":false}],
++        \\"pre_tokenizer":{"type":"Metaspace","replacement":"▁","prepend_scheme":"first"},
++        \\"model":{"type":"BPE","vocab":{"▁":0,"a":1,"b":2," ":3},"merges":[]}}
++    ;
++    var mt = try tok.parse(a, meta_json);
++    defer mt.deinit();
++    mt.piece_memo = try Memo.create(a, 1 << 20);
++    const seg = try a.alloc(u8, 80);
++    defer a.free(seg);
++    @memset(seg, 'a');
++    const first_ids = try mt.encode(a, seg);
++    defer a.free(first_ids);
++    const later = try std.fmt.allocPrint(a, "<E>{s}", .{seg});
++    defer a.free(later);
++    const later_ids = try mt.encode(a, later);
++    defer a.free(later_ids);
++    try t.expectEqual(@as(u32, 0), first_ids[0]); // leading ▁ prepended when first=true
++    try t.expectEqual(@as(u32, 1), later_ids[1]); // no ▁ when after <E> (first=false)
++    try t.expectEqual(@as(u64, 0), mt.piece_memo.?.hits);
++
++    // overrideSplit resets piece_memo so old-split ids are never served.
++    const split_json =
++        \\{"added_tokens":[{"id":9,"content":"<N>","special":false,"normalized":true}],
++        \\"pre_tokenizer":{"type":"Sequence","pretokenizers":[
++        \\  {"type":"Split","pattern":{"Regex":"a+|b+"},"behavior":"Isolated","invert":false}
++        \\]},
++        \\"model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2},"merges":["a b"]}}
++    ;
++    var st = try tok.parse(a, split_json);
++    defer st.deinit();
++    st.piece_memo = try Memo.create(a, 1 << 20);
++    const ab = try a.alloc(u8, 80);
++    defer a.free(ab);
++    for (ab, 0..) |*ch, i| ch.* = if (i % 2 == 0) 'a' else 'b';
++    const in_s = try std.fmt.allocPrint(a, "<N>{s}", .{ab});
++    defer a.free(in_s);
++    const before = try st.encodeMasked(a, in_s, &.{.{ 3, 83 }});
++    defer a.free(before);
++    try t.expectEqual(@as(usize, 81), before.len); // 9 + 80 unmerged a/b
++    try st.overrideSplit("[ab]+");
++    try t.expectEqual(@as(u64, 0), st.piece_memo.?.hits);
++    try t.expectEqual(@as(usize, 0), st.piece_memo.?.map.count());
++    const after = try st.encodeMasked(a, in_s, &.{.{ 3, 83 }});
++    defer a.free(after);
++    try t.expectEqual(@as(usize, 41), after.len); // 9 + 40 merged "ab"
++
++    // LRU cap bounds held bytes.
++    const small_cap = @import("memo.zig").overhead + 80 + 40 * @sizeOf(u32);
++    st.piece_memo.?.destroy();
++    st.piece_memo = try Memo.create(a, small_cap);
++    for (0..8) |k| {
++        const row = try a.alloc(u8, 80);
++        defer a.free(row);
++        @memset(row, 'a');
++        row[k] = 'b';
++        const w = try std.fmt.allocPrint(a, "<N>{s}", .{row});
++        defer a.free(w);
++        const ids = try st.encodeMasked(a, w, &.{.{ 3, 83 }});
++        a.free(ids);
++        try t.expect(st.piece_memo.?.held <= small_cap);
++    }
++}
+diff --git a/zig/src/core/tokenizer/tokenizer.zig b/zig/src/core/tokenizer/tokenizer.zig
+index 2ad371a67b..2605404d5c 100644
+--- a/zig/src/core/tokenizer/tokenizer.zig
++++ b/zig/src/core/tokenizer/tokenizer.zig
+@@ -105,12 +105,14 @@ pub const Tokenizer = struct {
+     normalized_masked: Trie = .{},
+     specials: std.StringHashMapUnmanaged(void) = .empty,
+     memo: ?*Memo = null, // long segments' ids kept between encodes (null: each encode tokenizes everything)
++    piece_memo: ?*Memo = null, // opt-in post-normalized segments' ids (separate from `memo` so masks never collide)
+     fast: ?fast_bpe.FastPath = null,
+ 
+     pub fn deinit(t: *Tokenizer) void {
+         t.vocab.deinit();
+         t.id_to_token.deinit();
+         if (t.memo) |m| m.destroy();
++        if (t.piece_memo) |m| m.destroy();
+         if (t.arena) |arena| {
+             arena.deinit();
+             t.allocator.destroy(arena);
+@@ -125,12 +127,8 @@ pub const Tokenizer = struct {
+         split.pattern = .{ .regex = try regex.Regex.compile(t.arena.?.allocator(), pattern) };
+         split.fast_split = fast_split.detect(pattern);
+         t.fast = fast_bpe.detect(&t.model, &t.vocab, t.normalizer, t.pre_tokenizer);
+-        if (t.memo) |m| {
+-            const gpa = m.gpa;
+-            const cap = m.cap;
+-            m.destroy();
+-            t.memo = Memo.create(gpa, cap) catch null; // without a memo every encode tokenizes, which is only slower
+-        }
++        Memo.reset(&t.memo);
++        Memo.reset(&t.piece_memo);
+     }
+ 
+     /// Id of a token written out whole, such as a chat template's special token.
+@@ -294,14 +292,22 @@ pub const Tokenizer = struct {
+                 continue;
+             }
+             if (seg.end == seg.start) continue;
++            const plain = normalized[seg.start..seg.end];
++            const seg_first = seg.start < zero;
++            const seg_from = ids.items.len;
++            if (t.piece_memo) |pm| if (plain.len >= @import("memo.zig").min_bytes and try pm.append(plain, seg_first, ctx.a, ids)) {
++                if (spans.len > 0) try t.refuseAdded(ids.items[seg_from..]);
++                continue;
++            };
+             var pieces: std.ArrayList(steps.Piece) = .empty;
+-            try pieces.append(ctx.a, .{ .text = normalized[seg.start..seg.end], .first = seg.start < zero });
++            try pieces.append(ctx.a, .{ .text = plain, .first = seg_first });
+             if (t.pre_tokenizer) |*p| try p.apply(ctx, &pieces);
+             for (pieces.items) |piece| {
+                 const from = ids.items.len;
+                 try t.model.tokenize(ctx, &t.vocab, piece.text, ids);
+                 if (spans.len > 0) try t.refuseAdded(ids.items[from..]);
+             }
++            if (t.piece_memo) |pm| if (plain.len >= @import("memo.zig").min_bytes) pm.put(plain, seg_first, ids.items[seg_from..]);
+         }
+     }
+ 
+diff --git a/zig/src/core/tokenizer/tokenizer_test.zig b/zig/src/core/tokenizer/tokenizer_test.zig
+index 3a0260a196..7fa66c2507 100644
+--- a/zig/src/core/tokenizer/tokenizer_test.zig
++++ b/zig/src/core/tokenizer/tokenizer_test.zig
+@@ -347,6 +347,7 @@ test "raw token bytes conservatively refuse context-sensitive decoder kinds" {
+ 
+ test {
+     _ = @import("memo.zig");
++    _ = @import("piece_memo_test.zig");
+ }
+ 
+ test {
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index a350456891..379a1f8212 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 105, 55, 34, 54 }, counts);
++    try t.expectEqual([4]usize{ 106, 55, 34, 54 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 0998447824..37f7ecd315 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -62,6 +62,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_FLOAT_LINEAR", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ROUTER_GROUP_ROT", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SCHEMA_PROMPT", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_TOKEN_CACHE", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_TOOL_GRAMMAR", .scope = .dsv41, .kind = .flag, .trim = " ", .alias_of = "TENSORFOLD_TOOL_GRAMMAR", .forms = "0 or 1 (ignored while TENSORFOLD_TOOL_GRAMMAR is set)" },
+     .{ .name = "TF_DSV41_PIECE_RUNS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_REPLAY_RUNS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+diff --git a/zig/src/server/hf_text.zig b/zig/src/server/hf_text.zig
+index 7306d5c396..75b182e1ae 100644
+--- a/zig/src/server/hf_text.zig
++++ b/zig/src/server/hf_text.zig
+@@ -28,6 +28,11 @@ pub fn schemaPrompt(value: ?[]const u8) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_SCHEMA_PROMPT", value, true);
+ }
+ 
++/// ``TF_DSV41_TOKEN_CACHE``: 0 (default) or 1; caches post-normalized segments between added tokens (64 MiB LRU).
++pub fn tokenCache(value: ?[]const u8) !bool {
++    return @import("sys").environment.value(bool, "TF_DSV41_TOKEN_CACHE", value, false);
++}
++
+ /// Shared model/generation EOS plus the tokenizer's declared chat end, the tokens a reply stops on.
+ pub fn eosIdsFor(a: Allocator, tok: *const tokenizer.Tokenizer, model: std.json.Value, generation: std.json.Value, config: std.json.Value, vocab: usize) ![]const u32 {
+     const bound = try tokenizer.eos.vocabulary(model, vocab);
+@@ -96,6 +101,8 @@ pub const HfText = struct {
+         errdefer t.tok.deinit();
+         // each request renders its chat up to three times, and a chat's earlier messages come back every turn
+         t.tok.memo = try tokenizer.Memo.create(std.heap.smp_allocator, 64 << 20);
++        if (try tokenCache(@import("sys").environment.rawText("TF_DSV41_TOKEN_CACHE")))
++            t.tok.piece_memo = try tokenizer.Memo.create(std.heap.smp_allocator, 64 << 20);
+         const config = readJson(io, a, dir, "tokenizer_config.json");
+         // a Clef checkpoint's tokenizer splits words with the regex this field publishes, not tokenizer.json's
+         const clef = if (std.fs.path.join(a, &.{ dir, "joint_head_config.json" })) |head| if (std.Io.Dir.cwd().access(io, head, .{})) |_| true else |_| false else |_| false;
+@@ -575,6 +582,7 @@ test {
+     _ = @import("hf_hidden_tools_test.zig");
+     _ = @import("hf_eos_test.zig");
+     _ = @import("hf_text_regex_test.zig");
++    _ = @import("hf_text_token_cache_test.zig");
+     _ = @import("dory_chat_test.zig");
+     _ = @import("deepseek_chat_test.zig");
+ }
+diff --git a/zig/src/server/hf_text_token_cache_test.zig b/zig/src/server/hf_text_token_cache_test.zig
+new file mode 100644
+index 0000000000..0eac8eb9a3
+--- /dev/null
++++ b/zig/src/server/hf_text_token_cache_test.zig
+@@ -0,0 +1,54 @@
++//! HfText TF_DSV41_TOKEN_CACHE gating: default off, opt-in 1 creates piece_memo, invalid refused.
++const std = @import("std");
++const t = std.testing;
++const hf_text = @import("hf_text.zig");
++const env = @import("sys").env;
++
++fn setEnv(value: ?[:0]const u8) !void {
++    const rc = if (value) |v| env.setenv("TF_DSV41_TOKEN_CACHE", v, 1) else env.unsetenv("TF_DSV41_TOKEN_CACHE");
++    try t.expectEqual(@as(c_int, 0), rc);
++}
++
++test "DeepSeek chat: TF_DSV41_TOKEN_CACHE is opt-in (default off) and wires piece_memo on HfText.load" {
++    const gpa = t.allocator;
++    const io = t.io;
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const saved = if (@import("sys").environment.rawText("TF_DSV41_TOKEN_CACHE")) |v| try gpa.dupeSentinel(u8, v, 0) else null;
++    defer {
++        if (saved) |v| {
++            _ = env.setenv("TF_DSV41_TOKEN_CACHE", v, 1);
++            gpa.free(v);
++        } else _ = env.unsetenv("TF_DSV41_TOKEN_CACHE");
++    }
++
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data =
++        \\{"model":{"type":"BPE","vocab":{"H":0},"merges":[]},"added_tokens":[]}
++    });
++    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
++    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
++    var problem: []const u8 = "";
++
++    for ([_]?[:0]const u8{ null, "0", " \t " }) |raw| {
++        try setEnv(raw);
++        const hf = try hf_text.HfText.load(gpa, io, dir, null, a, &problem);
++        defer hf.deinit();
++        try t.expect(hf.tok.memo != null);
++        try t.expect(hf.tok.piece_memo == null);
++    }
++
++    try setEnv("1");
++    {
++        const hf = try hf_text.HfText.load(gpa, io, dir, null, a, &problem);
++        defer hf.deinit();
++        try t.expect(hf.tok.memo != null);
++        try t.expect(hf.tok.piece_memo != null);
++        try t.expectEqual(@as(usize, 64 << 20), hf.tok.piece_memo.?.cap);
++    }
++
++    try setEnv("2");
++    try t.expectError(error.InvalidEnvironment, hf_text.HfText.load(gpa, io, dir, null, a, &problem));
++}

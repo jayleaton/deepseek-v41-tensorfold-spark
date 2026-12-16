@@ -1,7 +1,10 @@
 # Native TensorFold engine
 
 The recipe builds unmodified upstream [TensorFold](https://github.com/ashhart/TensorFold) at the exact commit in
-[`config/tensorfold.rev`](../config/tensorfold.rev) (`f212eeabd`, on upstream `main`), fetched from
+[`config/tensorfold.rev`](../config/tensorfold.rev) (`1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`, tree
+`4630b4a1c6937fcabc98f9964b1aa2b257fc1d49` after patches `0001`–`0045`, including Wave 4B `0033`–`0035`, patch `0036`
+forwarding `-Dsm` into `dsv41_images.zig`, Wave 5A `0037`–`0038`, and Wave 5D `0039`–`0045`; historical notes below
+describe the earlier `f212eeabd` pin), fetched from
 [`config/tensorfold.repo`](../config/tensorfold.repo), and applies this recipe's patch series over it:
 [`patches/`](../patches/) `0001` to the number in [`config/tensorfold.patches`](../config/tensorfold.patches), in
 order, with `git am`. The result must be the engine tree in [`config/tensorfold.tree`](../config/tensorfold.tree), or

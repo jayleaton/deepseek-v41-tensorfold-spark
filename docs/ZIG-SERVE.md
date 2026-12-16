@@ -1,4 +1,4 @@
-# Native CUDA serving on two DGX Sparks
+# Native CUDA serving (DGX Spark and RTX TP=X)
 
 This branch wires upstream TensorFold's `dsv41-serve` build target. Read [ENGINE](ENGINE.md) before use: the current
 pin includes flash17 `dsq-1` admission but is not device/pack qualified. Historical rates and profiles describe
@@ -33,9 +33,26 @@ content and runtime config, an `org.tensorfold.revision` label matching `config/
 hashes the image's ordered layer digests, platform and runtime config (`Env`, `Entrypoint`, `Cmd`, `Shell`, `User`,
 `WorkingDir`, `StopSignal`, `Volumes`, `ExposedPorts`, `Healthcheck`, `Labels`), so an image that differs only by a
 baked-in `ENV` or entrypoint is refused; only the digest is printed. The image ID is not compared: Docker's containerd image store reports the manifest digest and
-overlay2 the config digest, so one loaded image has two IDs on a mixed pair. Build on ARM64 with Docker/NVIDIA build tools.
-`--build-arg ZIG_URL=<compiler-url>` selects an exact compiler archive if the default URL is unavailable.
-The runtime retains the library/NEEDED-chain and mlx5-provider check; that check must also pass on a loaded image.
+overlay2 the config digest, so one loaded image has two IDs on a mixed pair. Build on the target architecture (`aarch64` or `x86_64`) with Docker/NVIDIA build tools.
+`ARCH` / `ZIG_TARGET` / `ZIG_CPU` are auto-derived from `TARGETARCH` / `uname -m` (`aarch64-linux-gnu`
+with `baseline+sha2+aes` on ARM64; `x86_64-linux-gnu` with `baseline` on x86_64; override with
+`--build-arg ZIG_CPU=x86_64_v3` if desired).
+`--build-arg CUDA_SM=<80|89|90|120|121>` (or env `CUDA_SM=...`, default `121` for DGX Spark) sets
+the target SM for both `tp_mailbox.fatbin` and `-Dsm=...` (DeepSeek-V4.1's native CUDA kernels
+require `sm >= 90` — `90`, `120`, `121`; `sm_80`/`sm_89` are refused at runtime with
+`DeepSeekRequiresSm90`, and `release_fp8` checkpoints require `sm_121a`).
+`--build-arg ZIG_URL=<compiler-url>` (and optional `ZIG_SHA256=<hex>`) selects an exact compiler
+archive if the default pinned `0.17.0` URL is unavailable.
+The runtime verifies `libcublas.so.13.6.0.2` and `libcublasLt.so.13.6.0.2` against pinned
+per-architecture SHA-256 digests (`aarch64` and `x86_64`), plus the full NEEDED-chain and
+userspace `mlx5` provider check; that check must also pass on a loaded image.
+
+```bash
+# Example: build on x86_64 for RTX PRO 6000 Blackwell (sm_120)
+CUDA_SM=120 scripts/build-native.sh -t tensorfold-dsv41:sm120
+# (equivalently: scripts/build-native.sh --build-arg CUDA_SM=120 -t tensorfold-dsv41:sm120)
+scripts/check-zig-image.sh tensorfold-dsv41:sm120
+```
 
 ## Configure
 
@@ -93,8 +110,10 @@ test "$(zig version)" = "$(cat "$TENSORFOLD_SOURCE/.zig-version")"   # 0.17.0 at
     --config "$MODEL_DIR/config.json" --output "$ASSETS_DIR/engram-token-map.bin")
 (cd engine/zig && python tools/zig/triton_fill.py sigs --py "$PY_SOURCE" --out "$ASSETS_DIR/sigs.json")
 scripts/run-zig.sh 0 --check-aot   # writes STATE_DIR/aot-needs-r0.json; reports the variants still missing
+# rope.bin and engram-token-map.bin are CPU-generated (no --arch flag; generate rope.bin on the serving host's CPU).
+# Triton AOT cubins are SM-specific: set CUDA_SM (default 121) and keep a separate ASSETS_DIR per SM (e.g. assets-sm120).
 (cd engine/zig && python tools/zig/triton_fill.py compile --py "$PY_SOURCE" --needs "$STATE_DIR/aot-needs-r0.json" \
-  --options tools/zig/dsv41_triton_options.json --arch 121 --have "$ASSETS_DIR/aot" --out "$ASSETS_DIR/aot")
+  --options tools/zig/dsv41_triton_options.json --arch "${CUDA_SM:-121}" --have "$ASSETS_DIR/aot" --out "$ASSETS_DIR/aot")
 PYTHONPATH="$PY_SOURCE" python engine/zig/tools/zig/dsv41_rope_tables.py --config "$MODEL_DIR/config.json" \
   --out "$ASSETS_DIR/rope.bin"   # rows: TF_DSV41_CONTEXT + 2048
 ```
@@ -174,6 +193,51 @@ docker stop -t 80 tensorfold-zig-r0
 Observe rank 1 exiting on its node. A custom `CONTAINER_PREFIX` changes both names consistently. Native health,
 wire semantics and fail-fast behavior belong to the selected engine; no retired Python stall watchdog is implied.
 See [OPERATIONS](OPERATIONS.md) for supervisor and optional guard behavior.
+
+## Single-host and multi-host RTX `TP=X`
+
+Copy `config/prod-zig-rtx-pro6000-tp2.env.example` to ignored `config/prod-zig.env` for single-host
+RTX deployments without InfiniBand (default example: 2x RTX PRO 6000 Blackwell `sm_120`, `x86_64`,
+`TP=2`, PCIe, `1M` context, `TF_COMM_BACKEND=mailbox` over pinned host `/dev/shm` via `--ipc=host`
+with `TF_TP_INBOX=host`, or `TF_COMM_BACKEND=nccl`).
+
+- **GPU subset selection:** set `GPU_DEVICES=0,1` (or `CUDA_VISIBLE_DEVICES`; default `all`) to
+  pass `--gpus '"device=0,1"'` and leave busy GPUs untouched. Inside Docker the selected subset is
+  numbered `0..N-1`; `scripts/run-zig-local.sh` binds rank `r` to logical `TF_TP_DEVICE=r`.
+- **Optional InfiniBand:** `scripts/run-zig.sh` passes `--device /dev/infiniband` and requires
+  `NCCL_IB_HCA` / `NCCL_SOCKET_IFNAME` only when `TF_COMM_BACKEND=roce`, and refuses `roce` cleanly
+  when `/dev/infiniband` is absent. For `nccl` and `mailbox`, `TF_TP_ROCE_*`, `TF_ROCE*`, and
+  `NCCL_IB_HCA` are not forwarded.
+- **GB10-only flags:** `TF_CUDA_HOST_WFE` is gated strictly on `aarch64` (never passed on `x86_64`).
+  `TF_DSV41_L2PF_PACE_GBPS=150` is omitted on non-GB10 / non-`sm_121` hosts, and the RTX example
+  sets `TF_DSV41_L2PF=0` (because the engine's `l2pf` emitter currently fixes 150 GB/s when enabled).
+- **Scaling `TP=X`:** set `TF_TP_WORLD` to `1`, `2`, `4`, or `8` (divisors of `heads=64`,
+  `o_groups=8`, and 24 Engram heads), pack Engram with `--world X`, and re-run `--check-aot`.
+  For `TP=4` or `TP=8`, use `TF_COMM_BACKEND=nccl` (the engine's `mailbox` defaults to
+  `mailbox_ranks=2` and falls back to NCCL above 2 ranks). For `TP=1`, set `TF_COMM_BACKEND=nccl`
+  and `TF_DSV41_KV_SPLIT=0`.
+- **SM-specific Triton AOT cubins:** on first run for a new SM (e.g. `CUDA_SM=120`), compile cubins
+  into a fresh `ASSETS_DIR` with `triton_fill.py compile --arch "${CUDA_SM:-121}"` (do not reuse
+  `sm_121` cubins on `sm_120`).
+
+```bash
+# Single-host TP=X lifecycle (shared CONFIG, MODEL_DIR, ENGRAM_DIR, ASSETS_DIR, STATE_DIR, CACHE_DIR)
+scripts/run-zig-local.sh --dry-run
+scripts/run-zig-local.sh --check-aot
+scripts/run-zig-local.sh --identity
+scripts/run-zig-local.sh              # foreground rank 0 + detached followers (stops followers on exit)
+scripts/run-zig-local.sh --detach     # all ranks detached
+scripts/run-zig-local.sh stop         # stops rank 0 first (graceful drain), then remaining ranks
+```
+
+For multi-host RTX rigs (Ethernet/RoCE), run `scripts/run-zig.sh <rank>` on each host with the
+rank-0 IP in `TF_TP_MASTER`, `TF_TP_LISTEN` set to rank 0's bind IP, `NCCL_SOCKET_IFNAME` set to
+the link interface, `TF_COMM_BACKEND=nccl` (or `roce` with `NCCL_IB_HCA` and `/dev/infiniband`),
+and `TF_RANK_SECRET_FILE` pointing to a shared owner-only mode-`0600` file outside the checkout and
+data directories (name it without credential labels such as `key`/`secret`, e.g. `rank-group`;
+`scripts/run-zig.sh` validates it and bind-mounts it read-only at `/run/tensorfold/rank-key` on
+every rank; required by `1ce28b9630` for non-loopback bootstrap, not needed for single-host
+loopback).
 
 ## Optional preflight
 

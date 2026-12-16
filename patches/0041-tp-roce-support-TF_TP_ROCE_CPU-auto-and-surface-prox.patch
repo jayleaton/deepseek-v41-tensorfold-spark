@@ -1,0 +1,373 @@
+From d4815155ea830afce1c5057aab43c7276af95ec4 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:29:01 +0700
+Subject: [PATCH 41/45] tp(roce): support TF_TP_ROCE_CPU=auto and surface proxy
+ pin errno
+
+Backported from upstream ashhart/TensorFold PR #8395 (open head commit 87b214fd8ee7249e7b6ad9dae5bb4ab4da07491e, Apache-2.0).
+
+Unifies TF_TP_ROCE_CPU and TF_TP_PLAN_PIN parsing via parsePin (auto, off, -1, or 0..4095), adds Config.resolvedRoceCpu() using planlink.bestCpu() while avoiding explicit plan_pin, sets s.plan.avoid only when RoCE actually initializes, and updates all roce_cpu callers including glm/cuda_roce_multi.zig (1-line type update).
+
+Adaptations for 0cc1eb8ce9: preserve pub fn proxyLoop in roce.zig and errdefer s.roce_bulk.deinit() in tp.zig; deduplicate roce.zig and roce_multi.zig pin() into planlink.pinProxy() (keeping roce_multi.zig under 600 lines), guard against cpu >= @sizeOf(cpu_set_t) * 8 to prevent out-of-bounds indexing for 1024..4095, and invoke sched_setaffinity directly so the exact Linux errno (e.g. INVAL, PERM) is logged in ReleaseFast instead of std.os.linux.sched_setaffinity's swallowed error.Unexpected.
+---
+ zig/src/fabric/tp/config.zig             | 87 ++++++++++++++++++++----
+ zig/src/fabric/tp/planlink.zig           | 46 +++++++++++++
+ zig/src/fabric/tp/roce.zig               |  9 +--
+ zig/src/fabric/tp/roce_host.zig          |  2 +-
+ zig/src/fabric/tp/roce_multi.zig         |  9 +--
+ zig/src/fabric/tp/roce_multi_session.zig |  4 +-
+ zig/src/fabric/tp/tp.zig                 |  9 +--
+ zig/src/families/glm/cuda_roce_multi.zig |  2 +-
+ 8 files changed, 132 insertions(+), 36 deletions(-)
+
+diff --git a/zig/src/fabric/tp/config.zig b/zig/src/fabric/tp/config.zig
+index 45d40517ad..f74db8b150 100644
+--- a/zig/src/fabric/tp/config.zig
++++ b/zig/src/fabric/tp/config.zig
+@@ -25,7 +25,7 @@ pub const Inbox = enum { host, device, auto };
+ /// RoCE's per-write cap (roce_guard.max_write): on the roce backend a slot past it fails boot, never clamped.
+ pub const max_rdma_write: usize = @import("roce_guard.zig").max_write;
+ 
+-/// TF_TP_PLAN_PIN: the CPU the plan threads pin to at their first plan (auto: the highest cpu_capacity).
++/// CPU pin policy (TF_TP_PLAN_PIN, TF_TP_ROCE_CPU): `auto` picks the highest cpu_capacity, else an explicit CPU.
+ pub const PlanPin = union(enum) { auto, cpu: u32 };
+ 
+ pub const Config = struct {
+@@ -74,8 +74,8 @@ pub const Config = struct {
+     roce_fast: u32 = 0,
+     /// TF_TP_ROCE_BLOCKS: the largest RoCE grid, a power of two 1..16; launch shape only, the bytes are the same.
+     roce_blocks: u32 = 16,
+-    /// Pin the proxy thread (it busy-spins one core between exchanges).
+-    roce_cpu: ?u32 = null,
++    /// TF_TP_ROCE_CPU: pin the proxy thread (it busy-spins one core between exchanges; auto: highest cpu_capacity).
++    roce_cpu: ?PlanPin = null,
+     /// `shm` runs the RoCE protocol on one host without RDMA (tests); `verbs` is the real wire.
+     roce_wire: enum { verbs, shm } = .verbs,
+     roce_fallback: Fallback = .nccl,
+@@ -169,7 +169,7 @@ pub const Config = struct {
+             log.warn("TF_TP_ROCE_BLOCKS={d}: expected a power of two", .{c.roce_blocks});
+             return error.BadSetting;
+         }
+-        if (get("TF_TP_ROCE_CPU")) |_| c.roce_cpu = try int(u32, get, "TF_TP_ROCE_CPU", 0, 0, 4095);
++        c.roce_cpu = try parsePin(get("TF_TP_ROCE_CPU"), "TF_TP_ROCE_CPU");
+         if (get("TF_TP_ROCE_WIRE")) |w| c.roce_wire = std.meta.stringToEnum(@TypeOf(c.roce_wire), w) orelse {
+             log.warn("TF_TP_ROCE_WIRE={s}: expected verbs or shm", .{w});
+             return error.BadSetting;
+@@ -188,14 +188,7 @@ pub const Config = struct {
+                 return error.BadSetting;
+             }
+         }
+-        if (get("TF_TP_PLAN_PIN")) |raw| {
+-            const v = std.mem.trim(u8, raw, " ");
+-            if (std.mem.eql(u8, v, "auto")) {
+-                c.plan_pin = .auto;
+-            } else if (!std.mem.eql(u8, v, "-1") and !std.mem.eql(u8, v, "off")) {
+-                c.plan_pin = .{ .cpu = try int(u32, get, "TF_TP_PLAN_PIN", 0, 0, 4095) };
+-            }
+-        }
++        c.plan_pin = try parsePin(get("TF_TP_PLAN_PIN"), "TF_TP_PLAN_PIN");
+         c.graph_cache_env = get("TF_GRAPH_CACHE");
+         const secret_path = @import("sys").environment.path("TF_RANK_SECRET_FILE", get("TF_RANK_SECRET_FILE")) catch {
+             log.warn("{s}: expected a key-file path without control characters", .{auth.env_name});
+@@ -248,6 +241,26 @@ pub const Config = struct {
+         return out;
+     }
+ 
++    /// Resolves `roce_cpu` to an explicit CPU or `auto`'s highest cpu_capacity (avoiding explicit `plan_pin`).
++    pub fn resolvedRoceCpu(c: Config) ?u32 {
++        const want = c.roce_cpu orelse return null;
++        return switch (want) {
++            .cpu => |cpu| cpu,
++            .auto => blk: {
++                if (comptime @import("builtin").os.tag != .linux) break :blk null;
++                const avoid: ?u32 = if (c.plan_pin) |pp| switch (pp) {
++                    .cpu => |cpu| cpu,
++                    .auto => null,
++                } else null;
++                const picked = @import("planlink.zig").bestCpu(avoid);
++                if (picked == null) {
++                    log.info("[tensorfold] tp: TF_TP_ROCE_CPU=auto: no cpu_capacity differs among the allowed CPUs; the RoCE proxy stays unpinned", .{});
++                }
++                break :blk picked;
++            },
++        };
++    }
++
+     /// TF_TP_LINK with quotes, backslashes and control bytes replaced, so a RESULT line stays JSON.
+     pub fn linkLabel(c: Config, buf: []u8) []const u8 {
+         const s = c.link orelse "unnamed link (set TF_TP_LINK)";
+@@ -275,6 +288,22 @@ fn envGet(name: []const u8) ?[]const u8 {
+     return if (v.len == 0) null else v;
+ }
+ 
++fn parsePin(raw: ?[]const u8, name: []const u8) Error!?PlanPin {
++    const s = raw orelse return null;
++    const v = std.mem.trim(u8, s, " ");
++    if (std.mem.eql(u8, v, "auto")) return .auto;
++    if (std.mem.eql(u8, v, "-1") or std.mem.eql(u8, v, "off")) return null;
++    const cpu = std.fmt.parseInt(u32, v, 10) catch {
++        log.warn("{s}={s}: expected an integer", .{ name, s });
++        return error.BadSetting;
++    };
++    if (cpu > 4095) {
++        log.warn("{s}={d}: expected 0..4095", .{ name, cpu });
++        return error.BadSetting;
++    }
++    return .{ .cpu = cpu };
++}
++
+ fn int(comptime T: type, get: *const fn ([]const u8) ?[]const u8, name: []const u8, default: T, lo: T, hi: T) Error!T {
+     const raw = get(name) orelse return default;
+     const v = std.fmt.parseInt(T, std.mem.trim(u8, raw, " "), 10) catch {
+@@ -379,9 +408,43 @@ test "the plan link's spin and pin, the RoCE grid cap" {
+     try std.testing.expectEqual(@as(u32, 4), (try Config.parse(&Fake.get)).roce_blocks);
+     Fake.pairs = &.{.{ "TF_TP_ROCE_BLOCKS", "12" }};
+     try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
++    Fake.pairs = &.{.{ "TF_TP_ROCE_CPU", "auto" }};
++    try std.testing.expectEqual(PlanPin.auto, (try Config.parse(&Fake.get)).roce_cpu.?);
++    Fake.pairs = &.{.{ "TF_TP_ROCE_CPU", "18" }};
++    try std.testing.expectEqual(PlanPin{ .cpu = 18 }, (try Config.parse(&Fake.get)).roce_cpu.?);
++    Fake.pairs = &.{.{ "TF_TP_ROCE_CPU", "off" }};
++    try std.testing.expect((try Config.parse(&Fake.get)).roce_cpu == null);
++    Fake.pairs = &.{.{ "TF_TP_ROCE_CPU", "-1" }};
++    try std.testing.expect((try Config.parse(&Fake.get)).roce_cpu == null);
++    Fake.pairs = &.{.{ "TF_TP_ROCE_CPU", "bad" }};
++    try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
+     Fake.pairs = &.{};
+ }
+ 
++test "resolvedRoceCpu honors explicit CPU, disables on null, and avoids collision with plan_pin on auto" {
++    const explicit: Config = .{ .roce_cpu = .{ .cpu = 7 } };
++    try std.testing.expectEqual(@as(?u32, 7), explicit.resolvedRoceCpu());
++    const unpinned: Config = .{};
++    try std.testing.expectEqual(@as(?u32, null), unpinned.resolvedRoceCpu());
++    const both_auto: Config = .{ .roce_cpu = .auto, .plan_pin = .auto };
++    const picked = both_auto.resolvedRoceCpu();
++    if (@import("builtin").os.tag == .linux) {
++        if (picked) |roce_cpu| {
++            // Hybrid host (e.g. GB10): RoCE proxy and PlanLink resolve to distinct high-capacity CPUs.
++            if (@import("planlink.zig").bestCpu(roce_cpu)) |plan_cpu| {
++                try std.testing.expect(plan_cpu != roce_cpu);
++            }
++            // Explicit plan_pin on that CPU makes auto RoCE pick a different CPU when available.
++            const avoid_plan: Config = .{ .roce_cpu = .auto, .plan_pin = .{ .cpu = roce_cpu } };
++            if (avoid_plan.resolvedRoceCpu()) |alt_cpu| {
++                try std.testing.expect(alt_cpu != roce_cpu);
++            }
++        }
++    } else {
++        try std.testing.expectEqual(@as(?u32, null), picked);
++    }
++}
++
+ test "the digest holds the graph cache's effective settings: 0, off and OFF agree, on and off differ" {
+     Fake.pairs = &.{.{ "TF_GRAPH_CACHE", "0" }};
+     var zero = try Config.parse(&Fake.get);
+diff --git a/zig/src/fabric/tp/planlink.zig b/zig/src/fabric/tp/planlink.zig
+index 809ca48abf..77cb9ccfbe 100644
+--- a/zig/src/fabric/tp/planlink.zig
++++ b/zig/src/fabric/tp/planlink.zig
+@@ -265,6 +265,28 @@ pub fn pinTo(cpu: u32) !void {
+     try linux.sched_setaffinity(0, &set);
+ }
+ 
++/// Pins the calling thread onto `cpu`, returning the raw Linux errno (or null past `cpu_set_t`).
++fn pinToErrno(cpu: u32) ?linux.E {
++    if (cpu >= @sizeOf(linux.cpu_set_t) * 8) return null;
++    var set: linux.cpu_set_t = @splat(0);
++    set[cpu / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(cpu % @bitSizeOf(usize));
++    return linux.errno(linux.syscall3(.sched_setaffinity, 0, @sizeOf(linux.cpu_set_t), @intFromPtr(&set)));
++}
++
++/// Pins a RoCE proxy thread onto `cpu`, logging success or the exact Linux errno (no-op off Linux).
++pub fn pinProxy(rank: u32, cpu: u32) void {
++    if (comptime builtin.os.tag != .linux) return;
++    const err = pinToErrno(cpu) orelse {
++        log.warn("tp roce: could not pin the proxy to CPU {d} (rank {d}, exceeds cpu_set_t limit {d})", .{ cpu, rank, @sizeOf(linux.cpu_set_t) * 8 });
++        return;
++    };
++    if (err != .SUCCESS) {
++        log.warn("tp roce: could not pin the proxy to CPU {d} (rank {d}, {t})", .{ cpu, rank, err });
++        return;
++    }
++    log.info("[tensorfold] tp: roce proxy rank {d} pinned to CPU {d}", .{ rank, cpu });
++}
++
+ /// Auto pin: the allowed CPU (not `avoid`) with the highest cpu_capacity, lowest on ties; null when all are equal.
+ pub fn bestCpu(avoid: ?u32) ?u32 {
+     var set: linux.cpu_set_t = undefined;
+@@ -497,3 +519,27 @@ test "held plans leave with the next plan, in order, as one frame; a large plan
+     try std.testing.expectError(error.NotRankZero, follow.hold(&.{1}));
+     lead.close();
+ }
++
++test "pinToErrno rejects CPUs past cpu_set_t and surfaces raw Linux errno for disallowed CPUs" {
++    if (comptime builtin.os.tag != .linux) return;
++    const cap: u32 = @sizeOf(linux.cpu_set_t) * 8;
++    try std.testing.expectEqual(@as(?linux.E, null), pinToErrno(cap));
++    try std.testing.expectEqual(@as(?linux.E, null), pinToErrno(4095));
++    var orig: linux.cpu_set_t = @splat(0);
++    if (linux.errno(linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &orig)) != .SUCCESS) return;
++    defer _ = linux.syscall3(.sched_setaffinity, 0, @sizeOf(linux.cpu_set_t), @intFromPtr(&orig));
++    var disallowed: ?u32 = null;
++    var wi: usize = orig.len;
++    while (wi > 0) {
++        wi -= 1;
++        const inv = ~orig[wi];
++        if (inv != 0) {
++            const bit: u32 = @bitSizeOf(usize) - 1 - @clz(inv);
++            disallowed = @intCast(wi * @bitSizeOf(usize) + bit);
++            break;
++        }
++    }
++    if (disallowed) |cpu| {
++        try std.testing.expectEqual(@as(?linux.E, .INVAL), pinToErrno(cpu));
++    }
++}
+diff --git a/zig/src/fabric/tp/roce.zig b/zig/src/fabric/tp/roce.zig
+index de4b9f0390..809c587c7e 100644
+--- a/zig/src/fabric/tp/roce.zig
++++ b/zig/src/fabric/tp/roce.zig
+@@ -352,7 +352,7 @@ pub const Roce = struct {
+ 
+     /// The proxy loop: spin on the doorbell, post each new sequence (at most two pending), reap while idle, then nap.
+     pub fn proxyLoop(r: *Roce) void {
+-        if (r.cpu) |cpu| pin(cpu);
++        if (r.cpu) |cpu| @import("planlink.zig").pinProxy(r.me, cpu);
+         var idle: u64 = 0;
+         while (r.running.load(.monotonic)) {
+             if (r.word(w_abort).load(.monotonic) != 0) return;
+@@ -525,13 +525,6 @@ pub const Roce = struct {
+     }
+ };
+ 
+-fn pin(cpu: u32) void {
+-    if (@import("builtin").os.tag != .linux) return;
+-    var set: std.os.linux.cpu_set_t = @splat(0);
+-    set[cpu / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(cpu % @bitSizeOf(usize));
+-    std.os.linux.sched_setaffinity(0, &set) catch log.warn("tp roce: could not pin the proxy to CPU {d}", .{cpu});
+-}
+-
+ test "roce launch: a failed or poisoned transport refuses new launches instead of issuing silent no-ops" {
+     const t = std.testing;
+     const slot = 4096;
+diff --git a/zig/src/fabric/tp/roce_host.zig b/zig/src/fabric/tp/roce_host.zig
+index 484ae0fb39..ab1f20ad33 100644
+--- a/zig/src/fabric/tp/roce_host.zig
++++ b/zig/src/fabric/tp/roce_host.zig
+@@ -19,7 +19,7 @@ fn runWith(comptime roce: type, cfg: tp.Config, gpa: std.mem.Allocator) !u8 {
+     var specs: [rv.max_hcas]rv.HcaSpec = undefined;
+     var n: usize = 0;
+     if (cfg.roce_wire == .verbs) n = try tp.roce_pick.resolve(cfg, &b, &specs);
+-    const r = try roce.Roce.init(null, &b, "", .{ .wire = if (cfg.roce_wire == .shm) .shm else .verbs, .hcas = specs[0..n], .traffic_class = cfg.roce_tc, .cpu = cfg.roce_cpu, .max_bytes = max_bytes, .timeout_ns = 10 * std.time.ns_per_s });
++    const r = try roce.Roce.init(null, &b, "", .{ .wire = if (cfg.roce_wire == .shm) .shm else .verbs, .hcas = specs[0..n], .traffic_class = cfg.roce_tc, .cpu = cfg.resolvedRoceCpu(), .max_bytes = max_bytes, .timeout_ns = 10 * std.time.ns_per_s });
+     defer r.deinit();
+     const in = try gpa.alloc(u8, max_bytes);
+     defer gpa.free(in);
+diff --git a/zig/src/fabric/tp/roce_multi.zig b/zig/src/fabric/tp/roce_multi.zig
+index 947acd23d5..2e923acbfb 100644
+--- a/zig/src/fabric/tp/roce_multi.zig
++++ b/zig/src/fabric/tp/roce_multi.zig
+@@ -362,7 +362,7 @@ pub const Roce = struct {
+ 
+     /// The proxy loop: spin on the doorbell, post each new sequence (at most two pending), reap while idle, then nap.
+     fn proxyLoop(r: *Roce) void {
+-        if (r.cpu) |cpu| pin(cpu);
++        if (r.cpu) |cpu| @import("planlink.zig").pinProxy(r.me, cpu);
+         if (r.relay) return @import("roce_relay_proxy.zig").run(r);
+         var idle: u64 = 0;
+         while (r.running.load(.monotonic)) {
+@@ -558,13 +558,6 @@ pub const Roce = struct {
+     }
+ };
+ 
+-fn pin(cpu: u32) void {
+-    if (@import("builtin").os.tag != .linux) return;
+-    var set: std.os.linux.cpu_set_t = @splat(0);
+-    set[cpu / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(cpu % @bitSizeOf(usize));
+-    std.os.linux.sched_setaffinity(0, &set) catch log.warn("tp roce: could not pin the proxy to CPU {d}", .{cpu});
+-}
+-
+ test "multirank check: a failed wait the kernel recorded is reported with this rank, the seq and the rank it waited on" {
+     const t = std.testing;
+     const slot = 4096;
+diff --git a/zig/src/fabric/tp/roce_multi_session.zig b/zig/src/fabric/tp/roce_multi_session.zig
+index e3d1e2531c..3bdf730eb6 100644
+--- a/zig/src/fabric/tp/roce_multi_session.zig
++++ b/zig/src/fabric/tp/roce_multi_session.zig
+@@ -9,7 +9,7 @@ const rv = @import("roce_verbs.zig");
+ const reference = @import("reference.zig");
+ const log = @import("log.zig");
+ 
+-pub fn open(s: anytype, d: *const cuda.Driver, b: *Bootstrap, image: []const u8) !void {
++pub fn open(s: anytype, d: *const cuda.Driver, b: *Bootstrap, image: []const u8, roce_cpu: ?u32) !void {
+     const cfg = s.cfg;
+     if (cfg.world < 3 or cfg.world > roce.max_world) return fallback(s, error.UnsupportedRoceWorld);
+     var specs: [rv.max_hcas]rv.HcaSpec = undefined;
+@@ -22,7 +22,7 @@ pub fn open(s: anytype, d: *const cuda.Driver, b: *Bootstrap, image: []const u8)
+     var pick_buf: [bootstrap.max_ranks]u8 = undefined;
+     for (try b.allGather(&.{@intFromBool(picked)}, &pick_buf, &pick_blobs)) |x|
+         if (x.len != 1 or x[0] != 1) return fallback(s, error.RoceHcaSelectionFailed);
+-    const r = roce.Roce.init(d, b, image, .{ .relay = cfg.roce_relay, .relay_max_bytes = cfg.roce_relay_max_bytes, .wire = if (cfg.roce_wire == .shm) .shm else .verbs, .hcas = specs[0..n], .traffic_class = cfg.roce_tc, .cpu = cfg.roce_cpu, .max_bytes = cfg.mailbox_max_bytes, .timeout_ns = cfg.mailbox_timeout_ns, .fast = cfg.roce_fast, .blocks = cfg.roce_blocks }) catch |e| return fallback(s, e);
++    const r = roce.Roce.init(d, b, image, .{ .relay = cfg.roce_relay, .relay_max_bytes = cfg.roce_relay_max_bytes, .wire = if (cfg.roce_wire == .shm) .shm else .verbs, .hcas = specs[0..n], .traffic_class = cfg.roce_tc, .cpu = roce_cpu, .max_bytes = cfg.mailbox_max_bytes, .timeout_ns = cfg.mailbox_timeout_ns, .fast = cfg.roce_fast, .blocks = cfg.roce_blocks }) catch |e| return fallback(s, e);
+     s.roce_multi = r;
+     if (cfg.roce_chunked_bytes > 0 and !r.chunk_abi) {
+         r.deinit();
+diff --git a/zig/src/fabric/tp/tp.zig b/zig/src/fabric/tp/tp.zig
+index 57e56350fc..893f384a60 100644
+--- a/zig/src/fabric/tp/tp.zig
++++ b/zig/src/fabric/tp/tp.zig
+@@ -71,6 +71,7 @@ pub const Session = struct {
+         errdefer if (s.roce) |rr| rr.deinit();
+         errdefer if (s.roce_multi) |rr| rr.deinit();
+         errdefer if (s.roce_bulk) |rb| rb.deinit();
++        const roce_cpu: ?u32 = if (cfg.backend == .roce) cfg.resolvedRoceCpu() else null;
+         switch (cfg.backend) {
+             .nccl => {},
+             .mailbox => if (try mailbox.possible(&b, kernel_image, cfg.mailbox_ranks)) {
+@@ -79,7 +80,7 @@ pub const Session = struct {
+             } else if (cfg.rank == 0) {
+                 log.warn("[tensorfold] tp: TF_COMM_BACKEND=mailbox needs 2 to {d} ranks on one host and the kernel; every rank uses NCCL", .{@min(cfg.mailbox_ranks, mailbox.max_world)});
+             },
+-            .roce => if (cfg.world == 2) try s.openRoce(d, &b, kernel_image) else try @import("roce_multi_session.zig").open(s, d, &b, kernel_image),
++            .roce => if (cfg.world == 2) try s.openRoce(d, &b, kernel_image, roce_cpu) else try @import("roce_multi_session.zig").open(s, d, &b, kernel_image, roce_cpu),
+         }
+         try s.agreeVar(&b);
+         cuda.p2p_report.afterInit(&diag, .{ .lib = &s.lib, .comm = s.nccl.comm, .d = d }); // after the probes' NCCL calls
+@@ -87,7 +88,7 @@ pub const Session = struct {
+         errdefer s.plan.close();
+         s.plan.spin_ns = cfg.plan_spin_ns;
+         s.plan.pin = cfg.plan_pin;
+-        s.plan.avoid = cfg.roce_cpu;
++        s.plan.avoid = if (s.roce != null or s.roce_multi != null) roce_cpu else null;
+         if (cfg.failfast) {
+             s.fate = Fate.init(cfg, b.release());
+             errdefer s.fate.?.close();
+@@ -98,12 +99,12 @@ pub const Session = struct {
+     }
+ 
+     /// RoCE for the small exchanges, probed against NCCL at load; on failure every rank obeys TF_TP_ROCE_FALLBACK.
+-    fn openRoce(s: *Session, d: *const cuda.Driver, b: *Bootstrap, image: []const u8) !void {
++    fn openRoce(s: *Session, d: *const cuda.Driver, b: *Bootstrap, image: []const u8, roce_cpu: ?u32) !void {
+         const cfg = s.cfg;
+         var specs: [roce_verbs.max_hcas]roce_verbs.HcaSpec = undefined;
+         var n_specs: usize = 0;
+         if (cfg.roce_wire == .verbs) n_specs = try roce_pick.resolve(cfg, b, &specs);
+-        const opts: roce.Options = .{ .wire = if (cfg.roce_wire == .shm) .shm else .verbs, .hcas = specs[0..n_specs], .traffic_class = cfg.roce_tc, .cpu = cfg.roce_cpu, .max_bytes = cfg.mailbox_max_bytes, .timeout_ns = cfg.mailbox_timeout_ns, .fast = cfg.roce_fast, .blocks = cfg.roce_blocks };
++        const opts: roce.Options = .{ .wire = if (cfg.roce_wire == .shm) .shm else .verbs, .hcas = specs[0..n_specs], .traffic_class = cfg.roce_tc, .cpu = roce_cpu, .max_bytes = cfg.mailbox_max_bytes, .timeout_ns = cfg.mailbox_timeout_ns, .fast = cfg.roce_fast, .blocks = cfg.roce_blocks };
+         const r = roce.Roce.init(d, b, image, opts) catch |e| return s.roceFallback(e);
+         s.roce = r;
+         if (cfg.roce_chunked_bytes > 0 and !r.chunk_abi) {
+diff --git a/zig/src/families/glm/cuda_roce_multi.zig b/zig/src/families/glm/cuda_roce_multi.zig
+index d5d6a7122d..11a046ef5f 100644
+--- a/zig/src/families/glm/cuda_roce_multi.zig
++++ b/zig/src/families/glm/cuda_roce_multi.zig
+@@ -61,7 +61,7 @@ fn borrow(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, g: *const G
+ 
+ /// The wire settings used by borrow, kept separate from device setup so the host can check the exact options.
+ fn wireOptions(cfg: tp.Config, hcas: []const tp.roce_verbs.HcaSpec) tp.roce_multi.Options {
+-    return .{ .relay = cfg.roce_relay, .relay_max_bytes = cfg.roce_relay_max_bytes, .wire = if (cfg.roce_wire == .shm) .shm else .verbs, .hcas = hcas, .traffic_class = cfg.roce_tc, .cpu = cfg.roce_cpu, .max_bytes = cfg.mailbox_max_bytes, .timeout_ns = cfg.mailbox_timeout_ns, .fast = cfg.roce_fast, .blocks = cfg.roce_blocks };
++    return .{ .relay = cfg.roce_relay, .relay_max_bytes = cfg.roce_relay_max_bytes, .wire = if (cfg.roce_wire == .shm) .shm else .verbs, .hcas = hcas, .traffic_class = cfg.roce_tc, .cpu = cfg.resolvedRoceCpu(), .max_bytes = cfg.mailbox_max_bytes, .timeout_ns = cfg.mailbox_timeout_ns, .fast = cfg.roce_fast, .blocks = cfg.roce_blocks };
+ }
+ 
+ /// Called before startup or weight loading, using the family's already checked rank/world.

@@ -140,13 +140,79 @@ MiaAI-Lab DeepSeek-V4.1-Flash-1214 2x DGX Sparks recipe (patches/0021, patches/0
       patches/0001.)
     - patches/0034 (Apache License 2.0, original work): opt-in 8,064-row (`63 x 128`) replay prefill
       workspace segments (`TF_DSV41_PF_8K=1` + `TF_DSV41_PF_8K_MEMORY_OK=1`, mutually exclusive with
-      `TF_DSV41_PF_4K=1`, default off), reusing the existing `RING=8192` SWA staging ring and 161-cubin
-      Triton AOT bundle with zero new cubins.
+      `TF_DSV41_PF_4K=1`, default off), reusing the existing `RING=8192` SWA staging ring and existing
+      Triton AOT bundle (`139` clean-room `KV_SPLIT=0` + `IMAGES=native` cubins; `161` in the combined
+      `KV_SPLIT=0` + `KV_SPLIT=1` union bundle) with zero new cubins.
     - patches/0035 (Apache License 2.0, clean-room original work derived solely from TensorFold's own
       `x3gm3.cu`, `pfdense_fp8.cuh`, and `common/l2_policy.cuh`; no AGPL-3.0-only or third-party MoE
       FP8 code was read or reused): opt-in E4M3 tensor-core routed-MoE prefill (`x3gm_fp8.cuh`,
       `TF_DSV41_GM_FP8=1`, default off) covering all seven `GM2_WIDTHS` `K2 in {3,4,5,6,7,8,10}`
       (including half-bit 1.5/2.5/3.5 bpw `mul1` weights).
+
+  RTX TP=X target selection & Wave 5A Engram/tokenizer caches (patches/0036..0038):
+    - patches/0036: original build change (Apache License 2.0, engine commit c6d513de4a) — forwards
+      `-Dsm` (default `121`) into `zig/build/dsv41_images.zig` instead of hardcoding `"121"` so
+      `fatbins-dsv41` and `dsv41-serve` compile for non-GB10 targets (e.g. `sm_120`, `sm_90`).
+    - patches/0037 (Apache License 2.0, original implementation over TensorFold's
+      engram_rows_linux.zig; inspired by the ord/uniq/rep scatter pattern in
+      unpopulist/TensorPop-2xDGX-Sparks-DS4.1-Flash-1017 @ 7cb8670288da2b36c192c4b6efcbf201c2e65170,
+      Apache License 2.0): adds opt-in `TF_DSV41_ENGRAM_DEDUP=1` (default off, bit-exact) to sort
+      packed `(local_id << 32) | pos` u64 keys, decode each unique Engram row once through the
+      65,536-entry BF16 LUT, and memcpy to duplicate output rows (NVMe I/O dedup, ascending offset
+      sorting, and 4 KiB extent coalescing were already present in TensorFold's `Rows.unique` and
+      `engram_io.start`). Adds unit tests in `engram_dedup_test.zig`; leaves `env_validate.zig`
+      `TF_DSV41_ENGRAM_CACHE` default `65536` unchanged.
+    - patches/0038 (Apache License 2.0, original wiring reusing TensorFold's
+      `core/tokenizer/memo.zig`; inspired by the post-split `PieceCache` concept in
+      unpopulist/TensorPop-2xDGX-Sparks-DS4.1-Flash-1017 @ 7cb8670288da2b36c192c4b6efcbf201c2e65170,
+      Apache License 2.0): adds opt-in `TF_DSV41_TOKEN_CACHE=1` (default off, bit-exact) attaching
+      a separate 64 MiB `piece_memo` LRU in `HfText.load` to cache post-normalized segments between
+      added tokens inside `Tokenizer.encodeTextMasked`, restoring cache hits on masked DeepSeek-V4.1
+      chat prompts where normalized added delimiters bypass the raw-gap `memo`, while keeping raw
+      and post-normalized domains strictly separated, enforcing `refuseAdded` on hits, and resetting
+      both memos on `overrideSplit`. Adds unit tests in `piece_memo_test.zig` and
+      `hf_text_token_cache_test.zig`.
+
+  Wave 5D upstream stability, RoCE P-core pinning & copy-drafting (patches/0039..0045):
+    All seven patches are backported from ashhart/TensorFold (https://github.com/ashhart/TensorFold,
+    Copyright 2026 TensorFold contributors, Apache License 2.0; CHANGELOG.md hunks omitted):
+    - patches/0039: backported from ashhart/TensorFold PR #8453 (merged commit
+      3d21f718b5734ff4fe933d70c0b61d89d7daf8e3, head 9b1e39be179791cdc8a73726148af45b5b9f529e,
+      Apache-2.0) — releases the one-stream drafter gate on failed undrafted prefill and
+      prefillStep paths in zig/src/core/lanes/drafted.zig, plus a host regression test.
+    - patches/0040: backported from ashhart/TensorFold PR #8461 (open head commit
+      d9b05314abb0adedf17628610327873ecd0bcef9, Apache-2.0) — inserts an NCCL-backed
+      comm.barrier() before boot-time session reconciliation collectives in cuda_model.zig,
+      calls comm.check() after Agreement collectives in graphs.zig, and refuses new RoCE
+      launches once r.failed() is set in roce.zig and roce_multi.zig, plus host tests.
+    - patches/0041: adapted from ashhart/TensorFold PR #8395 (open head commit
+      87b214fd8ee7249e7b6ad9dae5bb4ab4da07491e, Apache-2.0) — adds TF_TP_ROCE_CPU=auto (and
+      off/-1) via shared parsePin and Config.resolvedRoceCpu(), avoids pinning collision with
+      TF_TP_PLAN_PIN, and updates all roce_cpu callers (including a 1-line type update in
+      zig/src/families/glm/cuda_roce_multi.zig). Local changes: preserves pub fn proxyLoop in
+      roce.zig and errdefer s.roce_bulk.deinit() in tp.zig; consolidates proxy pinning into
+      planlink.pinProxy()/pinToErrno() (keeping roce_multi.zig <= 600 lines), guards against
+      cpu >= @sizeOf(cpu_set_t) * 8, and calls sched_setaffinity directly so the exact Linux
+      errno is logged on failure, plus a host regression test.
+    - patches/0042: backported from ashhart/TensorFold PR #8410 (open head commit
+      e731f54beef6b93b95520004d6f710426e6dd917, Apache-2.0) — strips consecutive (>= 3) tool
+      line-number prefixes (tab, arrow, colon-space, pipe) into the lazy JSON shadow index
+      separated by source_break (0xFFFF_FFFE) with bounded JsonCopy.continuation(), plus host
+      regression tests.
+    - patches/0043: backported from ashhart/TensorFold PR #8525 (merged commit
+      27d233a40ea3db851d827dab07e69569ffa6422c, head 224fa0ae2644090a50337c96b6d6b0007ac8665c,
+      Apache-2.0) — checks n * width overflow, CUDA 2^31 - 1 grid.x limit, and ctx bounds in
+      zig/src/cuda/nvfp4_round.zig, plus a host regression test.
+    - patches/0044: backported from ashhart/TensorFold PR #8548 (merged commit
+      ab0d33cd7497b6bd9f778cf4268fb4828b841345, head a01d73dbbf2844ebb3c8c4002861c44ed494311e,
+      Apache-2.0) — refuses paired NVFP4 expert grids overflowing usize or exceeding 2^31 - 1
+      blocks in zig/src/cuda/experts_pair.zig, plus host regression tests.
+    - patches/0045: backported from ashhart/TensorFold PR #8071 (merged commit
+      97028a3d9ad041f4ad62552649f7f03f8a131a23, head 29726fb24ac53b2da87b00b7a8a5220c9895b8c9,
+      Apache-2.0) — synchronizes the active CUDA stream (with context-sync fallback) before
+      cuGraphExecDestroy in zig/src/cuda/keyed_graph.zig, plus zig/src/cuda/keyed_graph_test.zig.
+      Local change: omits the five flashnext/glm caller files to limit cross-family churn
+      (Cache.clear stays unchanged; deepseek_v41 does not currently call cuda.keyed_graph).
 
 MMLU (bench/data/mmlu200.jsonl)
   200 questions of the MMLU test set (Hendrycks et al., https://github.com/hendrycks/test), MIT License.

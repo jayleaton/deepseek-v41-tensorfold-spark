@@ -189,7 +189,8 @@ class EncoderService:
 
     def _empty_cache(self) -> None:
         if self.is_cuda and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+            with torch.cuda.device(self.device):
+                torch.cuda.empty_cache()
 
     def load(self):
         if self.model is not None:

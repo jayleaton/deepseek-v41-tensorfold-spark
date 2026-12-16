@@ -49,6 +49,8 @@ POINTER_WORDS = frozenset({"file", "path", "dir"})
 # Exact socket-pointer names whose words would otherwise read as credential names.
 # DOCKER_HOST and CONTAINERD_ADDRESS contain no credential word, so they need no entry.
 POINTER_NAMES = frozenset({"SSH_AUTH_SOCK"})
+# Exact non-credential engine toggle names whose tokenizer word "token" would otherwise match SECRET_WORDS.
+NON_SECRET_NAMES = frozenset({"TF_DSV41_TOKEN_CACHE"})
 # a trailing error / exception names a diagnostic (KeyError: 'MODEL_DIR'), never a credential
 DIAGNOSTIC_WORDS = frozenset({"error", "exception"})
 # alone, too common in prose and data to mask in text (a tokenizer's "token")
@@ -91,7 +93,11 @@ _URL_PASSWORD = re.compile(
 def secret_name(name: str) -> bool:
     """True when a flag, variable or field name names a credential (API_KEY, --hf-token, x-api-key, apiKey)."""
 
-    if name in POINTER_NAMES or re.fullmatch(r"(?:bytes|bits)_(?:a|per)_token", name, re.IGNORECASE):
+    if (
+        name in POINTER_NAMES
+        or name in NON_SECRET_NAMES
+        or re.fullmatch(r"(?:bytes|bits)_(?:a|per)_token", name, re.IGNORECASE)
+    ):
         return False
     parts = [
         p.lower()

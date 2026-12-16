@@ -1,0 +1,204 @@
+From 73224cc375a550b59c8dda34f5aca954ce3426d7 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:28:04 +0700
+Subject: [PATCH 40/45] dsv41/tp(roce): sync ranks before boot collectives and
+ propagate RoCE failure
+
+Backported from upstream ashhart/TensorFold PR #8461 (open head commit d9b05314abb0adedf17628610327873ecd0bcef9, Apache-2.0).
+
+Synchronizes ranks via comm.barrier() (NCCL-backed, no 120s GPU spin timeout) before boot-time session reconciliation collectives in cuda_model.zig, calls comm.check() after Agreement collectives in graphs.zig so transport failures propagate instead of returning false as spurious PoolExhausted, and refuses new RoCE launches once r.failed() is set.
+---
+ zig/src/fabric/tp/roce.zig                   | 28 ++++++++-
+ zig/src/fabric/tp/roce_multi.zig             |  6 +-
+ zig/src/families/deepseek_v41/cuda_model.zig |  2 +
+ zig/src/families/deepseek_v41/graphs.zig     | 62 +++++++++++++++++++-
+ 4 files changed, 94 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/fabric/tp/roce.zig b/zig/src/fabric/tp/roce.zig
+index 7d611da4b7..de4b9f0390 100644
+--- a/zig/src/fabric/tp/roce.zig
++++ b/zig/src/fabric/tp/roce.zig
+@@ -395,7 +395,7 @@ pub const Roce = struct {
+     }
+ 
+     fn launchAt(r: *Roce, mode: Mode, in: DevicePtr, out: DevicePtr, n: usize, lens: DevicePtr, chunk: u64, stream: collective.Stream) Error!void {
+-        if (r.aborted.load(.acquire)) return error.Aborted;
++        if (r.failed()) try r.check();
+         if (n > r.slot_bytes and (lens == 0 or !r.chunk_abi)) return error.Unsupported;
+         if (n == 0) return;
+         const d = r.d orelse return error.Unsupported;
+@@ -531,3 +531,29 @@ fn pin(cpu: u32) void {
+     set[cpu / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(cpu % @bitSizeOf(usize));
+     std.os.linux.sched_setaffinity(0, &set) catch log.warn("tp roce: could not pin the proxy to CPU {d}", .{cpu});
+ }
++
++test "roce launch: a failed or poisoned transport refuses new launches instead of issuing silent no-ops" {
++    const t = std.testing;
++    const slot = 4096;
++    const region = try t.allocator.alignedAlloc(u8, .fromByteUnits(page), Roce.regionBytes(slot));
++    defer t.allocator.free(region);
++    @memset(region, 0);
++    var r: Roce = undefined;
++    r.me = 0;
++    r.slot_bytes = slot;
++    r.region = region;
++    r.d = null;
++    r.last_seq = 0;
++    r.aborted = .init(false);
++    // Healthy host-only transport reaches the missing-device check; poisoned or failed transports fail before launch.
++    try t.expectError(error.Unsupported, r.allGatherBytes(0, 0, 4, null));
++    r.word(w_failed + 1).store(1, .release);
++    r.word(w_failed).store(1, .release);
++    try t.expectError(error.PeerFailed, r.allGatherBytes(0, 0, 4, null));
++    r.word(w_failed).store(0, .release);
++    r.word(w_proxy_failed).store(1, .release);
++    try t.expectError(error.BackendFailed, r.allGatherBytes(0, 0, 4, null));
++    r.word(w_proxy_failed).store(0, .release);
++    r.aborted.store(true, .release);
++    try t.expectError(error.Aborted, r.allGatherBytes(0, 0, 4, null));
++}
+diff --git a/zig/src/fabric/tp/roce_multi.zig b/zig/src/fabric/tp/roce_multi.zig
+index 9c34652b00..947acd23d5 100644
+--- a/zig/src/fabric/tp/roce_multi.zig
++++ b/zig/src/fabric/tp/roce_multi.zig
+@@ -401,7 +401,7 @@ pub const Roce = struct {
+ 
+     fn launchAt(r: *Roce, mode: Mode, in: DevicePtr, out: DevicePtr, n: usize, lens: DevicePtr, chunk: u64, stream: collective.Stream) Error!void {
+         if (mode != .gather) return error.Unsupported;
+-        if (r.aborted.load(.acquire)) return error.Aborted;
++        if (r.failed()) try r.check();
+         if (n > r.slot_bytes and (lens == 0 or !r.chunk_abi)) return error.Unsupported;
+         if (n == 0) return;
+         const d = r.d orelse return error.Unsupported;
+@@ -574,16 +574,20 @@ test "multirank check: a failed wait the kernel recorded is reported with this r
+     var r: Roce = undefined;
+     r.me = 1;
+     r.world = 3;
++    r.slot_bytes = slot;
+     r.layout = Layout.of(3, slot);
+     r.region = region;
++    r.d = null;
+     r.last_seq = 0;
+     r.aborted = .init(false);
+     try r.check();
++    try t.expectError(error.Unsupported, r.allGatherBytes(0, 0, 4, null));
+     // the kernel's record of a wait that timed out: seq 7 from rank 2 (mailbox.cu's ctrl[16 + 1] and ctrl[16 + 6])
+     r.word(w_failed + 1).store(7, .release);
+     r.word(w_failed + 6).store(2, .release);
+     r.word(w_failed).store(1, .release);
+     try t.expectError(error.PeerFailed, r.check());
++    try t.expectError(error.PeerFailed, r.allGatherBytes(0, 0, 4, null));
+     var line: [384]u8 = undefined;
+     try t.expect(std.mem.startsWith(u8, r.describeFailure(&line), "tp roce: rank 1's wait for seq 7 from rank 2 failed (timed out after "));
+ }
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 58b40e39e7..bffc0d50a0 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -405,6 +405,8 @@ pub const Model = struct {
+             if (!quiet) std.log.scoped(.dsv41).warn("sessions: off with {d} live slots (TF_DSV41_SESSION_SLOTS=1 opens them over every slot; the session-slots check has not run on hardware)", .{m.slots});
+         if (so.enabled and m.f.kv == null and @import("sys").environment.rawText("TF_DSV41_SESSIONS") != null)
+             if (!quiet) std.log.scoped(.dsv41).warn("sessions: off, the store needs the paged pool (TF_DSV41_POOL_TOKENS)", .{});
++        // Sync ranks before boot-time RoCE/mailbox collectives so load skew cannot trip RoCE's 120s timeout.
++        if (world > 1) try comm.barrier();
+         if (m.f.kv != null and so.enabled and several_ok) {
+             // the drafter's blocks (the snapshot carries their rows: the RAM tier's measure)
+             var dsb: [8]u32 = undefined;
+diff --git a/zig/src/families/deepseek_v41/graphs.zig b/zig/src/families/deepseek_v41/graphs.zig
+index a4ab9dea03..d8ff91b442 100644
+--- a/zig/src/families/deepseek_v41/graphs.zig
++++ b/zig/src/families/deepseek_v41/graphs.zig
+@@ -223,6 +223,7 @@ pub const Agreement = struct {
+             try a.comm.allGather(send_dev.ptr, recv_dev.ptr, n, .u8, a.stream.handle);
+             try recv_dev.downloadAsync(0, host.bytes[0..n], a.stream.handle);
+             try a.stream.synchronize();
++            try a.comm.check();
+             if (a.comm.rank() != 0) @memcpy(buf[off..][0..n], host.bytes[0..n]);
+             off += n;
+         }
+@@ -248,6 +249,7 @@ pub const Agreement = struct {
+             try a.comm.allGather(send_dev.ptr, recv_dev.ptr, n, .u8, a.stream.handle);
+             try recv_dev.downloadAsync(0, host.bytes[0 .. n * w], a.stream.handle);
+             try a.stream.synchronize();
++            try a.comm.check();
+             for (0..n) |i| {
+                 var ok: u8 = 1;
+                 for (0..w) |r| if (host.bytes[r * n + i] == 0) {
+@@ -269,6 +271,12 @@ pub const Agreement = struct {
+         return .{ .ctx = a, .all = all };
+     }
+ 
++    fn verdict(comm: tp.collective.Collective, votes: []const i32) !bool {
++        try comm.check();
++        for (votes) |v| if (v != 1) return false;
++        return true;
++    }
++
+     fn all(ctx: *anyopaque, ok: bool) anyerror!bool {
+         const a: *Agreement = @ptrCast(@alignCast(ctx));
+         const w = a.comm.world();
+@@ -279,8 +287,7 @@ pub const Agreement = struct {
+         try a.comm.allGather(a.dev.ptr, a.dev.ptr + 4, 1, .i32, a.stream.handle);
+         try a.dev.downloadAsync(4, std.mem.sliceAsBytes(h[1 .. 1 + w]), a.stream.handle);
+         try a.stream.synchronize();
+-        for (h[1 .. 1 + w]) |v| if (v != 1) return false;
+-        return true;
++        return verdict(a.comm, h[1 .. 1 + w]);
+     }
+ };
+ 
+@@ -448,3 +455,54 @@ test "Snapshot state: graph settings refuse zero buckets, nonfinite growth and o
+     try std.testing.expectError(error.BadGraphBucket, (Settings{ .rows_max = 65 }).validate());
+     try (Settings{}).validate();
+ }
++
++test "Agreement: failed transport propagates PeerFailed instead of returning false on zeroed votes" {
++    const Stub = struct {
++        fail: bool = false,
++        fn rankOf(_: *anyopaque) u32 {
++            return 0;
++        }
++        fn worldOf(_: *anyopaque) u32 {
++            return 2;
++        }
++        fn allReduce(_: *anyopaque, _: tp.collective.DevicePtr, _: tp.collective.DevicePtr, _: usize, _: tp.collective.DType, _: tp.collective.Op, _: tp.collective.Stream) tp.collective.Error!void {}
++        fn allGather(_: *anyopaque, _: tp.collective.DevicePtr, _: tp.collective.DevicePtr, _: usize, _: tp.collective.DType, _: tp.collective.Stream) tp.collective.Error!void {}
++        fn exchange(_: *anyopaque, _: tp.collective.DevicePtr, _: tp.collective.DevicePtr, _: usize, _: tp.collective.DType, _: u32, _: tp.collective.Stream) tp.collective.Error!void {}
++        fn send(_: *anyopaque, _: tp.collective.DevicePtr, _: usize, _: tp.collective.DType, _: u32, _: tp.collective.Stream) tp.collective.Error!void {}
++        fn recv(_: *anyopaque, _: tp.collective.DevicePtr, _: usize, _: tp.collective.DType, _: u32, _: tp.collective.Stream) tp.collective.Error!void {}
++        fn barrier(_: *anyopaque) tp.collective.Error!void {}
++        fn check(ptr: *anyopaque) tp.collective.Error!void {
++            if (@as(*@This(), @ptrCast(@alignCast(ptr))).fail) return error.PeerFailed;
++        }
++        fn abort(_: *anyopaque) void {}
++        const vtable: tp.collective.Collective.VTable = .{
++            .kind = .roce,
++            .rank = rankOf,
++            .world = worldOf,
++            .all_reduce = allReduce,
++            .all_gather = allGather,
++            .exchange = exchange,
++            .send = send,
++            .recv = recv,
++            .barrier = barrier,
++            .check = check,
++            .abort = abort,
++        };
++        fn comm(self: *@This()) tp.collective.Collective {
++            return .{ .ptr = self, .vtable = &vtable };
++        }
++    };
++    var stub: Stub = .{ .fail = true };
++    try std.testing.expectError(error.PeerFailed, Agreement.verdict(stub.comm(), &.{ 0, 0 }));
++    stub.fail = false;
++    try std.testing.expect(!try Agreement.verdict(stub.comm(), &.{ 1, 0 }));
++    try std.testing.expect(try Agreement.verdict(stub.comm(), &.{ 1, 1 }));
++}
++
++test "Agreement: DeepSeek boot synchronizes ranks before session reconciliation collectives" {
++    const src = @embedFile("cuda_model.zig");
++    const upload = std.mem.lastIndexOf(u8, src, "try m.weights.upload(&m.driver, &b)") orelse return error.MissingUpload;
++    const barrier = std.mem.indexOfPos(u8, src, upload, "if (world > 1) try comm.barrier();") orelse return error.MissingBootBarrier;
++    const sessions = std.mem.indexOfPos(u8, src, upload, "sg.Sessions.init(") orelse return error.MissingSessionsInit;
++    try std.testing.expect(upload < barrier and barrier < sessions);
++}
