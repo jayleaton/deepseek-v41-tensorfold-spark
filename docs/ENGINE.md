@@ -2,7 +2,7 @@
 
 The recipe builds unmodified upstream [TensorFold](https://github.com/ashhart/TensorFold) at the exact commit in
 [`config/tensorfold.rev`](../config/tensorfold.rev) (`1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`, tree
-`3fb84aa0b5584db422b3d6573cc8786e2b4d5f9e` after patches `0001`–`0067`, including Wave 4B `0033`–`0035`, patch `0036`
+`5c6598d3d80837266da78034f3f823e287ccb9b2` after patches `0001`–`0067`, including Wave 4B `0033`–`0035`, patch `0036`
 forwarding `-Dsm` into `dsv41_images.zig`, Wave 5A `0037`–`0038`, Wave 5D `0039`–`0045`, and Wave 6A–6E
 `0046`–`0067`; historical notes below
 describe the earlier `f212eeabd` pin), fetched from

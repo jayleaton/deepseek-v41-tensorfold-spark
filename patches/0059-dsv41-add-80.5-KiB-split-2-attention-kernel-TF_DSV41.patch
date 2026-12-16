@@ -1,4 +1,4 @@
-From 8a610843be8d84d872f4bbacac2951a3e0a49cf7 Mon Sep 17 00:00:00 2001
+From d71a38406a27da9ca53c2d6973b54888b51ccf95 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 20:39:05 +0700
 Subject: [PATCH 59/67] dsv41: add 80.5 KiB split=2 attention kernel
@@ -29,7 +29,7 @@ Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
  zig/kernels/cuda/deepseek_v41/attn_split2.cuh | 325 ++++++++++++++++++
  zig/src/core/contract/dsv41_pending_2.zig     |  18 +
  zig/src/core/contract/registry_union.zig      |   4 +-
- zig/src/families/deepseek_v41/block_index.zig |   8 +-
+ zig/src/families/deepseek_v41/block_index.zig |  11 +-
  .../deepseek_v41/catalog_geometry.zig         |   8 +-
  .../deepseek_v41/env_startup_test.zig         |   1 +
  .../deepseek_v41/env_validate_test.zig        |   2 +-
@@ -38,7 +38,7 @@ Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
  zig/src/families/deepseek_v41/kernels_ops.zig |   7 +-
  .../families/deepseek_v41/kernels_shapes.zig  |   4 +-
  zig/src/platform/environment_dsv41_rules.zig  |   1 +
- 17 files changed, 422 insertions(+), 57 deletions(-)
+ 17 files changed, 424 insertions(+), 58 deletions(-)
  create mode 100644 zig/kernels/cuda/deepseek_v41/attn_split2.cuh
 
 diff --git a/docs/environment-names.md b/docs/environment-names.md
@@ -597,10 +597,10 @@ index 66f6f9e8e2..bd06355685 100644
      var n: usize = 0;
      for (additional) |r| if (!has(prior, r)) {
 diff --git a/zig/src/families/deepseek_v41/block_index.zig b/zig/src/families/deepseek_v41/block_index.zig
-index 938f08b89f..7ee9e42cbe 100644
+index 938f08b89f..6744c83fcf 100644
 --- a/zig/src/families/deepseek_v41/block_index.zig
 +++ b/zig/src/families/deepseek_v41/block_index.zig
-@@ -47,13 +47,19 @@ pub fn attnSplitSwaRowsEnv() !u32 {
+@@ -47,7 +47,12 @@ pub fn attnSplitSwaRowsEnv() !u32 {
      return @import("sys").environment.read(u32, "TF_DSV41_ATTN_SPLIT_SWA_ROWS", default_attn_split_rows);
  }
  
@@ -614,13 +614,17 @@ index 938f08b89f..7ee9e42cbe 100644
  pub fn attnSplit(n: i64) i64 {
      return attnSplitFor(n, false, default_attn_split_rows, default_attn_split_rows);
  }
- 
+@@ -55,7 +60,9 @@ pub fn attnSplit(n: i64) i64 {
  /// attn_cuda.split with separate SWA-only and compressed/full row thresholds (default 2 each).
  pub fn attnSplitFor(n: i64, swa_only: bool, rows: u32, swa_rows: u32) i64 {
-+    if (!swa_only and n == 2 and (splitP2Env() catch false)) return 2;
      const lim: i64 = @intCast(if (swa_only) swa_rows else rows);
-     return if (n <= lim) 4 else 1;
+-    return if (n <= lim) 4 else 1;
++    if (n > lim) return 1;
++    if (!swa_only and n == 2 and (splitP2Env() catch false)) return 2;
++    return 4;
  }
+ 
+ /// The indexer: query projection and rope, scores over the keys, top-k (and a candidate source's blocks).
 diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
 index 6e3f6636d2..195590980b 100644
 --- a/zig/src/families/deepseek_v41/catalog_geometry.zig

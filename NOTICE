@@ -246,7 +246,8 @@ MiaAI-Lab DeepSeek-V4.1-Flash-1214 2x DGX Sparks recipe (patches/0021, patches/0
         * 0058: patch 0019 (pfdense wave-fill BM and K2=10 NST=2 cfg 5 heuristic, incl. sm_plan_test).
         * 0059: patch 0020 (80.5 KiB split=2 attention kernel TF_DSV41_ATTN_SPLIT_P2; local changes:
           default off, split into attn_split2.cuh, ROT_FOLD P=2 support in attn_rot.cuh, combined with
-          0053 attnSplitFor, registry_union branch quota raised to 16M, unmeasured pending usage).
+          0053 attnSplitFor honoring rows limit first, registry_union branch quota raised to 16M,
+          unmeasured pending usage).
         * 0060: patch 0051 (zero-tombstone backward-shift Engram RecordMap extracted to engram_map.zig).
         * 0061: patch 0061 (4-warp CTA paired gate/up expert rot_in preserving load4_in alignment guard).
         * 0062: patch 0063 + 0068 test hunk (R=9 verify graph bucket only, omitting R=10; consolidates
@@ -254,7 +255,8 @@ MiaAI-Lab DeepSeek-V4.1-Flash-1214 2x DGX Sparks recipe (patches/0021, patches/0
         * 0063: patch 0064 (narrow router_gemv RT=9/10/12 NW=2 preserving TF_DSV41_RG_TC paths).
         * 0064: patch 0065 (dense3 single-pass epilogue for M=9..12 preserving dsv41_x3seg::store4).
         * 0065: patch 0038 (SWA need==1 direct SMEM merge TF_DSV41_ATTN_SWA_DIRECT; local changes: omits
-          a.po L2 discard, adds split_rot_kernel support, packs flag in Args.qrope bit 1 for split 1/4).
+          a.po L2 discard, adds split_rot_kernel support, packs flag in Args.qrope bit 1 for split 1/4,
+          masks a.qrope & 1 in split2_partial as well).
         * 0066: patches 0059 + 0067 gating (fused ALL4 mHC boundary + deferred proj_coef_kernel under
           TF_DSV41_MHC_PROJ_DEFER; local changes: rewritten via block_mhc_defer.zig, kernel split into
           mhc_tail.cuh, omits 0067 Markov tail scaling).

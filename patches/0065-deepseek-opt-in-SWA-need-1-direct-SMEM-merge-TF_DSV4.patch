@@ -1,4 +1,4 @@
-From ae531d86e3042f23cc6a34d788c009f4d95821e6 Mon Sep 17 00:00:00 2001
+From 1122d33f6c21c05261dc5fee61ed0db983f25253 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 20:40:40 +0700
 Subject: [PATCH 65/67] deepseek: opt-in SWA need==1 direct SMEM merge
@@ -23,12 +23,13 @@ bit 0 (a.qrope & 1).
  docs/environment.md                           |  1 +
  zig/kernels/cuda/deepseek_v41/attn_rot.cuh    | 17 +++++-
  zig/kernels/cuda/deepseek_v41/attn_split.cuh  | 54 ++++++++++++++++++-
+ zig/kernels/cuda/deepseek_v41/attn_split2.cuh |  2 +-
  .../deepseek_v41/env_validate_test.zig        |  2 +-
  zig/src/families/deepseek_v41/kernels.zig     |  3 ++
  .../families/deepseek_v41/kernels_replay.zig  | 18 ++++++-
  .../deepseek_v41/kernels_replay_ops.zig       | 11 +++-
  zig/src/platform/environment_dsv41_rules.zig  |  1 +
- 9 files changed, 102 insertions(+), 6 deletions(-)
+ 10 files changed, 103 insertions(+), 7 deletions(-)
 
 diff --git a/docs/environment-names.md b/docs/environment-names.md
 index ae34f42dab..8985353825 100644
@@ -168,6 +169,19 @@ index 8f52a0eb2c..d74631b1f8 100644
      const long long pbase = (static_cast<long long>(c) * R + r) * HS + hb * BMQ;
  #pragma unroll
      for (int j = 0; j < G::J; ++j) {
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_split2.cuh b/zig/kernels/cuda/deepseek_v41/attn_split2.cuh
+index 39c3a897d5..9322823e4d 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_split2.cuh
++++ b/zig/kernels/cuda/deepseek_v41/attn_split2.cuh
+@@ -80,7 +80,7 @@ __device__ __forceinline__ bool split2_partial(const Args& a, uint8_t* sm, int&
+             qv[u].z = lo ? *reinterpret_cast<const uint32_t*>(qb + gg * D + k1) : 0u;
+             qv[u].w = hi ? *reinterpret_cast<const uint32_t*>(qb + (gg + 8) * D + k1) : 0u;
+         }
+-        if (a.qrope) {
++        if (a.qrope & 1) {
+             const float* csr = a.cs + static_cast<long long>(row_pos<ROWS>(a, r)) * a.csst;
+ #pragma unroll
+             for (int u = 0; u < 32 * 32 / NT; ++u) {
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
 index 541faef977..a166728960 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
