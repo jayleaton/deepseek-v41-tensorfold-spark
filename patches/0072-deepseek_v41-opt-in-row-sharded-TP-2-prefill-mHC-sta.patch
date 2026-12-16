@@ -1,0 +1,940 @@
+From ecb3b7623b4f721b57a89b700715eca16dff4aea Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:50:07 +0700
+Subject: [PATCH 72/75] deepseek_v41: opt-in row-sharded TP=2 prefill mHC state
+ (TF_DSV41_MHC_PF_SPLIT)
+
+Add opt-in sequence-parallel (row-sharded) mHC state across TP=2 during
+prefill behind TF_DSV41_MHC_PF_SPLIT=1 (default off, exact).
+
+- mhc_split.zig: split rows at h0 = n / 2 with monotonically non-decreasing
+  big = (n + 1) / 2 and min_rows = 512 (both halves >= 256 >= pf_rows and
+  >= ced.ring = 128). Fold the setting into TP bootstrap family agreement
+  in cuda_model.zig and gate_decode_tp.zig (leaving the digest unchanged
+  when off/0). Engage only on TP=2 non-multi non-short encoder/whole
+  segments without pf_overlap >= 2, pf_tbo, trace, front_stage, or target
+  DSpark taps in the active layer slice.
+- mhc_split_glue.zig + forward_prefill_glue.zig: replace full-row exchange
+  with mhc_swap (allGather of big * D bf16, swapping only the peer's needed
+  half) and gather normed site outputs via mhc_gather_out (zero-copy into
+  w.out when n is even; reuses L.mhc.swap when odd), keeping total collective
+  bytes equal to baseline while staying on the existing allGather path.
+  Sync rank 1's trailing ced.ring rows via mhc_sync_tail before ced_stash.
+- block_prefill*.zig: keep layer 0 site1 replicated (avoiding an extra half
+  allGather after embed), pass zero-copy rank-ordered (g0, g1) views when
+  paired with TF_DSV41_MHC_PF_FUSED=1 (or pack one D2D copy into L.mhc.swap
+  for legacy site_kernel/_finish_k and Triton final), and slice _fuse_dec
+  to this rank's rows.
+- forward_prefill.zig: plan the min_rows - 1 fallback bucket alongside
+  pf_rows - 1 so ragged segments below threshold fit planned buffers.
+- Add host unit tests for Cut monotonicity, agreement digest, gating,
+  both-rank emission parity, (g0, g1) ordering, whole-mode final, and plan
+  coverage.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/src/families/deepseek_v41/aot_needs.zig   |   1 +
+ zig/src/families/deepseek_v41/block.zig       |   2 +
+ .../families/deepseek_v41/block_prefill.zig   |  28 +++-
+ .../deepseek_v41/block_prefill_attn.zig       |   1 +
+ .../deepseek_v41/block_prefill_mhc.zig        | 144 ++++++++++++++--
+ .../deepseek_v41/block_prefill_moe.zig        |  16 +-
+ zig/src/families/deepseek_v41/cuda_model.zig  |   2 +-
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ .../families/deepseek_v41/forward_prefill.zig |  11 +-
+ .../deepseek_v41/forward_prefill_glue.zig     |   3 +
+ .../families/deepseek_v41/gate_decode_tp.zig  |   2 +-
+ .../families/deepseek_v41/mhc_pf_opt_test.zig | 155 ++++++++++++++++++
+ zig/src/families/deepseek_v41/mhc_split.zig   | 113 +++++++++++++
+ .../families/deepseek_v41/mhc_split_glue.zig  | 104 ++++++++++++
+ zig/src/families/deepseek_v41/serve_knobs.zig |   3 +
+ .../deepseek_v41/serve_knobs_apply.zig        |   3 +
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 19 files changed, 566 insertions(+), 27 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/mhc_split.zig
+ create mode 100644 zig/src/families/deepseek_v41/mhc_split_glue.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 0a3b888807..d8e2a74367 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -508,6 +508,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_MHC_DEFER_AT` | tool, test | other |
+ | `TF_DSV41_MHC_DEFER_AT_ROWS` | tool, test | other |
+ | `TF_DSV41_MHC_PF_FUSED` | tool, test | other |
++| `TF_DSV41_MHC_PF_SPLIT` | tool, test | other |
+ | `TF_DSV41_MHC_PFDEC` | tool, test | other |
+ | `TF_DSV41_MHC_PROJ_DEFER` | tool, test | other |
+ | `TF_DSV41_MHC_PROJ_MIN_ROWS` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 579445f3ae..797ae7b02d 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -692,6 +692,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_STREAM_RB` | a whole count 0 / 1 / 2 / 4 (default 0) |
+ | `TF_DSV41_MHC_PFDEC` | a whole count 0..64 (default 0) |
+ | `TF_DSV41_MHC_PF_FUSED` | 0 or 1 |
++| `TF_DSV41_MHC_PF_SPLIT` | 0 or 1 |
+ | `TF_DSV41_PREFILL` | full or replay |
+ | `TF_DSV41_PROMPT_TAIL` | verify or prefill |
+ | `TF_DSV41_MHC_DEFER_AT` | 0 or off or exchange (case-insensitive) |
+diff --git a/zig/src/families/deepseek_v41/aot_needs.zig b/zig/src/families/deepseek_v41/aot_needs.zig
+index 224bb35652..dd972d8ae9 100644
+--- a/zig/src/families/deepseek_v41/aot_needs.zig
++++ b/zig/src/families/deepseek_v41/aot_needs.zig
+@@ -198,6 +198,7 @@ pub const Served = struct {
+         o.idx_split = try @import("idx_split.zig").mode(&knobs.env); // TF_DSV41_IDX_SPLIT: each rank's own row blocks
+         o.mhc_site_rows = try knobs.mhcSiteRows(&knobs.env); // the site pieces' `_finish_k` rows
+         o.mhc_pf_fused = try knobs.mhcPfFused(&knobs.env);
++        o.mhc_pf_split = try knobs.mhcPfSplit(&knobs.env);
+         if (o.pf_overlap > 0) o.branches = (try @import("branches.zig").settings()).on;
+         if (try knobs.indexBudget(&knobs.env)) |b| o.index_budget = b;
+         // TF_DSV41_MHC_PFDEC: its norm is `_finish_k` without COEF at the windows it covers
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 3d0d1911bd..d128b16307 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -99,6 +99,8 @@ pub const Options = struct {
+     mhc_site_rows: i64 = 0,
+     /// TF_DSV41_MHC_PF_FUSED (0 / 1, default 0): fused single-pass prefill mHC site+finish and CUDA post-only
+     mhc_pf_fused: bool = false,
++    /// TF_DSV41_MHC_PF_SPLIT (0 / 1, default 0): row-sharded TP=2 prefill mHC state (mhc_split.zig)
++    mhc_pf_split: bool = false,
+     /// TF_DSV41_PF_TBO: CED encoder segments two at a time, the second a layer behind on the side stream (`branches`)
+     pf_tbo: bool = false,
+     /// TF_DSV41_STREAM_RB (0 off; 1 / 2 / 4): the long-context stream top-k as the row-blocked twin `_stream_rb<N>`
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index 4830a3364a..24275432db 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -11,6 +11,7 @@ const moe = @import("block_moe.zig");
+ const longpf = @import("longpf.zig");
+ const gm2pf = @import("gm2pf.zig");
+ const ced = @import("ced.zig");
++const mhc_split = @import("mhc_split.zig");
+ const Config = config.Config;
+ pub const E = block.Emitter;
+ const Arg = calls.Arg;
+@@ -77,6 +78,8 @@ pub const Seg = struct {
+     sent_moe: bool = false,
+     pend: i64 = 0, // TF_DSV41_PF_OVERLAP_SITE: the last exchange's k side pieces (marks 1..k); 0: none pending
+     pdl: bool = false,
++    mhc_cut: ?mhc_split.Cut = null,
++    mhc_active: bool = false,
+ 
+     /// Whether prefill attention Triton kernels request PDL (opt-in, off by default): `e.o.pdl` if present, or `s.pdl`.
+     pub fn pdlEnabled(s: *const Seg) bool {
+@@ -337,6 +340,21 @@ pub const Seg = struct {
+             try e.glue("positions", &.{ try pos(e), try e.buf("w.pos64", .{}, .i64, &.{n}), try e.buf("w.lo", .{}, .i32, &.{n}) });
+             try e.glue("embed", &.{ try e.streams(), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }) });
+         }
++        if (mhc_split.engages(
++            e.o.mhc_pf_split,
++            e.o.world,
++            s.part == .encoder or s.part == .whole,
++            s.multi != null,
++            s.short,
++            n,
++            e.o.pf_overlap,
++            e.o.pf_tbo,
++            e.o.trace,
++            e.o.front_stage,
++            mhc_split.hasTargetTap(layers, e.cfg.dspark_targets.items(), e.o.taps),
++            e.cfg.hidden,
++            e.cfg.hc_mult,
++        )) s.mhc_cut = mhc_split.Cut.of(n);
+         for (layers, 0..) |L, i| {
+             if (i > 0) e.begin = .layer;
+             // TF_DSV41_PF_TBO: a layer's attention part starts here (the first's at the program's first call)
+@@ -355,13 +373,19 @@ pub const Seg = struct {
+             try s.attention(L);
+             if (s.short) try e.prefetchF(L);
+             // TF_DSV41_PF_OVERLAP: the partial went out a piece at a time behind its producer
+-            if (!s.sent_attn) try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ n, D }), try s.recv("attn") });
++            if (s.mhc_cut) |cut| {
++                s.mhc_active = true;
++                try block_prefill_mhc.mhcSwap(e, try e.buf("L.part", .{}, .bf16, &.{ n, D }), cut, !block_prefill_mhc.fusedOk(e, cut.h0));
++            } else if (!s.sent_attn) try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ n, D }), try s.recv("attn") });
+             s.sent_attn = false;
+             if (e.marks) |m| try m.append(e.a, e.out.items.len); // its MoE part
+             try s.site(L, "hc_ffn", .boundary);
+             try s.moeBlock(L);
+             if (s.short and i + 1 < layers.len) try e.prefetchX(layers[i + 1]);
+-            if (!s.sent_moe) try e.glue("exchange", &.{ try e.buf("L.moe16", .{}, .bf16, &.{ n, D }), try s.recv("moe") });
++            if (s.mhc_cut) |cut| {
++                const pack = ((i + 1 == layers.len) and head) or !block_prefill_mhc.fusedOk(e, cut.h0);
++                try block_prefill_mhc.mhcSwap(e, try e.buf("L.moe16", .{}, .bf16, &.{ n, D }), cut, pack);
++            } else if (!s.sent_moe) try e.glue("exchange", &.{ try e.buf("L.moe16", .{}, .bf16, &.{ n, D }), try s.recv("moe") });
+             s.sent_moe = false;
+             if (e.o.trace) {
+                 const y = try e.buf("w.trace", .{}, .bf16, &.{ n, 4 * D });
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index b19c034916..394cd12e70 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -157,6 +157,7 @@ pub fn encoderEnd(s: *Seg, L: u32) !void {
+     const segs = s.multi orelse {
+         try s.compress(L, p);
+         moe.awaitCoefs(e);
++        if (s.mhc_active) if (s.mhc_cut) |cut| try @import("block_prefill_mhc.zig").syncTail(e, cut);
+         return e.glue("ced_stash", &try stashArgs(e));
+     };
+     // blocks.compress_rows: the projection over every row, then each segment's compressor and stash (replay.encode)
+diff --git a/zig/src/families/deepseek_v41/block_prefill_mhc.zig b/zig/src/families/deepseek_v41/block_prefill_mhc.zig
+index e2e9002979..e8110cb7a3 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_mhc.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_mhc.zig
+@@ -3,6 +3,8 @@
+ const std = @import("std");
+ const calls = @import("block_calls.zig");
+ const moe = @import("block_moe.zig");
++const ced = @import("ced.zig");
++const mhc_split = @import("mhc_split.zig");
+ const prefill = @import("block_prefill.zig");
+ const E = prefill.E;
+ const Arg = calls.Arg;
+@@ -83,6 +85,73 @@ pub fn emitFused(
+     });
+ }
+ 
++pub fn mhcSwap(e: *E, part: Arg, cut: mhc_split.Cut, pack: bool) !void {
++    const swap = try e.buf("L.mhc.swap", .{}, .bf16, &.{ 2, cut.big(), e.cfg.hidden });
++    try e.glue("mhc_swap", &.{ part, swap, .{ .i = cut.h0 }, .{ .b = pack } });
++}
++
++pub fn syncTail(e: *E, cut: mhc_split.Cut) !void {
++    const D: i64 = e.cfg.hidden;
++    const c = try coefs(e, e.coef);
++    const tx = try e.buf("L.mhc.tail_x", .{}, .bf16, &.{ 2, ced.ring, 4 * D });
++    const tc = try e.buf("L.mhc.tail_c", .{}, .f32, &.{ 2, ced.ring, 16 });
++    try e.glue("mhc_sync_tail", &.{ try e.streams(), c[0], c[1], c[2], tx, tc, .{ .i = cut.h0 } });
++}
++
++fn splitPair(e: *E, which: []const u8, cut: mhc_split.Cut, lo: i64, m: i64) ![2]Arg {
++    const D: i64 = e.cfg.hidden;
++    const role: []const u8 = if (std.mem.eql(u8, which, "hc_ffn")) "L.part" else "L.moe16";
++    const part_buf = try e.buf("{s}", .{role}, .bf16, &.{ cut.n, D });
++    const swap = try e.buf("L.mhc.swap", .{}, .bf16, &.{ 2, cut.big(), D });
++    const own_g = try rowsOf(e, part_buf, .bf16, lo, m, D);
++    const peer_row = (1 - @as(i64, e.o.rank)) * cut.big();
++    const peer_g = try e.view(swap.t.role, .bf16, &.{ m, D }, &.{ D, 1 }, peer_row * D * 2);
++    return if (e.o.rank == 0) .{ own_g, peer_g } else .{ peer_g, own_g };
++}
++
++fn siteSharded(s: *Seg, L: u32, which: []const u8, mode: moe.Mode, cut: mhc_split.Cut) !void {
++    const e = s.e;
++    const n = e.n;
++    const D: i64 = e.cfg.hidden;
++    const mine = cut.mine(e.o.rank);
++    const lo = mine[0];
++    const m = mine[1] - lo;
++    const post = mode == .boundary;
++    const b0 = try e.empty(.bf16);
++    const f0 = try e.empty(.f32);
++    const x = try rowsOf(e, try e.streams(), .bf16, lo, m, 4 * D);
++    const prev_all = try coefs(e, e.coef);
++    const next_all = try coefs(e, 1 - e.coef);
++    const pv: [3]Arg = .{ try rowsOf(e, prev_all[0], .f32, lo, m, 4), try rowsOf(e, prev_all[1], .f32, lo, m, 4), try rowsOf(e, prev_all[2], .f32, lo, m, 16) };
++    const nx: [3]Arg = .{ try rowsOf(e, next_all[0], .f32, lo, m, 4), try rowsOf(e, next_all[1], .f32, lo, m, 4), try rowsOf(e, next_all[2], .f32, lo, m, 16) };
++    const out_s_buf = try e.buf("L.mhc.out_s", .{}, .bf16, &.{ cut.big(), D });
++    const out_s = try rowsOf(e, out_s_buf, .bf16, 0, m, D);
++    const swap = try e.buf("L.mhc.swap", .{}, .bf16, &.{ 2, cut.big(), D });
++    if (fusedOk(e, cut.h0)) {
++        const gp = if (post) try splitPair(e, which, cut, lo, m) else [2]Arg{ b0, b0 };
++        try emitFused(e, L, which, mode, x, x, gp[0], gp[1], pv, nx, out_s, null, m);
++    } else {
++        const fnw = try e.buf("s.L{d}.{s}.fn16", .{ L, which }, .bf16, &.{ 6 * @as(i64, e.cfg.hc_mult), 4 * D });
++        const part = try e.buf("L.mhc.part", .{}, .f32, &.{ m, 4, 40, 32 });
++        const c = try e.buf("L.mhc.c", .{}, .bf16, &.{ m, D });
++        const gv = if (post) try e.view(swap.t.role, .bf16, &.{ 2, m, D }, &.{ cut.big() * D, D, 1 }, 0) else b0;
++        e.n = m;
++        defer e.n = n;
++        try e.ext("tf_dsv41_mhc_pf_v1.run", &.{
++            x,                       if (post) x else b0,
++            gv,                      if (post) pv[1] else f0,
++            if (post) pv[2] else f0, if (mode != .site1) pv[0] else f0,
++            fnw,                     part,
++            c,                       b0,
++            .{ .i = m },             .{ .i = @backingInt(mode) },
++        });
++        const nw = try e.weight("L{d}.{s}", .{ L, if (std.mem.eql(u8, which, "hc_attn")) "attn_norm" else "ffn_norm" }, .f32, &.{D});
++        try finishInto(e, .{ L, which }, nx, nw, part, c, out_s);
++    }
++    try e.glue("mhc_gather_out", &.{ out_s_buf, try e.buf("w.out", .{}, .bf16, &.{ n, D }), swap, .{ .i = cut.h0 } });
++    e.coef = 1 - e.coef;
++}
++
+ /// One mixing site of layer L (`which`: hc_attn / hc_ffn): site or boundary, then `_finish_k` (short: mhc_cuda).
+ pub fn site(s: *Seg, L: u32, which: []const u8, mode: moe.Mode) !void {
+     const e = s.e;
+@@ -90,6 +159,7 @@ pub fn site(s: *Seg, L: u32, which: []const u8, mode: moe.Mode) !void {
+     s.pend = 0;
+     // Short CUDA boundaries read all four old streams while separate CTAs write each new stream.
+     if (s.short) return moe.mhc(e, L, which, mode);
++    if (s.mhc_active) if (s.mhc_cut) |cut| return siteSharded(s, L, which, mode, cut);
+     const n = e.n;
+     if (pend > 1 and mode == .boundary and n >= pend * pf_rows and n > split_rows) return s.sitePieces(L, which, pend, true);
+     // TF_DSV41_MHC_SITE_ROWS: the boundary in row pieces, each piece's inputs still in L2 for its `_finish_k`
+@@ -196,7 +266,7 @@ pub fn siteTriton(s: *Seg, x: Arg, xout: ?Arg, g: ?Arg, prev: [3]Arg, pre: ?Arg,
+     try e.triton("_site", .{ cdiv(n, bm), 40, if (split) 4 else 1 }, &.{
+         .{ .name = "X", .arg = x },                                                    .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
+         .{ .name = "XOUT", .arg = xout orelse x },                                     .{ .name = "G", .arg = g orelse x },
+-        .{ .name = "g_rank", .arg = .{ .i = if (post) n * D else 0 } },                .{ .name = "POST", .arg = if (post) prev[1] else x },
++        .{ .name = "g_rank", .arg = .{ .i = if (post) g.?.t.stride[0] else 0 } },      .{ .name = "POST", .arg = if (post) prev[1] else x },
+         .{ .name = "COMB", .arg = if (post) prev[2] else x },                          .{ .name = "PRE", .arg = pre orelse x },
+         .{ .name = "FN", .arg = fnw orelse x },                                        .{ .name = "PART", .arg = part },
+         .{ .name = "C", .arg = c },                                                    .{ .name = "TAP", .arg = tap orelse x },
+@@ -212,20 +282,25 @@ pub fn siteTriton(s: *Seg, x: Arg, xout: ?Arg, g: ?Arg, prev: [3]Arg, pre: ?Arg,
+ /// The partials' sums, the next coefficients and the normed input into "w.out" rows from `r0`.
+ pub fn finish(s: *Seg, hc: ?struct { u32, []const u8 }, next: [3]Arg, nw: Arg, part: Arg, c: Arg, r0: i64) !void {
+     const e = s.e;
++    const out = try rowsOf(e, try e.buf("w.out", .{}, .bf16, &.{ e.n, e.cfg.hidden }), .bf16, r0, e.n, e.cfg.hidden);
++    return finishInto(e, hc, next, nw, part, c, out);
++}
++
++fn finishInto(e: *E, hc: ?struct { u32, []const u8 }, next: [3]Arg, nw: Arg, part: Arg, c: Arg, out: Arg) !void {
+     const D: i64 = e.cfg.hidden;
+     const coef = hc != null;
+     const base = if (hc) |h| try e.weight("L{d}.{s}.base", .{ h[0], h[1] }, .f32, &.{6 * @as(i64, e.cfg.hc_mult)}) else part;
+     const scale = if (hc) |h| try e.weight("L{d}.{s}.scale", .{ h[0], h[1] }, .f32, &.{3}) else part;
+     try e.triton("_finish_k", .{ e.n, 1, 1 }, &.{
+-        .{ .name = "PART", .arg = part },                                                                          .{ .name = "BASE", .arg = base },
+-        .{ .name = "SCALE", .arg = scale },                                                                        .{ .name = "PRE", .arg = if (coef) next[0] else part },
+-        .{ .name = "POST", .arg = if (coef) next[1] else part },                                                   .{ .name = "COMB", .arg = if (coef) next[2] else part },
+-        .{ .name = "C", .arg = c },                                                                                .{ .name = "NW", .arg = nw },
+-        .{ .name = "OUT", .arg = try rowsOf(e, try e.buf("w.out", .{}, .bf16, &.{ e.n, D }), .bf16, r0, e.n, D) }, .{ .name = "eps", .arg = .{ .f = E.dec(e.cfg.eps) } },
+-        .{ .name = "hc_eps", .arg = .{ .f = E.dec(e.cfg.hc_eps) } },                                               .{ .name = "post_alpha", .arg = .{ .f = E.dec(e.cfg.hc_post_alpha) } },
+-        .{ .name = "D", .arg = .{ .i = D } },                                                                      .{ .name = "NB", .arg = .{ .i = 40 } },
+-        .{ .name = "ITERS", .arg = .{ .i = e.cfg.hc_sinkhorn_iters } },                                            .{ .name = "COEF", .arg = .{ .b = coef } },
+-        .{ .name = "BLOCK", .arg = .{ .i = @intCast(std.math.gcd(@as(u64, 1024), @as(u64, @intCast(D)))) } },      .{ .name = "UNROLL", .arg = .{ .b = true } },
++        .{ .name = "PART", .arg = part },                                                                     .{ .name = "BASE", .arg = base },
++        .{ .name = "SCALE", .arg = scale },                                                                   .{ .name = "PRE", .arg = if (coef) next[0] else part },
++        .{ .name = "POST", .arg = if (coef) next[1] else part },                                              .{ .name = "COMB", .arg = if (coef) next[2] else part },
++        .{ .name = "C", .arg = c },                                                                           .{ .name = "NW", .arg = nw },
++        .{ .name = "OUT", .arg = out },                                                                       .{ .name = "eps", .arg = .{ .f = E.dec(e.cfg.eps) } },
++        .{ .name = "hc_eps", .arg = .{ .f = E.dec(e.cfg.hc_eps) } },                                          .{ .name = "post_alpha", .arg = .{ .f = E.dec(e.cfg.hc_post_alpha) } },
++        .{ .name = "D", .arg = .{ .i = D } },                                                                 .{ .name = "NB", .arg = .{ .i = 40 } },
++        .{ .name = "ITERS", .arg = .{ .i = e.cfg.hc_sinkhorn_iters } },                                       .{ .name = "COEF", .arg = .{ .b = coef } },
++        .{ .name = "BLOCK", .arg = .{ .i = @intCast(std.math.gcd(@as(u64, 1024), @as(u64, @intCast(D)))) } }, .{ .name = "UNROLL", .arg = .{ .b = true } },
+         .{ .name = "NORM_FIRST", .arg = .{ .b = true } },
+     });
+ }
+@@ -237,6 +312,26 @@ pub fn postOnly(s: *Seg, xout: Arg) !void {
+     if (s.short) return moe.postOnly(e, xout);
+     const prev = try coefs(e, e.coef);
+     const x = try e.streams();
++    if (s.mhc_active) if (s.mhc_cut) |cut| {
++        const D: i64 = e.cfg.hidden;
++        const mine = cut.mine(e.o.rank);
++        const lo = mine[0];
++        const m = mine[1] - lo;
++        const xr = try rowsOf(e, x, .bf16, lo, m, 4 * D);
++        const xo = try rowsOf(e, xout, .bf16, lo, m, 4 * D);
++        const pv: [3]Arg = .{ try rowsOf(e, prev[0], .f32, lo, m, 4), try rowsOf(e, prev[1], .f32, lo, m, 4), try rowsOf(e, prev[2], .f32, lo, m, 16) };
++        if (fusedOk(e, cut.h0)) {
++            const gp = try splitPair(e, "", cut, lo, m);
++            try e.ext("tf_dsv41_mhc_pf_v1.post", &.{ xr, xo, gp[0], gp[1], pv[1], pv[2], .{ .i = m } });
++            return;
++        }
++        const swap = try e.buf("L.mhc.swap", .{}, .bf16, &.{ 2, cut.big(), D });
++        const gv = try e.view(swap.t.role, .bf16, &.{ 2, m, D }, &.{ cut.big() * D, D, 1 }, 0);
++        const n = e.n;
++        e.n = m;
++        defer e.n = n;
++        return s.siteTriton(xr, xo, gv, pv, null, null, xr, xr, null, 0, false);
++    };
+     const g = try gathered(e, "");
+     if (fusedOk(e, e.n)) {
+         try e.ext("tf_dsv41_mhc_pf_v1.post", &.{ x, xout, g, try e.empty(.bf16), prev[1], prev[2], .{ .i = e.n } });
+@@ -254,10 +349,31 @@ pub fn final(s: *Seg) !void {
+     const D: i64 = e.cfg.hidden;
+     const x = try e.streams();
+     const prev = try coefs(e, e.coef);
+-    const part = try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 });
+-    const c = try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D });
+-    try s.siteTriton(x, x, try gathered(e, ""), prev, prev[0], null, part, c, null, 2, false);
+-    try s.finish(null, prev, try e.weight("norm", .{}, .f32, &.{D}), part, c, 0);
++    if (if (s.mhc_active) s.mhc_cut else null) |cut| {
++        const mine = cut.mine(e.o.rank);
++        const lo = mine[0];
++        const m = mine[1] - lo;
++        const xr = try rowsOf(e, x, .bf16, lo, m, 4 * D);
++        const pv: [3]Arg = .{ try rowsOf(e, prev[0], .f32, lo, m, 4), try rowsOf(e, prev[1], .f32, lo, m, 4), try rowsOf(e, prev[2], .f32, lo, m, 16) };
++        const swap = try e.buf("L.mhc.swap", .{}, .bf16, &.{ 2, cut.big(), D });
++        const gv = try e.view(swap.t.role, .bf16, &.{ 2, m, D }, &.{ cut.big() * D, D, 1 }, 0);
++        const part = try e.buf("L.mhc.part", .{}, .f32, &.{ m, 4, 40, 32 });
++        const c = try e.buf("L.mhc.c", .{}, .bf16, &.{ m, D });
++        const out_s_buf = try e.buf("L.mhc.out_s", .{}, .bf16, &.{ cut.big(), D });
++        const out_s = try rowsOf(e, out_s_buf, .bf16, 0, m, D);
++        {
++            e.n = m;
++            defer e.n = n;
++            try s.siteTriton(xr, xr, gv, pv, pv[0], null, part, c, null, 2, false);
++            try finishInto(e, null, pv, try e.weight("norm", .{}, .f32, &.{D}), part, c, out_s);
++        }
++        try e.glue("mhc_gather_out", &.{ out_s_buf, try e.buf("w.out", .{}, .bf16, &.{ n, D }), swap, .{ .i = cut.h0 } });
++    } else {
++        const part = try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 });
++        const c = try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D });
++        try s.siteTriton(x, x, try gathered(e, ""), prev, prev[0], null, part, c, null, 2, false);
++        try s.finish(null, prev, try e.weight("norm", .{}, .f32, &.{D}), part, c, 0);
++    }
+     // the head: the decode path's linear (prefill_mm.fast off), upstream's 128 rows a launch
+     const V: i64 = (try @import("partition.zig").share(e.cfg.vocab, e.o.rank, e.o.world)).len;
+     var a: i64 = 0;
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index 4129ba1468..31e1db7f31 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -285,10 +285,18 @@ pub fn engram(s: *Seg, L: u32) !void {
+     // image positions (TF_DSV41_IMAGES=native): the gate times vision.window's keep (0 there)
+     const keep: ?Arg = if (e.o.image_keep) try e.buf("w.engram.keep", .{}, .f32, &.{n}) else null;
+     if (keep) |k| try e.glue("image_keep", &.{k});
+-    try e.triton("_fuse_dec", .{ n, 1, 1 }, &.{
+-        .{ .name = "X", .arg = try e.streams() },                              .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
+-        .{ .name = "KV", .arg = kv },                                          .{ .name = "kv_stride", .arg = .{ .i = N } },
+-        .{ .name = "QK", .arg = qk },                                          .{ .name = "KEEP", .arg = keep orelse qk },
++    const x_all = try e.streams();
++    const lo: i64, const m: i64 = if (s.mhc_active) blk: {
++        const mine = s.mhc_cut.?.mine(e.o.rank);
++        break :blk .{ mine[0], mine[1] - mine[0] };
++    } else .{ 0, n };
++    const x_in = if (m == n) x_all else try rowsOf(e, x_all, .bf16, lo, m, 4 * D);
++    const kv_in = if (m == n) kv else try rowsOf(e, kv, .bf16, lo, m, N);
++    const keep_in = if (keep) |k| (if (m == n) k else try e.view(k.t.role, .f32, &.{m}, &.{1}, k.t.offset + lo * 4)) else qk;
++    try e.triton("_fuse_dec", .{ m, 1, 1 }, &.{
++        .{ .name = "X", .arg = x_in },                                         .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
++        .{ .name = "KV", .arg = kv_in },                                       .{ .name = "kv_stride", .arg = .{ .i = N } },
++        .{ .name = "QK", .arg = qk },                                          .{ .name = "KEEP", .arg = keep_in },
+         .{ .name = "GATE", .arg = qk },                                        .{ .name = "eps", .arg = .{ .f = E.dec(e.cfg.eps) } },
+         .{ .name = "clamp", .arg = .{ .f = E.dec(e.cfg.engram_gate_clamp) } }, .{ .name = "sqrt_d", .arg = .{ .f = @sqrt(@as(f64, @floatFromInt(D))) } },
+         .{ .name = "D", .arg = .{ .i = D } },                                  .{ .name = "BK", .arg = .{ .i = 64 } },
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index ac54e3755c..7b0dff796e 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -177,7 +177,7 @@ pub const Model = struct {
+         const cwd = std.Io.Dir.cwd();
+         m.tcfg = try tp.Config.fromEnv();
+         try cuda_stage.validateTp(o, m.tcfg.rank, m.tcfg.world);
+-        m.tcfg.family = @import("idx_split.zig").agreement(&@import("serve_knobs.zig").env); // ranks refuse a mixed split
++        m.tcfg.family = @import("mhc_split.zig").combineAgreement(@import("idx_split.zig").agreement(&@import("serve_knobs.zig").env), &@import("serve_knobs.zig").env);
+         m.driver = try cuda.Driver.open();
+         errdefer if (!keep_owner) m.driver.close();
+         try @import("dev_arena.zig").applySchedule(&m.driver, @intCast(m.tcfg.device)); // TF_CUDA_SCHED
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index cd21859813..04c366d9be 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 110, 60, 34, 55 }, counts);
++    try t.expectEqual([4]usize{ 111, 60, 34, 55 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index 52c1a8d332..9132d91ee4 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -152,8 +152,9 @@ pub fn plan(f: *Forward, p: *buffers.Plan, rows: u32) !void {
+ /// The forward's prefill programs at `rows` (`plan` without the workspace).
+ pub fn planPrograms(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u32) !void {
+     // The second streams buffer runs at up to split_rows rows, so plan a program there too.
++    const split_below: u32 = if (f.opts.mhc_pf_split) @intCast(@import("mhc_split.zig").min_rows - 1) else 0;
+     const pf_below: u32 = if (f.opts.mhc_pf_fused) @intCast(block_prefill.pf_rows - 1) else 0;
+-    const sizes = [_]u32{ rows, pf_below, 64, @intCast(block_prefill.split_rows), 17, 16 };
++    const sizes = [_]u32{ rows, split_below, pf_below, 64, @intCast(block_prefill.split_rows), 17, 16 };
+     for (sizes, 0..) |n, i| {
+         if (n == 0 or n > rows) continue; // no segment is that long
+         if (i > 0 and n == sizes[i - 1]) continue;
+@@ -200,9 +201,11 @@ fn planReplay(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u32) !vo
+     var ea = std.heap.ArenaAllocator.init(f.gpa);
+     defer ea.deinit();
+     try p.add(try block_prefill.emitReplay(ea.allocator(), f.cfg, f.widths, image_opts.planOptions(f), enc, rows, 0, .encoder));
+-    if (f.opts.mhc_pf_fused and block_prefill.pf_rows - 1 < rows) {
+-        try p.add(try block_prefill.emitReplay(ea.allocator(), f.cfg, f.widths, image_opts.planOptions(f), enc, @intCast(block_prefill.pf_rows - 1), 0, .encoder));
+-    }
++    const sb: u32 = if (f.opts.mhc_pf_split) @intCast(@import("mhc_split.zig").min_rows - 1) else 0;
++    const fb: u32 = if (f.opts.mhc_pf_fused) @intCast(block_prefill.pf_rows - 1) else 0;
++    for ([_]u32{ sb, fb }) |n_below| if (n_below > 0 and n_below < rows) {
++        try p.add(try block_prefill.emitReplay(ea.allocator(), f.cfg, f.widths, image_opts.planOptions(f), enc, n_below, 0, .encoder));
++    };
+     for ([_]u32{ 16, 17, 32, 33, 64, 65, ced.keep }) |m| {
+         if (m > rows) continue;
+         const top = try lastStart(f, dec, m, .decoder);
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_glue.zig b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+index 6fa30b62c2..696285f3c8 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+@@ -201,6 +201,9 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
+     if (eql(u8, step, "pf_seg")) return segGlue(f, r, c);
+     if (eql(u8, step, "mpositions")) return runPositions(f, r, c);
+     if (eql(u8, step, "ced_stash") or eql(u8, step, "ced_load")) return stashCopy(f, r, c, eql(u8, step, "ced_stash"));
++    if (eql(u8, step, "mhc_swap")) return @import("mhc_split_glue.zig").swap(f, r, c);
++    if (eql(u8, step, "mhc_gather_out")) return @import("mhc_split_glue.zig").gatherOut(f, r, c);
++    if (eql(u8, step, "mhc_sync_tail")) return @import("mhc_split_glue.zig").syncTail(f, r, c);
+     if (eql(u8, step, "zeros")) return zero(r, try r.tensorAddr(x[0].arg.t), bytesOf(x[0].arg.t));
+     if (eql(u8, step, "image_keep")) return (try hooks.vision()).keep(f, r, c);
+     if (eql(u8, step, "image_split") or eql(u8, step, "image_merge")) return (try hooks.vision()).split(f, r, c, eql(u8, step, "image_merge"));
+diff --git a/zig/src/families/deepseek_v41/gate_decode_tp.zig b/zig/src/families/deepseek_v41/gate_decode_tp.zig
+index 4953cf97d0..f2f9bf52e8 100644
+--- a/zig/src/families/deepseek_v41/gate_decode_tp.zig
++++ b/zig/src/families/deepseek_v41/gate_decode_tp.zig
+@@ -40,7 +40,7 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, pack_dir: []const u8, ref: []con
+     const a = arena.allocator();
+     const cwd = std.Io.Dir.cwd();
+     var tcfg = try tp.Config.fromEnv();
+-    tcfg.family = @import("idx_split.zig").agreement(&@import("serve_knobs.zig").env); // as cuda_model.zig
++    tcfg.family = @import("mhc_split.zig").combineAgreement(@import("idx_split.zig").agreement(&@import("serve_knobs.zig").env), &@import("serve_knobs.zig").env);
+     const rank = tcfg.rank;
+     const world = tcfg.world;
+     try cwd.createDirPath(io, out_dir);
+diff --git a/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig b/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig
+index 700c5e48aa..da78024090 100644
+--- a/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig
++++ b/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig
+@@ -7,6 +7,7 @@ const bp = @import("block_prefill.zig");
+ const buffers = @import("buffers.zig");
+ const check = @import("calls_check.zig");
+ const pk = @import("serve_knobs.zig");
++const mhc_split = @import("mhc_split.zig");
+ const Config = @import("config.zig").Config;
+ 
+ test {
+@@ -93,3 +94,157 @@ test "TF_DSV41_MHC_PF_FUSED: replaces mhc_pf.run + _finish_k and postOnly _site
+     try testing.expectEqual(@as(usize, 0), count(ov_calls, "_finish_k"));
+     try testing.expectEqual(@as(usize, 8), count(ov_calls, "tf_dsv41_mhc_pf_v1.fused")); // 2 non-post + 3 boundaries * 2
+ }
++
++test "mhc_split: Cut monotonicity, swapPlan, agreement digest and engages gating" {
++    defer Fake.pairs = &.{};
++    var prev_big: i64 = 0;
++    for ([_]i64{ 512, 513, 514, 1023, 2048, 4716, 4717, 8063, 8064 }) |n| {
++        const c = mhc_split.Cut.of(n);
++        try testing.expect(c.valid());
++        try testing.expectEqual(n, c.rows(0) + c.rows(1));
++        try testing.expect(c.big() >= prev_big);
++        prev_big = c.big();
++        const s0 = c.swapPlan(0);
++        const s1 = c.swapPlan(1);
++        try testing.expectEqual(s0.count, s1.count);
++        try testing.expectEqual(c.big(), s0.count);
++        try testing.expectEqual(s0.send_row, s1.own_row); // rank 0 sends rank 1's exact slice
++        try testing.expect(s1.send_row == 0 and s1.count >= s0.own_rows); // rank 1 sends [0, h0) at row 0
++    }
++    try testing.expect(mhc_split.Cut.of(8064).big() == mhc_split.Cut.of(8063).big());
++    try testing.expect(mhc_split.Cut.of(4716).even());
++    try testing.expect(!mhc_split.Cut.of(4717).even());
++
++    const base: [32]u8 = @splat(0x5a);
++    Fake.pairs = &.{};
++    try testing.expect(mhc_split.combineAgreement(null, &Fake.get) == null);
++    try testing.expectEqualSlices(u8, &base, &mhc_split.combineAgreement(base, &Fake.get).?);
++    Fake.pairs = &.{.{ "TF_DSV41_MHC_PF_SPLIT", "0" }};
++    try testing.expectEqualSlices(u8, &base, &mhc_split.combineAgreement(base, &Fake.get).?);
++    Fake.pairs = &.{.{ "TF_DSV41_MHC_PF_SPLIT", "1" }};
++    const d1 = mhc_split.combineAgreement(base, &Fake.get).?;
++    const d1_nil = mhc_split.combineAgreement(null, &Fake.get).?;
++    try testing.expect(!std.mem.eql(u8, &base, &d1));
++    try testing.expect(!std.mem.eql(u8, &d1, &d1_nil));
++    Fake.pairs = &.{.{ "TF_DSV41_MHC_PF_SPLIT", "bad" }};
++    const dbad = mhc_split.combineAgreement(base, &Fake.get).?;
++    try testing.expect(!std.mem.eql(u8, &d1, &dbad));
++
++    try testing.expect(mhc_split.engages(true, 2, true, false, false, 512, 0, false, false, false, false, 5120, 4));
++    try testing.expect(!mhc_split.engages(false, 2, true, false, false, 512, 0, false, false, false, false, 5120, 4));
++    try testing.expect(!mhc_split.engages(true, 1, true, false, false, 512, 0, false, false, false, false, 5120, 4));
++    try testing.expect(!mhc_split.engages(true, 4, true, false, false, 512, 0, false, false, false, false, 5120, 4));
++    try testing.expect(!mhc_split.engages(true, 2, true, false, false, 511, 0, false, false, false, false, 5120, 4));
++    try testing.expect(!mhc_split.engages(true, 2, false, false, false, 512, 0, false, false, false, false, 5120, 4));
++    try testing.expect(!mhc_split.engages(true, 2, true, true, false, 512, 0, false, false, false, false, 5120, 4));
++    try testing.expect(!mhc_split.engages(true, 2, true, false, false, 512, 2, false, false, false, false, 5120, 4));
++    try testing.expect(!mhc_split.engages(true, 2, true, false, false, 512, 0, true, false, false, false, 5120, 4));
++    try testing.expect(!mhc_split.engages(true, 2, true, false, false, 512, 0, false, false, false, true, 5120, 4));
++}
++
++fn findCall(cs: []const calls.Call, name: []const u8) ?usize {
++    for (cs, 0..) |c, i| if (std.mem.eql(u8, c.name, name)) return i;
++    return null;
++}
++
++test "TF_DSV41_MHC_PF_SPLIT: both-rank emission parity, zero-copy g0/g1 order, tail sync and plan coverage" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w = try widths(a);
++    const layers = [_]u32{ 0, 1, 2 }; // layer 1 is Engram, layer 2 is kv source -> encoderEnd
++    for ([_]bool{ false, true }) |fused| {
++        for ([_]i64{ 512, 513 }) |n| {
++            const o0: block.Options = .{
++                .limit = 8192,
++                .rope_rows = 8192 + 2048,
++                .prefill_rows = 2048,
++                .world = 2,
++                .rank = 0,
++                .gm_v2 = .one,
++                .mhc_pf_fused = fused,
++                .mhc_pf_split = true,
++            };
++            var o1 = o0;
++            o1.rank = 1;
++            const c0 = try bp.emitReplay(a, &cfg, &w, o0, &layers, n, 0, .encoder);
++            const c1 = try bp.emitReplay(a, &cfg, &w, o1, &layers, n, 0, .encoder);
++            // 0 full exchanges; 4 half-row swaps (L0 attn/moe, L1 attn/moe), 4 gather_out, 1 sync_tail
++            try testing.expectEqual(@as(usize, 0), count(c0, "glue.exchange"));
++            try testing.expectEqual(@as(usize, 4), count(c0, "glue.mhc_swap"));
++            try testing.expectEqual(@as(usize, 4), count(c1, "glue.mhc_swap"));
++            try testing.expectEqual(@as(usize, 4), count(c0, "glue.mhc_gather_out"));
++            try testing.expectEqual(@as(usize, 4), count(c1, "glue.mhc_gather_out"));
++            try testing.expectEqual(@as(usize, 1), count(c0, "glue.mhc_sync_tail"));
++            try testing.expectEqual(@as(usize, 1), count(c1, "glue.mhc_sync_tail"));
++            try testing.expect(findCall(c0, "glue.mhc_sync_tail").? < findCall(c0, "glue.ced_stash").?);
++            // Engram _fuse_dec grid matches each rank's half
++            const cut = mhc_split.Cut.of(n);
++            const f0 = c0[findCall(c0, "_fuse_dec").?];
++            const f1 = c1[findCall(c1, "_fuse_dec").?];
++            try testing.expectEqual(cut.rows(0), f0.grid[0]);
++            try testing.expectEqual(cut.rows(1), f1.grid[0]);
++            // pack_pair is false when fused, true when non-fused
++            const sw0 = c0[findCall(c0, "glue.mhc_swap").?];
++            try testing.expectEqual(!fused, sw0.args[3].arg.b);
++            if (fused) {
++                // First fused call is replicated site1 (n rows); second is sharded boundary (cut.rows rows)
++                var seen: usize = 0;
++                for (c0, 0..) |c, idx| if (std.mem.eql(u8, c.name, "tf_dsv41_mhc_pf_v1.fused")) {
++                    seen += 1;
++                    if (seen == 1) try testing.expectEqual(n, c.args[16].arg.i);
++                    if (seen == 2) {
++                        const peer = c1[idx];
++                        try testing.expectEqual(cut.rows(0), c.args[16].arg.i);
++                        try testing.expectEqual(cut.rows(1), peer.args[16].arg.i);
++                        // Rank 0: g0=L.part (own), g1=L.mhc.swap (peer); rank 1: g0=L.mhc.swap (peer), g1=L.part (own)
++                        try testing.expectEqualStrings("L.part", c.args[2].arg.t.role.buf);
++                        try testing.expectEqualStrings("L.mhc.swap", c.args[3].arg.t.role.buf);
++                        try testing.expectEqualStrings("L.mhc.swap", peer.args[2].arg.t.role.buf);
++                        try testing.expectEqualStrings("L.part", peer.args[3].arg.t.role.buf);
++                        try testing.expectEqual(@as(i64, cut.big() * 5120 * 2), c.args[3].arg.t.offset);
++                        try testing.expectEqual(@as(i64, 0), peer.args[2].arg.t.offset);
++                    }
++                };
++            }
++        }
++    }
++    // Whole-mode final() with head=true and split packs the last MoE swap and gathers w.out.
++    const whole_o: block.Options = .{
++        .limit = 8192,
++        .rope_rows = 8192 + 2048,
++        .prefill_rows = 2048,
++        .world = 2,
++        .rank = 0,
++        .gm_v2 = .one,
++        .mhc_pf_fused = true,
++        .mhc_pf_split = true,
++    };
++    const w0 = try bp.emitPrefill(a, &cfg, &w, whole_o, &[_]u32{ 0, 1 }, 513, 0, true);
++    try testing.expectEqual(@as(usize, 4), count(w0, "glue.mhc_swap"));
++    try testing.expectEqual(@as(usize, 4), count(w0, "glue.mhc_gather_out")); // 3 sharded sites + final
++    try testing.expectEqual(@as(usize, 0), count(w0, "glue.mhc_sync_tail"));
++    var last_sw: usize = 0;
++    for (w0, 0..) |c, i| if (std.mem.eql(u8, c.name, "glue.mhc_swap")) {
++        last_sw = i;
++    };
++    try testing.expect(w0[last_sw].args[3].arg.b); // packed for Triton final()
++    // Plan at 8064 + 511 + 255 covers every role needed by 8063, 513, 511, 255.
++    var plan_o = whole_o;
++    plan_o.prefill_rows = 8064;
++    plan_o.pf4k = true;
++    plan_o.pf8k = true;
++    var plan: buffers.Plan = .{ .a = a };
++    for ([_]i64{ 8064, 511, 255 }) |sz| {
++        try plan.add(try bp.emitReplay(a, &cfg, &w, plan_o, &layers, sz, 0, .encoder));
++    }
++    for ([_]i64{ 8063, 513, 512, 511, 255 }) |sz| {
++        var need: buffers.Plan = .{ .a = a };
++        try need.add(try bp.emitReplay(a, &cfg, &w, plan_o, &layers, sz, 0, .encoder));
++        for (need.sizes.keys(), need.sizes.values()) |k, v| {
++            const have = plan.sizes.get(k) orelse 0;
++            try testing.expect(have >= v);
++        }
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/mhc_split.zig b/zig/src/families/deepseek_v41/mhc_split.zig
+new file mode 100644
+index 0000000000..fb4801fcba
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/mhc_split.zig
+@@ -0,0 +1,113 @@
++//! TF_DSV41_MHC_PF_SPLIT: row-sharded TP=2 prefill mHC state (h0 = n / 2, monotonic big = (n + 1) / 2).
++
++const std = @import("std");
++const ced = @import("ced.zig");
++
++pub const name: [:0]const u8 = "TF_DSV41_MHC_PF_SPLIT";
++
++/// Minimum segment rows to engage: both halves are at least 256 (>= pf_rows and >= ced.ring).
++pub const min_rows: i64 = 512;
++
++comptime {
++    std.debug.assert(@divFloor(min_rows, 2) >= 256 and @divFloor(min_rows, 2) >= ced.ring);
++}
++
++pub const Get = *const fn ([]const u8) ?[]const u8;
++
++pub fn enabled(get: Get) !bool {
++    return @import("sys").environment.value(bool, "TF_DSV41_MHC_PF_SPLIT", get("TF_DSV41_MHC_PF_SPLIT"), false);
++}
++
++/// Folds TF_DSV41_MHC_PF_SPLIT into the TP bootstrap family digest; returns `base` unchanged when off.
++pub fn combineAgreement(base: ?[32]u8, get: Get) ?[32]u8 {
++    const raw = std.mem.trim(u8, get("TF_DSV41_MHC_PF_SPLIT") orelse return base, " \t");
++    if (raw.len == 0 or std.mem.eql(u8, raw, "0")) return base;
++    const tag: []const u8 = if (std.mem.eql(u8, raw, "1")) "1" else "invalid";
++    var out: [32]u8 = undefined;
++    var h = std.crypto.hash.sha2.Sha256.init(.{});
++    if (base) |b| h.update(&b) else h.update(&[_]u8{0});
++    h.update(name ++ "=");
++    h.update(tag);
++    h.final(&out);
++    return out;
++}
++
++pub const Cut = struct {
++    n: i64,
++    h0: i64,
++
++    pub fn of(n: i64) Cut {
++        return .{ .n = n, .h0 = @divFloor(n, 2) };
++    }
++
++    pub fn valid(c: Cut) bool {
++        return c.h0 > 0 and c.h0 <= c.n - c.h0;
++    }
++
++    pub fn mine(c: Cut, rank: u32) [2]i64 {
++        return if (rank == 0) .{ 0, c.h0 } else .{ c.h0, c.n };
++    }
++
++    pub fn rows(c: Cut, rank: u32) i64 {
++        const r = c.mine(rank);
++        return r[1] - r[0];
++    }
++
++    pub fn big(c: Cut) i64 {
++        return c.n - c.h0;
++    }
++
++    pub fn even(c: Cut) bool {
++        return c.h0 == c.n - c.h0;
++    }
++
++    /// Half-row partial swap: after allGather into recv[2, big, D], the peer's slice starts at row 0 of recv[1 - rank].
++    pub const SwapPlan = struct {
++        send_row: i64,
++        count: i64,
++        own_row: i64,
++        own_rows: i64,
++        peer_rank: u32,
++    };
++
++    pub fn swapPlan(c: Cut, rank: u32) SwapPlan {
++        const b = c.big();
++        if (rank == 0) {
++            return .{ .send_row = c.n - b, .count = b, .own_row = 0, .own_rows = c.h0, .peer_rank = 1 };
++        }
++        return .{ .send_row = 0, .count = b, .own_row = c.h0, .own_rows = c.n - c.h0, .peer_rank = 0 };
++    }
++};
++
++pub fn engages(
++    on: bool,
++    world: u32,
++    encoder_or_whole: bool,
++    multi: bool,
++    short: bool,
++    n: i64,
++    pf_overlap: i64,
++    pf_tbo: bool,
++    trace: bool,
++    front_stage: bool,
++    has_taps: bool,
++    hidden: u32,
++    hc_mult: u32,
++) bool {
++    if (!on or world != 2 or !encoder_or_whole or multi or short or n < min_rows) return false;
++    if (pf_overlap >= 2 or pf_tbo or trace or front_stage or has_taps) return false;
++    if (hidden % 8 != 0 or hc_mult != 4) return false;
++    return Cut.of(n).valid();
++}
++
++pub fn hasTargetTap(layers: []const u32, targets: []const u32, taps: bool) bool {
++    if (!taps) return false;
++    for (layers) |L| if (std.mem.indexOfScalar(u32, targets, L) != null) return true;
++    return false;
++}
++
++pub fn glueCut(world: usize, n: i64, h0: i64) error{BadGlue}!Cut {
++    const c: Cut = .{ .n = n, .h0 = h0 };
++    if (world != 2 or !c.valid() or n < min_rows or c.big() < ced.ring) return error.BadGlue;
++    return c;
++}
+diff --git a/zig/src/families/deepseek_v41/mhc_split_glue.zig b/zig/src/families/deepseek_v41/mhc_split_glue.zig
+new file mode 100644
+index 0000000000..0ec989625a
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/mhc_split_glue.zig
+@@ -0,0 +1,104 @@
++//! Runtime glue steps for TF_DSV41_MHC_PF_SPLIT: mhc_swap, mhc_gather_out, mhc_sync_tail.
++
++const std = @import("std");
++const calls = @import("block_calls.zig");
++const ced = @import("ced.zig");
++const mhc_split = @import("mhc_split.zig");
++const run = @import("run.zig");
++const Forward = @import("forward.zig").Forward;
++const pf_glue = @import("forward_prefill_glue.zig");
++
++fn copy(r: *run.Runner, dst: u64, src: u64, bytes: usize) !void {
++    if (bytes == 0) return;
++    try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(dst, src, bytes, r.stream.handle), "cuMemcpyDtoDAsync");
++}
++
++/// glue.mhc_swap(part, recv, h0, pack_pair): allGather peer's half (big * D bf16); pack copies own slice if set.
++pub fn swap(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
++    const x = c.args;
++    if (x.len < 4) return error.BadGlue;
++    const part = x[0].arg.t;
++    const recv = x[1].arg.t;
++    const n: i64 = part.shape[0];
++    const D: i64 = part.shape[1];
++    const cut = try mhc_split.glueCut(f.comm.world(), n, x[2].arg.i);
++    const pack = x[3].arg.b;
++    const big = cut.big();
++    if (D < 1 or part.stride[0] != D or pf_glue.numel(recv) < @as(usize, @intCast(2 * big * D))) return error.BadGlue;
++    const rank = f.comm.rank();
++    const sp = cut.swapPlan(rank);
++    const row_bytes: usize = @intCast(2 * D);
++    const p_addr = try r.tensorAddr(part);
++    const r_addr = try r.tensorAddr(recv);
++    const send_addr = p_addr + @as(usize, @intCast(sp.send_row)) * row_bytes;
++    try f.comm.allGather(send_addr, r_addr, @intCast(sp.count * D), .bf16, r.stream.handle);
++    if (pack) {
++        const dst = r_addr + @as(usize, rank) * @as(usize, @intCast(big)) * row_bytes;
++        const src = p_addr + @as(usize, @intCast(sp.own_row)) * row_bytes;
++        try copy(r, dst, src, @as(usize, @intCast(sp.own_rows)) * row_bytes);
++    }
++}
++
++/// glue.mhc_gather_out(out_s, out, tmp, h0): gathers normed output shards into `out [n, D]` (zero-copy when even).
++pub fn gatherOut(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
++    const x = c.args;
++    if (x.len < 4) return error.BadGlue;
++    const shard = x[0].arg.t;
++    const out = x[1].arg.t;
++    const tmp = x[2].arg.t;
++    const n: i64 = out.shape[0];
++    const D: i64 = out.shape[1];
++    const cut = try mhc_split.glueCut(f.comm.world(), n, x[3].arg.i);
++    const big = cut.big();
++    if (D < 1 or out.stride[0] != D or shard.stride[0] != D) return error.BadGlue;
++    if (pf_glue.numel(shard) < @as(usize, @intCast(big * D))) return error.BadGlue;
++    if (pf_glue.numel(tmp) < @as(usize, @intCast(2 * big * D))) return error.BadGlue;
++    const s_addr = try r.tensorAddr(shard);
++    const o_addr = try r.tensorAddr(out);
++    const count: usize = @intCast(big * D);
++    if (cut.even()) {
++        try f.comm.allGather(s_addr, o_addr, count, .bf16, r.stream.handle);
++        return;
++    }
++    const t_addr = try r.tensorAddr(tmp);
++    const row_bytes: usize = @intCast(2 * D);
++    try f.comm.allGather(s_addr, t_addr, count, .bf16, r.stream.handle);
++    const r0_bytes: usize = @intCast(cut.h0 * 2 * D);
++    const r1_bytes: usize = @intCast((n - cut.h0) * 2 * D);
++    try copy(r, o_addr, t_addr, r0_bytes);
++    try copy(r, o_addr + r0_bytes, t_addr + @as(usize, @intCast(big)) * row_bytes, r1_bytes);
++}
++
++/// glue.mhc_sync_tail(x, c0, c1, c2, tmp_x, tmp_c, h0): copies rank 1's last ced.ring rows to rank 0.
++pub fn syncTail(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
++    const a = c.args;
++    if (a.len < 7) return error.BadGlue;
++    const x = a[0].arg.t;
++    const n: i64 = x.shape[0];
++    const D4: i64 = x.shape[1];
++    _ = try mhc_split.glueCut(f.comm.world(), n, a[6].arg.i);
++    const k: i64 = ced.ring;
++    const off_rows: usize = @intCast(n - k);
++    const rank = f.comm.rank();
++    const s = r.stream.handle;
++    const tx = try r.tensorAddr(a[4].arg.t);
++    const tc = try r.tensorAddr(a[5].arg.t);
++    if (pf_glue.numel(a[4].arg.t) < @as(usize, @intCast(2 * k * D4))) return error.BadGlue;
++    if (pf_glue.numel(a[5].arg.t) < @as(usize, @intCast(2 * k * 16))) return error.BadGlue;
++    {
++        const row_b: usize = @intCast(D4 * 2);
++        const bytes: usize = @intCast(k * D4 * 2);
++        const xa = try r.tensorAddr(x) + off_rows * row_b;
++        try f.comm.allGather(xa, tx, @intCast(k * D4), .bf16, s);
++        if (rank == 0) try copy(r, xa, tx + bytes, bytes);
++    }
++    inline for (.{ .{ 1, 4 }, .{ 2, 4 }, .{ 3, 16 } }) |pair| {
++        const t = a[pair[0]].arg.t;
++        const cols: i64 = pair[1];
++        const row_b: usize = @intCast(cols * 4);
++        const bytes: usize = @intCast(k * cols * 4);
++        const ta = try r.tensorAddr(t) + off_rows * row_b;
++        try f.comm.allGather(ta, tc, @intCast(k * cols), .f32, s);
++        if (rank == 0) try copy(r, ta, tc + bytes, bytes);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index 460a5d1ace..682cb49a4a 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -98,6 +98,9 @@ pub fn mhcPfFused(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_MHC_PF_FUSED", get("TF_DSV41_MHC_PF_FUSED"), false);
+ }
+ 
++/// TF_DSV41_MHC_PF_SPLIT (0 / 1, default 0): row-shard TP=2 prefill mHC state (mhc_split.zig).
++pub const mhcPfSplit = @import("mhc_split.zig").enabled;
++
+ /// TF_DSV41_GM_GU2 (0 / 1, with TF_DSV41_GM_V2=1): a 4,096-row segment's routed gate / up at x3gm's 128-member tile.
+ pub fn gmGu2(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_GM_GU2", get("TF_DSV41_GM_GU2"), false);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 23bf833213..9345d411d4 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -12,6 +12,7 @@ const idxIota = pk.idxIota;
+ const kvNormStore = pk.kvNormStore;
+ const mhcPfRows = pk.mhcPfRows;
+ const mhcPfFused = pk.mhcPfFused;
++const mhcPfSplit = pk.mhcPfSplit;
+ const mhcSiteRows = pk.mhcSiteRows;
+ const pfBigRows = pk.pfBigRows;
+ const pfDense = pk.pfDense;
+@@ -77,6 +78,8 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.mhc_site_rows = try mhcSiteRows(&env);
+     f.opts.mhc_pf_fused = try mhcPfFused(&env);
+     if (f.opts.mhc_pf_fused) std.log.scoped(.dsv41).info("mhc: fused single-pass prefill site+finish and CUDA post-only (TF_DSV41_MHC_PF_FUSED)", .{});
++    f.opts.mhc_pf_split = try mhcPfSplit(&env);
++    if (f.opts.mhc_pf_split) std.log.scoped(.dsv41).info("mhc: row-sharded TP=2 prefill state (TF_DSV41_MHC_PF_SPLIT)", .{});
+     if (f.opts.mhc_site_rows > 0) std.log.scoped(.dsv41).info("mhc: prefill boundary sites in pieces of about {d} rows", .{f.opts.mhc_site_rows});
+     if (f.opts.gm_gu2 and f.opts.gm_v2 != .one) {
+         std.log.scoped(.dsv41).err("TF_DSV41_GM_GU2=1 needs TF_DSV41_GM_V2=1 (x3gm v2's one plan a block)", .{});
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 7682369d12..efa20262d3 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -22,6 +22,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_GM_FP8_V2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ATTN_SWA_DIRECT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MHC_PF_FUSED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_MHC_PF_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MHC_PROJ_DEFER", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15 }, .forms = "0, 1..5 (all), or 11..15 (backbone-only)" },
+     .{ .name = "TF_DSV41_MHC_PROJ_MIN_ROWS", .scope = .dsv41, .kind = .u32, .max = 64, .forms = "a whole count 0..64 (default 0)" },
+     .{ .name = "TF_DSV41_MHC_PROJ_SPIN", .scope = .dsv41, .kind = .u32, .max = 100000, .forms = "a whole count 0..100000 (default 2048)" },

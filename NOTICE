@@ -266,6 +266,19 @@ MiaAI-Lab DeepSeek-V4.1-Flash-1214 2x DGX Sparks recipe (patches/0021, patches/0
       merged dff7c15719f51184e63b744e124d30e055df0d71) — bounded indexed suffix copy drafting
       (TF_INDEXED_SUFFIX; CHANGELOG.md and PR #8504 omitted; preserves 0022 make_with_prediction).
 
+  Wave 7A–7C prefill engine optimizations (patches/0068..0075):
+    All eight patches are 100% original clean-room Apache License 2.0 work in this repository (zero
+    third-party code and zero AGPL-3.0-only code; no new third-party notices required):
+    - patches/0068..0070 (Wave 7A): x3gm_fp8 BF16 down output and streaming BF16 combine kernels,
+      fused per-128-block E4M3 quantization in gateup epilogue (168-byte Fp8Args ABI), pipelined
+      MMA/decode with fast 32-bit EXL3 unpack (FastMap), and opt-in BM=128 tiles (TF_DSV41_GM_FP8_V2).
+    - patches/0071..0072 (Wave 7B): opt-in bit-exact single-pass prefill mHC site+finish and CUDA
+      post-only (TF_DSV41_MHC_PF_FUSED), and opt-in bit-exact TP=2 row-sharded prefill mHC state
+      (TF_DSV41_MHC_PF_SPLIT).
+    - patches/0073..0075 (Wave 7C): pfdense_fp8 BM=256 3-stage kernels, restored L2 weight caching
+      and L2-aware fp8Group dispatch, paired pfd_rot_quant2_e4m3 (Seg.projPair), pre-sized
+      longpf.evenRows, and opt-in 4K/8K prefill workspace retention (TF_DSV41_PF_KEEP_WS).
+
 MMLU (bench/data/mmlu200.jsonl)
   200 questions of the MMLU test set (Hendrycks et al., https://github.com/hendrycks/test), MIT License.
 

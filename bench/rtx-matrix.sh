@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Generic RTX TP=X profiling and env matrix (arms A0..A5, ~10 minutes total).
+# Generic RTX TP=X profiling and env matrix (arms A0..A7; default A0..A5).
 #
 # Runs each arm with:
 #   - calib-zig-*.json snapshot before the run (and optional backup/clear between arms)
@@ -16,9 +16,13 @@
 #   A0  Clean baseline (4K, FP16/BF16, 4M Engram cache, 1 MiB mailbox, calib_stat=min)
 #   A1  A0 + prefill FP8/TC (PF_DENSE_FP8=1, RG_TC=1, GM_FP8=1)
 #   A2  A1 + 8K prefill + Engram dedup + ENGRAM_CACHE (default 33554432)
-#   A3  A2 + BRANCHES=1 + 16 MiB mailbox + LL mailbox (default 128) + PF_OVERLAP (default 4 on TP=2)
-#   A4  A3 + decode fusion (X3LD_EPI=1, LIN2_CLUSTER=1)
+#   A3  A2 + BRANCHES=1 + 16 MiB mailbox + LL mailbox (default 0; set LL_KB=128 to bisect) + PF_OVERLAP
+#   A4  A3 + LIN2_CLUSTER=1 (+ X3LD_EPI, default 0; set X3LD_EPI=1 to bisect)
 #   A5  A0 + GRAPHS=0 + rank-0 TF_DSV41_PROFILE (eager per-kernel GPU waterfall; run without nsys first)
+#   A6  Clean 4K + FP8/TC + Engram dedup/cache + promoted Wave 6 defaults (A6-best; LL_KB=0, X3LD_EPI=0)
+#   A7  A6 + Wave 7 opt-ins (GM_FP8_V2=1, MHC_PF_FUSED=1, MHC_PF_SPLIT=1 on TP=2 with PF_OVERLAP=0, PF_KEEP_WS)
+# Note: TF_DSV41_PF_DENSE_TABLE is unset on every arm so Wave 6B's SM-aware heuristic runs on sm_120.
+# Note: For TF_DSV41_STREAM_RB=4, set it in CONFIG and run --check-aot to compile the _stream_rb4 cubin.
 #
 # Environment variables:
 #   CONFIG             Base env file for docker/native runners (default: config/prod-zig.env)
@@ -39,8 +43,10 @@
 #   REPS               speed.py --reps (default: 1)
 #   EXTRA_SPEED_ARGS   Optional whitespace-separated extra flags for speed.py
 #   ENGRAM_CACHE       TF_DSV41_ENGRAM_CACHE for A2..A4 (default: 33554432; use 4194304 on <128 GiB RAM)
-#   LL_KB              TF_TP_MAILBOX_LL_KB for A3..A4 (default: 128; try 64 or 128)
-#   PF_OVERLAP         TF_DSV41_PF_OVERLAP for A3..A4 on TP=2 (default: 4; set 0 to isolate decode LL_KB)
+#   LL_KB              TF_TP_MAILBOX_LL_KB for A3..A4 (default: 0; 128 regressed multi-stream ~15-20% on PCIe NODE)
+#   X3LD_EPI           TF_DSV41_X3LD_EPI for A4 (default: 0; 1 regressed calib v16 and prefill on sm_120)
+#   PF_OVERLAP         TF_DSV41_PF_OVERLAP for A3..A4 and A6 on TP=2 (default: 4; A7 forces 0 for MHC_PF_SPLIT)
+#   PF_KEEP_WS         TF_DSV41_PF_KEEP_WS for A7 (default: 0; set 1 to A/B retained workspace, see ds-perf #106)
 #   DMON_INTERVAL      Telemetry sampling interval in seconds (default: 1)
 #   TELEMETRY          1 to run nvidia-smi dmon + iostat, 0 to skip (default: 1)
 #   READY_TIMEOUT      Seconds to wait for /health per arm (default: 1800)
@@ -83,8 +89,10 @@ STREAMS=${STREAMS:-2,4}
 REPS=${REPS:-1}
 EXTRA_SPEED_ARGS=${EXTRA_SPEED_ARGS:-}
 ENGRAM_CACHE=${ENGRAM_CACHE:-33554432}
-LL_KB=${LL_KB:-128}
+LL_KB=${LL_KB:-0}
+X3LD_EPI=${X3LD_EPI:-0}
 PF_OVERLAP=${PF_OVERLAP:-4}
+PF_KEEP_WS=${PF_KEEP_WS:-0}
 DMON_INTERVAL=${DMON_INTERVAL:-1}
 TELEMETRY=${TELEMETRY:-1}
 READY_TIMEOUT=${READY_TIMEOUT:-1800}
@@ -94,7 +102,7 @@ CLEAR_CALIB=${CLEAR_CALIB:-0}
 DRY_RUN=${DRY_RUN:-0}
 
 die() { echo "rtx-matrix: $*" >&2; exit 2; }
-usage() { sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'; }
 
 redact_stream() {
     python3 -u "$ROOT/scripts/redact.py" text
@@ -109,16 +117,16 @@ while (($# > 0)); do
         --list) list_only=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         --env)
-            (($# >= 2)) || die "--env requires an arm name (A0..A5)"
+            (($# >= 2)) || die "--env requires an arm name (A0..A7)"
             print_env_arm=$2
             shift 2
             ;;
-        A0|A1|A2|A3|A4|A5) arms+=("$1"); shift ;;
-        *) die "unknown argument or arm: $1 (expected A0..A5 or --help)" ;;
+        A0|A1|A2|A3|A4|A5|A6|A7) arms+=("$1"); shift ;;
+        *) die "unknown argument or arm: $1 (expected A0..A7 or --help)" ;;
     esac
 done
 if [[ "$list_only" == 1 ]]; then
-    sed -n '16,21p' "$0" | sed 's/^# \{0,2\}//'
+    sed -n '16,23p' "$0" | sed 's/^# \{0,2\}//'
     exit 0
 fi
 if ((${#arms[@]} == 0)); then
@@ -195,14 +203,26 @@ emit_arm_env() {
         "TF_DSV41_BRANCHES=0"
         "TF_TP_MAILBOX_MAX_KB=1024"
         "TF_TP_MAILBOX_LL_KB=0"
+        "TF_TP_MAILBOX_CE_KB=0"
         "TF_DSV41_PF_OVERLAP=0"
         "TF_DSV41_X3LD_EPI=0"
         "TF_DSV41_LIN2_CLUSTER=0"
+        "TF_DSV41_L2PF=0"
+        "TF_DSV41_ATTN_SPLIT_ROWS=2"
+        "TF_DSV41_ATTN_SPLIT_SWA_ROWS=2"
+        "TF_DSV41_ATTN_SPLIT_P2=0"
+        "TF_DSV41_ATTN_SWA_DIRECT=0"
+        "TF_DSV41_MHC_PROJ_DEFER=0"
+        "TF_DSV41_PF_TBO_GM_SMS=0"
+        "TF_DSV41_GM_FP8_V2=0"
+        "TF_DSV41_MHC_PF_FUSED=0"
+        "TF_DSV41_MHC_PF_SPLIT=0"
+        "TF_DSV41_PF_KEEP_WS=0"
         "TF_DSV41_GRAPHS=1"
     )
     case "$arm" in
         A0) ;;
-        A1|A2|A3|A4)
+        A1|A2|A3|A4|A6|A7)
             raw+=(
                 "TF_DSV41_PF_DENSE_FP8=1"
                 "TF_DSV41_RG_TC=1"
@@ -240,8 +260,44 @@ emit_arm_env() {
     esac
     if [[ "$arm" == A4 ]]; then
         raw+=(
-            "TF_DSV41_X3LD_EPI=1"
+            "TF_DSV41_X3LD_EPI=$X3LD_EPI"
             "TF_DSV41_LIN2_CLUSTER=1"
+        )
+    fi
+    if [[ "$arm" == A6 || "$arm" == A7 ]]; then
+        raw+=(
+            "TF_DSV41_ENGRAM_DEDUP=1"
+            "TF_DSV41_ENGRAM_CACHE=$ENGRAM_CACHE"
+            "TF_DSV41_BRANCHES=1"
+            "TF_TP_MAILBOX_MAX_KB=40960"
+            "TF_TP_MAILBOX_LL_KB=0"
+            "TF_TP_MAILBOX_CE_KB=1024"
+            "TF_DSV41_PF_OVERLAP=$ov"
+            "TF_DSV41_X3LD_EPI=0"
+            "TF_DSV41_LIN2_CLUSTER=1"
+            "TF_DSV41_L2PF=1"
+            "TF_DSV41_L2PF_MB=64"
+            "TF_DSV41_L2PF_PACE_GBPS=1200"
+            "TF_DSV41_L2PF_PACE_CTAS=12"
+            "TF_DSV41_ATTN_SPLIT_ROWS=8"
+            "TF_DSV41_ATTN_SPLIT_SWA_ROWS=8"
+            "TF_DSV41_ATTN_SPLIT_P2=1"
+            "TF_DSV41_ATTN_SWA_DIRECT=1"
+            "TF_DSV41_MHC_PROJ_DEFER=11"
+            "TF_DSV41_PF_TBO_GM_SMS=148"
+        )
+    fi
+    if [[ "$arm" == A7 ]]; then
+        local split=0
+        if ((WORLD == 2)); then
+            split=1
+        fi
+        raw+=(
+            "TF_DSV41_PF_OVERLAP=0"
+            "TF_DSV41_GM_FP8_V2=1"
+            "TF_DSV41_MHC_PF_FUSED=1"
+            "TF_DSV41_MHC_PF_SPLIT=$split"
+            "TF_DSV41_PF_KEEP_WS=$PF_KEEP_WS"
         )
     fi
     local -a keys=()
@@ -258,6 +314,7 @@ emit_arm_env() {
     for k in "${keys[@]}"; do
         printf '%s=%s\n' "$k" "${vals[$k]}"
     done
+    printf 'unset TF_DSV41_PF_DENSE_TABLE\n'
     if [[ "$KEEP_SESSION_DISK" != 1 ]]; then
         printf 'unset TF_DSV41_SESSION_DISK\n'
     fi
@@ -325,7 +382,7 @@ if [[ "$RUNNER" == external && ${#arms[@]} -gt 1 ]]; then
     die "RUNNER=external runs one arm at a time (pass a single arm, e.g. RUNNER=external bench/rtx-matrix.sh A0)"
 fi
 if ((WORLD != 2)); then
-    echo "rtx-matrix: note: WORLD=$WORLD != 2, so TF_DSV41_PF_OVERLAP is forced to 0 on A3/A4" >&2
+    echo "rtx-matrix: note: WORLD=$WORLD != 2, so TF_DSV41_PF_OVERLAP is forced to 0 on A3/A4/A6 (and MHC_PF_SPLIT on A7)" >&2
 fi
 
 mkdir -p "$OUT_DIR"

@@ -1,0 +1,601 @@
+From 87930d3ced9ce4c15453cc16db4bfa925bdb6fae Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:29:52 +0700
+Subject: [PATCH 69/75] cuda(x3gm_fp8): fuse per-128-block E4M3 quant into
+ gateup epilogue
+
+Quantize gateup's rotated SwiGLU output directly from FP32 to k16-permuted E4M3 inside the epilogue warp using a per-128-column block scale xsd[row, nb] (5 warp shuffles, zero extra barriers), retiring tf_dsv41_x3gm_quant_f16_e4m3 and eliminating the intermediate FP16 s.ex.xg round-trip (~111.5 MiB write + read saved at 8K, plus avoiding intermediate FP16 rounding and 65504 saturation).
+
+In tf_dsv41_x3gm_fp8_dn, prefetch each 128-column block's row scales into an 8-byte-aligned shared sc_sh[BM] buffer on even k-stages and fold two-stage partial accumulators into acc via FMA on odd k-stages (zero extra syncthreads, exact 1x128 blockwise scaling). Extend Fp8Args with xsd (160 -> 168 bytes), size s.ex.xsd as [P, I/128], update replay validation and block_test.zig, and zero gateup contract usage pending ptxas measurement.
+---
+ zig/kernels/cuda/exl3_block/x3gm_fp8.cuh      | 149 ++++++++++--------
+ zig/src/core/contract/dsv41_pending_1.zig     |   3 +-
+ .../deepseek_v41/block_prefill_moe.zig        |   2 +-
+ zig/src/families/deepseek_v41/block_test.zig  |  23 +--
+ .../deepseek_v41/catalog_geometry.zig         |   1 -
+ zig/src/families/deepseek_v41/gm2pf.zig       |  14 +-
+ .../families/deepseek_v41/kernels_gm_fp8.zig  |  28 +---
+ .../deepseek_v41/kernels_replay_experts.zig   |  54 ++++---
+ 8 files changed, 135 insertions(+), 139 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh b/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh
+index 7880c59b3d..f8bfccb631 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh
++++ b/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh
+@@ -37,14 +37,15 @@ struct Fp8Args {
+     const half* sv0;
+     const half* sv1;
+     const half* sd;
+-    half* xd;
++    uint8_t* xd;
+     __nv_bfloat16* y;
++    float* xsd;
+     int K;
+     int N;
+     float limit;
+     int pad_;
+ };
+-static_assert(sizeof(Fp8Args) == 160, "Fp8Args ABI");
++static_assert(sizeof(Fp8Args) == 168, "Fp8Args ABI");
+ 
+ template <int MATS, int XM, int K2, int NSA, int NGR>
+ struct Cfg {
+@@ -166,11 +167,19 @@ __device__ __forceinline__ float block_amax_scale(float amax, int warp, int lane
+     return red[0];
+ }
+ 
+-template <int N8, int MATS, int K2, int NSA, int NGR, typename LoadFn, typename SideFn>
+-__device__ __forceinline__ void kloop(float (&acc)[NG][4], const unsigned char* smem, int S, int mat, int slice,
+-                                      int lr, int lc, const LaneMap<K2>& map, LoadFn&& load_stage, SideFn&& side) {
++template <int N8, int MATS, int K2, int NSA, int NGR, bool BLOCK_SCALE, typename LoadFn, typename SideFn>
++__device__ __forceinline__ void kloop(float (&acc)[NG][4], const unsigned char* smem, float* sc_sh, const float* sc_ptr,
++                                      int sc_row, int nkb, int t, int S, int mat, int slice, int lr, int lc,
++                                      const LaneMap<K2>& map, LoadFn&& load_stage, SideFn&& side) {
+     using C = Cfg<MATS, MATS, K2, NSA, NGR>;
+     constexpr int TW = C::TW, PAIRS = N8 / 2;
++    float tmp[BLOCK_SCALE ? NG : 1][4];
++    if constexpr (BLOCK_SCALE) {
++#pragma unroll
++        for (int n = 0; n < N8; ++n)
++#pragma unroll
++            for (int c = 0; c < 4; ++c) tmp[n][c] = 0.f;
++    }
+ #pragma unroll
+     for (int s = 0; s < NSA - 1; ++s) {
+         if (s < S) load_stage(s);
+@@ -182,32 +191,57 @@ __device__ __forceinline__ void kloop(float (&acc)[NG][4], const unsigned char*
+         side(s);
+         if (s + NSA - 1 < S) load_stage(s + NSA - 1);
+         cp_commit();
++        if constexpr (BLOCK_SCALE) {
++            if ((s & 1) == 0 && (int)threadIdx.x < BM)
++                sc_sh[threadIdx.x] = sc_row >= 0 ? __ldg(sc_ptr + (size_t)sc_row * nkb + (s >> 1)) : 0.f;
++        }
+         const unsigned char* st = smem + (size_t)(s % NSA) * C::STAGE;
+         const uint8_t* A = st + (size_t)mat * BM * K_STEP;
+         const uint32_t* Wd = reinterpret_cast<const uint32_t*>(st + C::A_BYTES) + (size_t)mat * KS * NB * TW +
+                              slice * TW;
++        auto run_stage = [&](auto& dst) {
+ #pragma unroll
+-        for (int kq = 0; kq < KQ; ++kq) {
+-            uint32_t af0[4], af1[4], ae[4];
+-            decode3<K2, 1>(Wd + (kq * 2) * NB * TW, map, af0);
+-            decode3<K2, 1>(Wd + (kq * 2 + 1) * NB * TW, map, af1);
+-            ae[0] = e4m3x4(af0[0], af0[2]);
+-            ae[1] = e4m3x4(af0[1], af0[3]);
+-            ae[2] = e4m3x4(af1[0], af1[2]);
+-            ae[3] = e4m3x4(af1[1], af1[3]);
+-            const int chunk = swz<CPR>(lr, kq * 2 + lc);
++            for (int kq = 0; kq < KQ; ++kq) {
++                uint32_t af0[4], af1[4], ae[4];
++                decode3<K2, 1>(Wd + (kq * 2) * NB * TW, map, af0);
++                decode3<K2, 1>(Wd + (kq * 2 + 1) * NB * TW, map, af1);
++                ae[0] = e4m3x4(af0[0], af0[2]);
++                ae[1] = e4m3x4(af0[1], af0[3]);
++                ae[2] = e4m3x4(af1[0], af1[2]);
++                ae[3] = e4m3x4(af1[1], af1[3]);
++                const int chunk = swz<CPR>(lr, kq * 2 + lc);
+ #pragma unroll
+-            for (int np = 0; np < PAIRS; ++np) {
+-                uint32_t b[4];
+-                ldmatrix4(b, A + (16 * np + lr) * K_STEP + chunk * 16);
+-                mma16832(acc[2 * np], ae, b[0], b[1]);
+-                mma16832(acc[2 * np + 1], ae, b[2], b[3]);
++                for (int np = 0; np < PAIRS; ++np) {
++                    uint32_t b[4];
++                    ldmatrix4(b, A + (16 * np + lr) * K_STEP + chunk * 16);
++                    mma16832(dst[2 * np], ae, b[0], b[1]);
++                    mma16832(dst[2 * np + 1], ae, b[2], b[3]);
++                }
++                if constexpr ((N8 & 1) != 0) {
++                    uint32_t b[2];
++                    ldmatrix2(b, A + (16 * PAIRS + lr) * K_STEP + chunk * 16);
++                    mma16832(dst[2 * PAIRS], ae, b[0], b[1]);
++                }
+             }
+-            if constexpr ((N8 & 1) != 0) {
+-                uint32_t b[2];
+-                ldmatrix2(b, A + (16 * PAIRS + lr) * K_STEP + chunk * 16);
+-                mma16832(acc[2 * PAIRS], ae, b[0], b[1]);
++        };
++        if constexpr (BLOCK_SCALE) {
++            run_stage(tmp);
++            if ((s & 1) != 0) {
++#pragma unroll
++                for (int n = 0; n < N8; ++n) {
++                    const float2 sc = *reinterpret_cast<const float2*>(sc_sh + 8 * n + 2 * t);
++                    acc[n][0] = fmaf(tmp[n][0], sc.x, acc[n][0]);
++                    acc[n][1] = fmaf(tmp[n][1], sc.y, acc[n][1]);
++                    acc[n][2] = fmaf(tmp[n][2], sc.x, acc[n][2]);
++                    acc[n][3] = fmaf(tmp[n][3], sc.y, acc[n][3]);
++                    tmp[n][0] = 0.f;
++                    tmp[n][1] = 0.f;
++                    tmp[n][2] = 0.f;
++                    tmp[n][3] = 0.f;
++                }
+             }
++        } else {
++            run_stage(acc);
+         }
+         cp_wait<NSA - 2>();
+         __syncthreads();
+@@ -215,8 +249,8 @@ __device__ __forceinline__ void kloop(float (&acc)[NG][4], const unsigned char*
+ }
+ 
+ template <int MATS, int K2, int NSA, int NGR, typename SideFn>
+-__device__ __forceinline__ void item(const Fp8Args& a, unsigned char* smem, const int* rows_sh, int e, int cnt,
+-                                     int nb, SideFn&& side) {
++__device__ __forceinline__ void item(const Fp8Args& a, unsigned char* smem, const int* rows_sh, float* sc_sh, int e,
++                                     int cnt, int nb, SideFn&& side) {
+     using C = Cfg<MATS, MATS, K2, NSA, NGR>;
+     constexpr int THREADS = C::THREADS, TW = C::TW, ER = C::ER, W = C::W;
+     constexpr int WCH = MATS * KS * NB * K2;
+@@ -266,8 +300,12 @@ __device__ __forceinline__ void item(const Fp8Args& a, unsigned char* smem, cons
+ #pragma unroll
+         for (int c = 0; c < 4; ++c) acc[n][c] = 0.f;
+ 
++    const int sc_row = (MATS == 1 && (int)threadIdx.x < BM) ? rows_sh[threadIdx.x] : -1;
++    const int nkb = K >> 7;
+     const int n8 = (cnt + 7) >> 3;
+-#define X3GM_FP8_K(G) kloop<G, MATS, K2, NSA, NGR>(acc, smem, S, mat, slice, lr, lc, map, load_stage, side)
++#define X3GM_FP8_K(G)                                                                                                 \
++    kloop<G, MATS, K2, NSA, NGR, MATS == 1>(acc, smem, sc_sh, a.sc0, sc_row, nkb, t, S, mat, slice, lr, lc, map,      \
++                                            load_stage, side)
+     switch (n8) {
+         case 1: X3GM_FP8_K(1); break;
+         case 2: X3GM_FP8_K(2); break;
+@@ -300,11 +338,11 @@ __device__ __forceinline__ void item(const Fp8Args& a, unsigned char* smem, cons
+             const int row = rows_sh[ER * rd + r];
+             const int c0 = 4 * lane;
+             const size_t col = (size_t)e * N + nb * 128 + c0;
+-            const float s0 = a.sc0[row] * HAD;
+             float v[4];
+             *reinterpret_cast<float4*>(v) = *reinterpret_cast<const float4*>(ep + (size_t)r * LDE + c0);
+             tf_exl3::fwht128(v, lane);
+             if constexpr (MATS == 2) {
++                const float s0 = a.sc0[row] * HAD;
+                 const float s1 = a.sc1[row] * HAD;
+                 float u[4];
+                 *reinterpret_cast<float4*>(u) = *reinterpret_cast<const float4*>(ep + ((size_t)ER + r) * LDE + c0);
+@@ -317,14 +355,19 @@ __device__ __forceinline__ void item(const Fp8Args& a, unsigned char* smem, cons
+                     v[j] = act * __half2float(a.sd[col + j]);
+                 }
+                 tf_exl3::fwht128(v, lane);
+-                half2* o = reinterpret_cast<half2*>(a.xd + (size_t)row * N + nb * 128 + c0);
+-                o[0] = __halves2half2(__float2half_rn(v[0] * HAD), __float2half_rn(v[1] * HAD));
+-                o[1] = __halves2half2(__float2half_rn(v[2] * HAD), __float2half_rn(v[3] * HAD));
++                const float f0 = v[0] * HAD, f1 = v[1] * HAD, f2 = v[2] * HAD, f3 = v[3] * HAD;
++                float amax = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
++#pragma unroll
++                for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
++                const float sc = fmaxf(amax, 1e-12f) / 448.f;
++                if (lane == 0) a.xsd[(size_t)row * (N >> 7) + nb] = sc;
++                *reinterpret_cast<uint32_t*>(a.xd + (size_t)row * N + nb * 128 + c0) =
++                    pack_k16_e4m3(f0, f1, f2, f3, 1.f / sc, lane);
+             } else {
+-                const __nv_bfloat162 b0 = __floats2bfloat162_rn(v[0] * s0 * __half2float(a.sv0[col + 0]),
+-                                                                v[1] * s0 * __half2float(a.sv0[col + 1]));
+-                const __nv_bfloat162 b1 = __floats2bfloat162_rn(v[2] * s0 * __half2float(a.sv0[col + 2]),
+-                                                                v[3] * s0 * __half2float(a.sv0[col + 3]));
++                const __nv_bfloat162 b0 = __floats2bfloat162_rn(v[0] * HAD * __half2float(a.sv0[col + 0]),
++                                                                v[1] * HAD * __half2float(a.sv0[col + 1]));
++                const __nv_bfloat162 b1 = __floats2bfloat162_rn(v[2] * HAD * __half2float(a.sv0[col + 2]),
++                                                                v[3] * HAD * __half2float(a.sv0[col + 3]));
+                 const __nv_bfloat162 pair[2] = {b0, b1};
+                 st_cs_u2(reinterpret_cast<uint2*>(a.y + (size_t)row * N + nb * 128 + c0),
+                          *reinterpret_cast<const uint2*>(pair));
+@@ -339,6 +382,7 @@ __device__ __forceinline__ void body(const Fp8Args& a) {
+     extern __shared__ __align__(16) unsigned char smem[];
+     __shared__ int rows_sh[2][BM];
+     __shared__ int meta_sh[2][4];
++    __shared__ __align__(8) float sc_sh[MATS == 1 ? BM : 1];
+     const int NBLK = a.N >> 7, total = a.npass[0] * NBLK;
+     int next = blockIdx.x;
+     if (threadIdx.x == 0) {
+@@ -394,7 +438,7 @@ __device__ __forceinline__ void body(const Fp8Args& a) {
+             switch (a.k2e[e]) {
+ #define X3GM_FP8_CASE(K)                                                                 \
+     case K:                                                                              \
+-        item<MATS, K, NSA, NGR>(a, smem, rows_sh[cur], e, cnt, nb, side);                \
++        item<MATS, K, NSA, NGR>(a, smem, rows_sh[cur], sc_sh, e, cnt, nb, side);         \
+         ran = true;                                                                      \
+         break;
+                 GM2_WIDTHS(X3GM_FP8_CASE)
+@@ -471,35 +515,6 @@ __device__ __forceinline__ void rot_quant_body(const __nv_bfloat16* __restrict__
+     }
+ }
+ 
+-__device__ __forceinline__ void quant_f16_body(const half* __restrict__ xd, const int* __restrict__ pick,
+-                                               uint8_t* __restrict__ xd8, float* __restrict__ xsd, int K, int P) {
+-    const int p = blockIdx.x;
+-    if (p >= P) return;
+-    if (pick[p] < 0) return;
+-    __shared__ float red[ROT_THREADS / 32];
+-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, KB = K >> 7;
+-    constexpr int NWR = ROT_THREADS / 32;
+-    const half* xrow = xd + (size_t)p * K;
+-    float amax = 0.f;
+-    for (int blk = warp; blk < KB; blk += NWR) {
+-        const int col = blk * 128 + 4 * lane;
+-        const uint2 hu = __ldg(reinterpret_cast<const uint2*>(xrow + col));
+-        const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&hu.x));
+-        const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&hu.y));
+-        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))));
+-    }
+-    const float inv = block_amax_scale(amax, warp, lane, red);
+-    if (threadIdx.x == 0) xsd[p] = red[1];
+-    uint8_t* orow = xd8 + (size_t)p * K;
+-    for (int blk = warp; blk < KB; blk += NWR) {
+-        const int col = blk * 128 + 4 * lane;
+-        const uint2 hu = __ldg(reinterpret_cast<const uint2*>(xrow + col));
+-        const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&hu.x));
+-        const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&hu.y));
+-        *reinterpret_cast<uint32_t*>(orow + col) = pack_k16_e4m3(f0.x, f0.y, f1.x, f1.y, inv, lane);
+-    }
+-}
+-
+ template <bool ADD, typename OutT>
+ __device__ __forceinline__ void combine_bf16_body(const __nv_bfloat16* __restrict__ y, const float* __restrict__ wts,
+                                                   const float* __restrict__ sy, OutT* __restrict__ out, int D,
+@@ -544,12 +559,6 @@ extern "C" __global__ void __launch_bounds__(dsv41_x3gm::fp8::ROT_THREADS) tf_ds
+     dsv41_x3gm::fp8::rot_quant_body(x, x_stride, pick, suh0, suh1, out0, out1, sc0, sc1, K, slots, P);
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(dsv41_x3gm::fp8::ROT_THREADS) tf_dsv41_x3gm_quant_f16_e4m3(
+-    const half* __restrict__ xd, const int* __restrict__ pick, uint8_t* __restrict__ xd8, float* __restrict__ xsd,
+-    int K, int P) {
+-    dsv41_x3gm::fp8::quant_f16_body(xd, pick, xd8, xsd, K, P);
+-}
+-
+ extern "C" __global__ void __launch_bounds__(dsv41_x3gm::fp8::COMBINE_THREADS) tf_dsv41_x3gm_combine_add_bf16(
+     const __nv_bfloat16* __restrict__ y, const float* __restrict__ wts, const float* __restrict__ sy,
+     __nv_bfloat16* __restrict__ out, int D, int slots) {
+diff --git a/zig/src/core/contract/dsv41_pending_1.zig b/zig/src/core/contract/dsv41_pending_1.zig
+index c36d13f1c5..0523091674 100644
+--- a/zig/src/core/contract/dsv41_pending_1.zig
++++ b/zig/src/core/contract/dsv41_pending_1.zig
+@@ -218,10 +218,9 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi4ELi4ELi8ELi1EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi4ELi4ELi8ELi1EEEvNS_4ArgsE", .threads = 256, .dynamic = 49152, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 544, .bound = 256 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
+     .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi2ELi6ELi8ELi1EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi2ELi6ELi8ELi1EEEvNS_4ArgsE", .threads = 256, .dynamic = 39936, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 544, .bound = 256 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
+     .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_rot_quant_e4m3_bf16", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_rot_quant_e4m3_bf16", .threads = 256, .dynamic = 65536, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_quant_f16_e4m3", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_quant_f16_e4m3", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 36, .static = 32, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_combine_add_bf16", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_combine_add_bf16", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_combine_bf16", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_combine_bf16", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_fp8_gu", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_fp8_gu", .threads = 512, .dynamic = 73728, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 544, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_fp8_gu", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_fp8_gu", .threads = 512, .dynamic = 73728, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_fp8_dn", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_fp8_dn", .threads = 256, .dynamic = 36864, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm_plan _ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_", .image = "dsv41_x3gm_plan", .symbol = "_ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_", .threads = 512, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 53, .static = 38980, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm _ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li1EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .image = "dsv41_x3gm", .symbol = "_ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li1EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 24, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index ba773f61f2..5b3f18d59d 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -128,7 +128,7 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+             .xsg = try e.view(.{ .buf = "s.ex.z" }, .f32, &.{P}, &.{1}, xsg_off),
+             .xsu = try e.view(.{ .buf = "s.ex.z" }, .f32, &.{P}, &.{1}, xsu_off),
+             .xd8 = try e.buf("s.ex.xd8", .{}, .u8, &.{ P, I }),
+-            .xsd = try e.buf("s.ex.xsd", .{}, .f32, &.{P}),
++            .xsd = try e.buf("s.ex.xsd", .{}, .f32, &.{ P, @divExact(I, 128) }),
+         };
+         try e.ext("tf_dsv41_x3gm_v1.rot_quant_fp8", &.{
+             x,              .{ .i = D }, pk,    try e.weight("{s}.w1.suh", .{pre}, .f16, &.{ Et, D }), try e.weight("{s}.w3.suh", .{pre}, .f16, &.{ Et, D }),
+diff --git a/zig/src/families/deepseek_v41/block_test.zig b/zig/src/families/deepseek_v41/block_test.zig
+index 88f20d00b9..e7f896006e 100644
+--- a/zig/src/families/deepseek_v41/block_test.zig
++++ b/zig/src/families/deepseek_v41/block_test.zig
+@@ -550,15 +550,16 @@ test "TF_DSV41_GM_FP8: off emits fp16 x3gm unchanged; on with gm_v2 emits fp8 ro
+             for (base, off) |x, y| try t.expectEqualStrings(x.name, y.name);
+             var rq: usize = 0;
+             var gu: usize = 0;
+-            var qf: usize = 0;
+             var dn: usize = 0;
++            var ca: usize = 0;
+             var old_gu2: usize = 0;
+             for (on) |call| {
+                 rq += @intFromBool(std.mem.eql(u8, call.name, "tf_dsv41_x3gm_v1.rot_quant_fp8"));
+                 gu += @intFromBool(std.mem.eql(u8, call.name, "tf_dsv41_x3gm_v1.gateup_fp8"));
+-                qf += @intFromBool(std.mem.eql(u8, call.name, "tf_dsv41_x3gm_v1.quant_fp8"));
+                 dn += @intFromBool(std.mem.eql(u8, call.name, "tf_dsv41_x3gm_v1.down_fp8"));
++                ca += @intFromBool(std.mem.eql(u8, call.name, "tf_dsv41_x3gm_v1.combine_add_bf16"));
+                 old_gu2 += @intFromBool(std.mem.eql(u8, call.name, "tf_dsv41_x3gm_v1.gateup2"));
++                try t.expect(!std.mem.eql(u8, call.name, "tf_dsv41_x3gm_v1.quant_fp8"));
+                 if (std.mem.eql(u8, call.name, "tf_dsv41_x3gm_v1.rot_quant_fp8")) {
+                     try t.expectEqualStrings("s.ex.z", call.args[5].arg.t.role.buf);
+                     try t.expectEqual(calls.Dt.u8, call.args[5].arg.t.dt);
+@@ -567,19 +568,23 @@ test "TF_DSV41_GM_FP8: off emits fp16 x3gm unchanged; on with gm_v2 emits fp8 ro
+                     try t.expectEqual(calls.Dt.f32, call.args[7].arg.t.dt);
+                     try t.expectEqualStrings("s.ex.z", call.args[8].arg.t.role.buf);
+                 }
+-                if (std.mem.eql(u8, call.name, "tf_dsv41_x3gm_v1.quant_fp8")) {
+-                    try t.expectEqualStrings("s.ex.xd8", call.args[2].arg.t.role.buf);
+-                    try t.expectEqual(calls.Dt.u8, call.args[2].arg.t.dt);
+-                    try t.expectEqualStrings("s.ex.xsd", call.args[3].arg.t.role.buf);
+-                    try t.expectEqual(calls.Dt.f32, call.args[3].arg.t.dt);
++                if (std.mem.eql(u8, call.name, "tf_dsv41_x3gm_v1.gateup_fp8")) {
++                    try t.expectEqualStrings("s.ex.xd8", call.args[16].arg.t.role.buf);
++                    try t.expectEqual(calls.Dt.u8, call.args[16].arg.t.dt);
++                    try t.expectEqualStrings("s.ex.xsd", call.args[17].arg.t.role.buf);
++                    try t.expectEqual(calls.Dt.f32, call.args[17].arg.t.dt);
++                }
++                if (std.mem.eql(u8, call.name, "tf_dsv41_x3gm_v1.down_fp8")) {
++                    try t.expectEqualStrings("s.ex.z", call.args[11].arg.t.role.buf);
++                    try t.expectEqual(calls.Dt.bf16, call.args[11].arg.t.dt);
+                 }
+             }
+             if (n < gm_fp8.min_rows) {
+-                try t.expectEqual(@as(usize, 0), rq + gu + qf + dn);
++                try t.expectEqual(@as(usize, 0), rq + gu + dn + ca);
+                 try t.expect(old_gu2 > 0);
+             } else {
+                 try t.expectEqual(layers.len, rq);
+-                try t.expectEqual(layers.len, qf);
++                try t.expectEqual(layers.len, ca);
+                 try t.expectEqual(@as(usize, if (mode == .one) layers.len else layers.len * 3), gu);
+                 try t.expectEqual(@as(usize, if (mode == .one) layers.len else layers.len * 2), dn);
+                 try t.expectEqual(@as(usize, 0), old_gu2);
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index e15b3abb72..bd19f2662c 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -124,7 +124,6 @@ pub fn pfdFp8(f: dk.pfd_fp8.Set) void {
+ pub fn gmFp8(f: dk.gm_fp8.Set) void {
+     const g = dk.gm_fp8;
+     note(f.rot_quant, g.rot_threads, g.rotSmem(g.rot_max_k), 1);
+-    note(f.quant_f16, g.rot_threads, 0, 1);
+     note(f.combine_add_bf16, g.combine_threads, 0, 1);
+     note(f.combine_bf16, g.combine_threads, 0, 1);
+     note(f.gu.f, g.gu_threads, g.gu_smem, 1);
+diff --git a/zig/src/families/deepseek_v41/gm2pf.zig b/zig/src/families/deepseek_v41/gm2pf.zig
+index b56696e5c5..1c326976aa 100644
+--- a/zig/src/families/deepseek_v41/gm2pf.zig
++++ b/zig/src/families/deepseek_v41/gm2pf.zig
+@@ -78,7 +78,7 @@ pub const Routed = struct {
+     limit: f64,
+     /// gate/up and down widths present (Widths.gm; bit k2): split's launches; `one` checks them when known
+     widths: ?[2]u32,
+-    /// TF_DSV41_GM_FP8: when non-null, emit gateup_fp8 -> quant_fp8 -> down_fp8 at bm=64
++    /// TF_DSV41_GM_FP8: when non-null, emit fused gateup_fp8 -> down_fp8 at bm=64
+     fp8: ?Fp8 = null,
+ };
+ 
+@@ -99,7 +99,6 @@ pub fn emit(e: *E, m: Mode, r: Routed) !void {
+         const p = try planOf(e, r, "g", 0, 0, false, tmax, bm);
+         if (r.fp8) |f| {
+             try gateupFp8(e, r, f, tab, k2g, p, 0);
+-            try quantFp8(e, r, f);
+             return downFp8(e, r, f, tab[2], k2d, p, 0);
+         }
+         if (gu2On(e, r)) {
+@@ -120,7 +119,6 @@ pub fn emit(e: *E, m: Mode, r: Routed) !void {
+             } else if (dn == 0) try gateup(e, r, tab, k2g, p, j) else try down(e, r, tab[2], k2d, p, j);
+             j += 1;
+         }
+-        if (dn == 0) if (r.fp8) |f| try quantFp8(e, r, f);
+     }
+ }
+ 
+@@ -172,16 +170,12 @@ fn gateupFp8(e: *E, r: Routed, f: Fp8, tab: [3]Arg, k2g: Arg, p: [5]Arg, j: i64)
+         p[3],                                                        p[4],
+         try ticketAt(e, r, j),                                       try e.weight("{s}.w1.svh", .{r.pre}, .f16, &.{ r.Et, r.I }),
+         try e.weight("{s}.w3.svh", .{r.pre}, .f16, &.{ r.Et, r.I }), try e.weight("{s}.w2.suh", .{r.pre}, .f16, &.{ r.Et, r.I }),
+-        r.xd,                                                        .{ .i = r.D },
+-        .{ .i = r.I },                                               .{ .b = true },
+-        .{ .f = r.limit },
++        f.xd8,                                                       f.xsd,
++        .{ .i = r.D },                                               .{ .i = r.I },
++        .{ .b = true },                                              .{ .f = r.limit },
+     });
+ }
+ 
+-fn quantFp8(e: *E, r: Routed, f: Fp8) !void {
+-    try e.ext("tf_dsv41_x3gm_v1.quant_fp8", &.{ r.xd, r.pk, f.xd8, f.xsd, .{ .i = r.I }, .{ .i = r.P } });
+-}
+-
+ fn downFp8(e: *E, r: Routed, f: Fp8, td: Arg, k2d: Arg, p: [5]Arg, j: i64) !void {
+     try e.ext("tf_dsv41_x3gm_v1.down_fp8", &.{
+         f.xd8,                                                       f.xsd,
+diff --git a/zig/src/families/deepseek_v41/kernels_gm_fp8.zig b/zig/src/families/deepseek_v41/kernels_gm_fp8.zig
+index e6c34d9b36..4dcf54b3e1 100644
+--- a/zig/src/families/deepseek_v41/kernels_gm_fp8.zig
++++ b/zig/src/families/deepseek_v41/kernels_gm_fp8.zig
+@@ -22,7 +22,6 @@ pub const dn_threads: u32 = 256;
+ pub const dn_smem: u32 = 36864;
+ 
+ pub const rot_symbol: [:0]const u8 = "tf_dsv41_x3gm_rot_quant_e4m3_bf16";
+-pub const quant_symbol: [:0]const u8 = "tf_dsv41_x3gm_quant_f16_e4m3";
+ pub const combine_add_symbol: [:0]const u8 = "tf_dsv41_x3gm_combine_add_bf16";
+ pub const combine_symbol: [:0]const u8 = "tf_dsv41_x3gm_combine_bf16";
+ pub const gu_symbol: [:0]const u8 = "tf_dsv41_x3gm_fp8_gu";
+@@ -66,6 +65,7 @@ pub const Fp8Args = extern struct {
+     sd: u64 = 0,
+     xd: u64 = 0,
+     y: u64 = 0,
++    xsd: u64 = 0,
+     K: c_int = 0,
+     N: c_int = 0,
+     limit: f32 = 0,
+@@ -73,10 +73,11 @@ pub const Fp8Args = extern struct {
+ };
+ 
+ comptime {
+-    std.debug.assert(@sizeOf(Fp8Args) == 160);
++    std.debug.assert(@sizeOf(Fp8Args) == 168);
+     std.debug.assert(@offsetOf(Fp8Args, "k2e") == 48);
+-    std.debug.assert(@offsetOf(Fp8Args, "K") == 144);
+-    std.debug.assert(@offsetOf(Fp8Args, "limit") == 152);
++    std.debug.assert(@offsetOf(Fp8Args, "xsd") == 144);
++    std.debug.assert(@offsetOf(Fp8Args, "K") == 152);
++    std.debug.assert(@offsetOf(Fp8Args, "limit") == 160);
+     // Validate dynamic SMEM constants match Cfg<MATS, MATS, 10, 4, NGR> (widest width K2=10).
+     std.debug.assert(gu_smem == 4 * (2 * 64 * 64 + 2 * 4 * 8 * 40 * 4));
+     std.debug.assert(dn_smem == 4 * (1 * 64 * 64 + 1 * 4 * 8 * 40 * 4));
+@@ -84,7 +85,6 @@ comptime {
+ 
+ pub const Set = struct {
+     rot_quant: cuda.Function,
+-    quant_f16: cuda.Function,
+     combine_add_bf16: cuda.Function,
+     combine_bf16: cuda.Function,
+     gu: exl3.Gm,
+@@ -94,7 +94,6 @@ pub const Set = struct {
+     pub fn resolve(x3gm3: cuda.Module, optin: u32) !Set {
+         const rq = try x3gm3.function(rot_symbol);
+         if (!try exl3.fitShared(rq, rot_symbol, rotSmem(rot_max_k), optin)) return error.SharedMemoryTooSmall;
+-        const qf = try x3gm3.function(quant_symbol);
+         const ca = try x3gm3.function(combine_add_symbol);
+         const cb = try x3gm3.function(combine_symbol);
+         const gu_f = try x3gm3.function(gu_symbol);
+@@ -107,7 +106,6 @@ pub const Set = struct {
+         if (dn_occ == 0) return error.SharedMemoryTooSmall;
+         return .{
+             .rot_quant = rq,
+-            .quant_f16 = qf,
+             .combine_add_bf16 = ca,
+             .combine_bf16 = cb,
+             .gu = .{ .f = gu_f, .threads = gu_threads, .smem = gu_smem, .per_sm = gu_occ },
+@@ -138,16 +136,6 @@ pub fn rotQuant(o: exl3.Ops, set: Set, x: u64, x_stride: usize, pick: u64, suh0:
+     try exl3.go(set.rot_quant, o.s, .{ P, 1, 1 }, rot_threads, rotSmem(K), false, &a);
+ }
+ 
+-pub fn quantF16(o: exl3.Ops, set: Set, xd: u64, pick: u64, xd8: u64, xsd: u64, K: usize, P: usize) !void {
+-    if (P == 0 or K < 128 or K % 128 != 0) return error.Shape;
+-    if (xd == 0 or pick == 0 or xd8 == 0 or xsd == 0) return error.Shape;
+-    if (xd % 8 != 0 or pick % 4 != 0 or xd8 % 16 != 0 or xsd % 4 != 0) return error.Shape;
+-    var a: cuda.Args = .{};
+-    for ([_]u64{ xd, pick, xd8, xsd }) |v| a.add(v);
+-    for ([_]usize{ K, P }) |v| a.add(exl3.int(v));
+-    try exl3.go(set.quant_f16, o.s, .{ P, 1, 1 }, rot_threads, 0, false, &a);
+-}
+-
+ pub fn combineAddBf16(o: exl3.Ops, set: Set, y: u64, wts: u64, sy: u64, out: u64, rows: usize, D: usize, slots: usize) !void {
+     if (rows == 0 or slots == 0 or D == 0 or D % 8 != 0) return error.Shape;
+     if (y == 0 or wts == 0 or sy == 0 or out == 0) return error.Shape;
+@@ -172,8 +160,8 @@ pub fn combineBf16(o: exl3.Ops, set: Set, y: u64, wts: u64, out: u64, rows: usiz
+ 
+ pub fn gateup(o: exl3.Ops, set: Set, args: Fp8Args, use_ticket: bool) !void {
+     if (args.K < 128 or args.N < 128 or @rem(args.K, 128) != 0 or @rem(args.N, 128) != 0) return error.Shape;
+-    if (args.x0 == 0 or args.x1 == 0 or args.sc0 == 0 or args.sc1 == 0 or args.tp0 == 0 or args.tp1 == 0 or args.xd == 0) return error.Shape;
+-    if (args.x0 % 16 != 0 or args.x1 % 16 != 0 or args.sc0 % 4 != 0 or args.sc1 % 4 != 0 or args.xd % 8 != 0) return error.Shape;
++    if (args.x0 == 0 or args.x1 == 0 or args.sc0 == 0 or args.sc1 == 0 or args.tp0 == 0 or args.tp1 == 0 or args.xd == 0 or args.xsd == 0) return error.Shape;
++    if (args.x0 % 16 != 0 or args.x1 % 16 != 0 or args.sc0 % 4 != 0 or args.sc1 % 4 != 0 or args.xd % 16 != 0 or args.xsd % 4 != 0) return error.Shape;
+     if (args.sv0 % 2 != 0 or args.sv1 % 2 != 0 or args.sd % 2 != 0) return error.Shape;
+     try launchPersistent(o.s, o.sms, set.gu, args, use_ticket);
+ }
+@@ -202,7 +190,7 @@ test "TF_DSV41_GM_FP8: knob, fits, and Fp8Args layout" {
+     try t.expect(!fits(128, 5120, 640, .{ 0, 1 << 4 }));
+     try t.expectEqual(@as(u32, 20480), rotSmem(5120));
+     try t.expectEqual(@as(u32, 65536), rotSmem(rot_max_k));
+-    try t.expectEqual(@as(usize, 160), @sizeOf(Fp8Args));
++    try t.expectEqual(@as(usize, 168), @sizeOf(Fp8Args));
+ }
+ 
+ test "TF_DSV41_GM_FP8: pack_k16 permutation and swz<4> match m16n8k32 dot product" {
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_experts.zig b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+index 5451e4a957..a8c1c23edb 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_experts.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+@@ -355,22 +355,16 @@ pub fn x3gmExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []const
+         try gm_fp8.rotQuant(o, set, x.ptr, x_stride, try c.ptr(2), try c.ptr(3), try c.ptr(4), out0.ptr, out1.ptr, sc0.ptr, sc1.ptr, K, try c.usz(10), P);
+         return true;
+     }
+-    if (is(func, "quant_fp8")) {
+-        const set = fp8 orelse return error.Unsupported;
+-        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xd", "pick", "xd8", "xsd", "K", "pairs" } };
+-        const xd = try c.tensor(0);
+-        const xd8 = try c.tensor(2);
+-        const xsd = try c.tensor(3);
+-        const K = try c.usz(4);
+-        const P = try c.usz(5);
+-        if (xd.dtype != .f16 or xd8.dtype != .u8 or xsd.dtype != .f32) return error.WrongArgument;
+-        if (numel(xd) < @as(i64, @intCast(P * K)) or numel(xd8) < @as(i64, @intCast(P * K)) or numel(xsd) < @as(i64, @intCast(P))) return error.WrongArgument;
+-        try gm_fp8.quantF16(o, set, xd.ptr, try c.ptr(1), xd8.ptr, xsd.ptr, K, P);
+-        return true;
+-    }
+     if (is(func, "gateup_fp8")) {
+         const set = fp8 orelse return error.Unsupported;
+-        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xg8", "xu8", "xsg", "xsu", "tg", "tu", "k2e", "order", "pe", "poff", "pcnt", "npass", "ticket", "svh_g", "svh_u", "suh_d", "xd", "K", "N", "use_ticket", "limit" } };
++        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xg8", "xu8", "xsg", "xsu", "tg", "tu", "k2e", "order", "pe", "poff", "pcnt", "npass", "ticket", "svh_g", "svh_u", "suh_d", "xd8", "xsd", "K", "N", "use_ticket", "limit" } };
++        const xd8 = try c.tensor(16);
++        const xsd = try c.tensor(17);
++        const K = try c.usz(18);
++        const N = try c.usz(19);
++        if (xd8.dtype != .u8 or xsd.dtype != .f32 or N == 0 or N % 128 != 0) return error.WrongArgument;
++        const n_xd8 = numel(xd8);
++        if (@rem(n_xd8, @as(i64, @intCast(N))) != 0 or numel(xsd) < @divExact(n_xd8, 128)) return error.WrongArgument;
+         const a: gm_fp8.Fp8Args = .{
+             .x0 = try c.ptr(0),
+             .x1 = try c.ptr(1),
+@@ -388,24 +382,32 @@ pub fn x3gmExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []const
+             .sv0 = try c.ptr(13),
+             .sv1 = try c.ptr(14),
+             .sd = try c.ptr(15),
+-            .xd = try c.ptr(16),
+-            .K = @intCast(try c.usz(17)),
+-            .N = @intCast(try c.usz(18)),
+-            .limit = @floatCast(try c.float(20)),
++            .xd = xd8.ptr,
++            .xsd = xsd.ptr,
++            .K = @intCast(K),
++            .N = @intCast(N),
++            .limit = @floatCast(try c.float(21)),
+         };
+-        try gm_fp8.gateup(o, set, a, try c.boolean(19, true));
++        try gm_fp8.gateup(o, set, a, try c.boolean(20, true));
+         return true;
+     }
+     if (is(func, "down_fp8")) {
+         const set = fp8 orelse return error.Unsupported;
+         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xd8", "xsd", "td", "k2e", "order", "pe", "poff", "pcnt", "npass", "ticket", "svh_d", "y", "K", "N", "use_ticket" } };
++        const xd8 = try c.tensor(0);
++        const xsd = try c.tensor(1);
+         const y = try c.tensor(11);
+-        if (y.dtype != .bf16) return error.WrongArgument;
++        const K = try c.usz(12);
++        const N = try c.usz(13);
++        if (xd8.dtype != .u8 or xsd.dtype != .f32 or y.dtype != .bf16 or K == 0 or K % 128 != 0) return error.WrongArgument;
++        const n_xd8 = numel(xd8);
++        if (@rem(n_xd8, @as(i64, @intCast(K))) != 0 or numel(xsd) < @divExact(n_xd8, 128)) return error.WrongArgument;
++        if (N == 0 or numel(y) < @divExact(n_xd8, @as(i64, @intCast(K))) * @as(i64, @intCast(N))) return error.WrongArgument;
+         const a: gm_fp8.Fp8Args = .{
+-            .x0 = try c.ptr(0),
+-            .x1 = try c.ptr(0),
+-            .sc0 = try c.ptr(1),
+-            .sc1 = try c.ptr(1),
++            .x0 = xd8.ptr,
++            .x1 = xd8.ptr,
++            .sc0 = xsd.ptr,
++            .sc1 = xsd.ptr,
+             .tp0 = try c.ptr(2),
+             .tp1 = try c.ptr(2),
+             .k2e = try c.ptr(3),
+@@ -417,8 +419,8 @@ pub fn x3gmExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []const
+             .ticket = try c.ptr(9),
+             .sv0 = try c.ptr(10),
+             .y = y.ptr,
+-            .K = @intCast(try c.usz(12)),
+-            .N = @intCast(try c.usz(13)),
++            .K = @intCast(K),
++            .N = @intCast(N),
+         };
+         try gm_fp8.down(o, set, a, try c.boolean(14, true));
+         return true;

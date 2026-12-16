@@ -2,9 +2,12 @@
 
 The recipe builds unmodified upstream [TensorFold](https://github.com/ashhart/TensorFold) at the exact commit in
 [`config/tensorfold.rev`](../config/tensorfold.rev) (`1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`, tree
-`5c6598d3d80837266da78034f3f823e287ccb9b2` after patches `0001`–`0067`, including Wave 4B `0033`–`0035`, patch `0036`
-forwarding `-Dsm` into `dsv41_images.zig`, Wave 5A `0037`–`0038`, Wave 5D `0039`–`0045`, and Wave 6A–6E
-`0046`–`0067`; historical notes below
+`5163a89692ed51bd4995b6f36e3f897e11364008` after patches `0001`–`0075`, including Wave 4B `0033`–`0035`, patch `0036`
+forwarding `-Dsm` into `dsv41_images.zig`, Wave 5A `0037`–`0038`, Wave 5D `0039`–`0045`, Wave 6A–6E `0046`–`0067`, and
+clean-room Apache-2.0 Wave 7A–7C `0068`–`0075` — routed-MoE `x3gm_fp8` BF16 down/combine, fused `1x128` gateup E4M3
+quant, pipelined decode + opt-in `BM=128` `TF_DSV41_GM_FP8_V2`, opt-in bit-exact fused/row-sharded prefill mHC
+`TF_DSV41_MHC_PF_FUSED`/`TF_DSV41_MHC_PF_SPLIT`, `pfdense_fp8` `BM=256` + L2 weight caching + `pfd_rot_quant2_e4m3`,
+pre-sized `longpf.evenRows`, and opt-in `TF_DSV41_PF_KEEP_WS`; historical notes below
 describe the earlier `f212eeabd` pin), fetched from
 [`config/tensorfold.repo`](../config/tensorfold.repo), and applies this recipe's patch series over it:
 [`patches/`](../patches/) `0001` to the number in [`config/tensorfold.patches`](../config/tensorfold.patches), in
