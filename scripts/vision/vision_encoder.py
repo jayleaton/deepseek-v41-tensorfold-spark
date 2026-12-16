@@ -40,6 +40,7 @@ import struct
 import sys
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -59,6 +60,8 @@ def parse_args(argv=None):
     p.add_argument("--max-rows", type=int, default=40000, help="Max total visual rows per RPC request")
     p.add_argument("--max-bytes", type=int, default=32 << 20, help="Max decoded bytes per image")
     p.add_argument("--idle-unload-s", type=float, default=0, help="Unload weights after N idle seconds (0: keep)")
+    p.add_argument("--cache-entries", type=int, default=64, help="Max encoded images kept in LRU cache (0: disable)")
+    p.add_argument("--cache-mib", type=int, default=512, help="Max total BF16 MiB kept in LRU cache (0: disable)")
     p.add_argument("--preload", action="store_true", help="Load weights before accepting connections")
     return p.parse_args(argv)
 
@@ -164,18 +167,24 @@ def log(*parts) -> None:
 
 
 class EncoderService:
-    def __init__(self, opts, vision_args, ip_mod, vit_cls, aligner_cls):
+    def __init__(self, opts, vision_args, ip_mod, vit_cls, aligner_cls, sdpa_ref: bool = False):
         self.opts = opts
         self.args = vision_args
         self.ip = ip_mod
         self.vit_cls = vit_cls
         self.aligner_cls = aligner_cls
+        self.sdpa_ref = sdpa_ref
         self.device = torch.device(opts.device)
         self.is_cuda = self.device.type == "cuda"
         self.model = None
         # Keep every CUDA/cuBLAS call on one persistent OS thread; ephemeral ThreadingMixIn
         # worker threads otherwise retain per-thread cuBLAS workspaces across concurrent requests.
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vision-gpu")
+        # Bounded in-memory LRU cache, accessed exclusively on the single persistent worker thread.
+        self.cache_max_entries = max(0, int(getattr(opts, "cache_entries", 64)))
+        self.cache_max_bytes = max(0, int(getattr(opts, "cache_mib", 512))) << 20
+        self._cache: OrderedDict[tuple[bytes, int, bool], tuple[int, list[int], int, bytes]] = OrderedDict()
+        self._cache_bytes = 0
         self.last = time.time()
 
     def _empty_cache(self) -> None:
@@ -255,6 +264,18 @@ class EncoderService:
         del feats, t
         return span, grid
 
+    def _cache_put(self, key: tuple[bytes, int, bool], rows: int, grid_list: list[int], img_hash: int, blob: bytes) -> None:
+        if self.cache_max_entries <= 0 or self.cache_max_bytes <= 0 or len(blob) > self.cache_max_bytes:
+            return
+        old = self._cache.pop(key, None)
+        if old is not None:
+            self._cache_bytes -= len(old[3])
+        self._cache[key] = (rows, grid_list, img_hash, blob)
+        self._cache_bytes += len(blob)
+        while len(self._cache) > self.cache_max_entries or self._cache_bytes > self.cache_max_bytes:
+            _, evicted = self._cache.popitem(last=False)
+            self._cache_bytes -= len(evicted[3])
+
     def _handle_request_on_worker(self, req: dict):
         recs = req.get("images") or []
         if not isinstance(recs, list) or not 1 <= len(recs) <= self.opts.max_images:
@@ -262,11 +283,41 @@ class EncoderService:
         limit = row_limit(req, self.opts.max_rows)
         total = 0
         out, blobs = [], []
+        encoded_any = False
         try:
             for k, rec in enumerate(recs, 1):
                 t0 = time.time()
                 raw = decode_image_bytes(rec, self.opts.max_bytes)
                 remaining = limit - total
+                capped = min(self.args.vision_max_n_token, remaining)
+                raw_digest = hashlib.sha256(raw).digest()
+                cache_key = (raw_digest, capped, self.sdpa_ref)
+                cached = self._cache.get(cache_key) if self.cache_max_entries > 0 and self.cache_max_bytes > 0 else None
+                if cached is not None:
+                    rows, grid_list, img_hash, blob = cached
+                    total += rows
+                    if total > limit:
+                        raise TooManyRows(
+                            f"at most {limit} image tokens per request; first {k} of {len(recs)} images take {total}"
+                        )
+                    self._cache.move_to_end(cache_key)
+                    ms = 1e3 * (time.time() - t0)
+                    blobs.append(blob)
+                    out.append(
+                        {
+                            "rows": rows,
+                            "hash": img_hash,
+                            "grid": list(grid_list),
+                            "ms": round(ms, 1),
+                            "bytes": len(raw),
+                        }
+                    )
+                    log(
+                        f"image {len(raw)} B -> {grid_list[2]}x{grid_list[3]} ({rows} rows) "
+                        f"cache HIT in {ms:.1f} ms ({len(self._cache)}/{self.cache_max_entries}, {self._cache_bytes / 2**20:.1f} MiB)"
+                    )
+                    continue
+                encoded_any = True
                 patches, types, grid = self.measure(raw, remaining)
                 rows = int(types.numel())
                 total += rows
@@ -278,23 +329,35 @@ class EncoderService:
                 span, grid = self.encode(patches, types, grid)
                 if self.is_cuda:
                     torch.cuda.synchronize(self.device)
-                ms = 1e3 * (time.time() - t0)
-                blobs.append(span.view(torch.int16).cpu().numpy().tobytes())
+                blob = span.view(torch.int16).cpu().numpy().tobytes()
                 del patches, types, span
-                digest = hashlib.sha256(raw).digest()
+                id_hash = hashlib.sha256()
+                id_hash.update(b"tf-dsv41-img-v1")
+                id_hash.update(struct.pack("<4IIB", grid[0], grid[1], grid[2], grid[3], rows, int(self.sdpa_ref)))
+                id_hash.update(raw_digest)
+                id_hash.update(blob)
+                img_hash = int.from_bytes(id_hash.digest()[:8], "little")
+                grid_list = list(grid)
+                self._cache_put(cache_key, rows, grid_list, img_hash, blob)
+                ms = 1e3 * (time.time() - t0)
+                blobs.append(blob)
                 out.append(
                     {
                         "rows": rows,
-                        "hash": int.from_bytes(digest[:8], "little"),
-                        "grid": list(grid),
+                        "hash": img_hash,
+                        "grid": grid_list,
                         "ms": round(ms, 1),
                         "bytes": len(raw),
                     }
                 )
-                log(f"image {len(raw)} B -> {grid[2]}x{grid[3]} ({rows} rows) in {ms:.0f} ms")
+                log(
+                    f"image {len(raw)} B -> {grid[2]}x{grid[3]} ({rows} rows) "
+                    f"cache MISS in {ms:.0f} ms ({len(self._cache)}/{self.cache_max_entries}, {self._cache_bytes / 2**20:.1f} MiB)"
+                )
         finally:
-            gc.collect()
-            self._empty_cache()
+            if encoded_any:
+                gc.collect()
+                self._empty_cache()
         self.last = time.time()
         return out, b"".join(blobs)
 
@@ -356,18 +419,23 @@ def main(argv=None) -> int:
     import image_processor as ip_mod  # noqa: E402
     import vision as vision_mod  # noqa: E402
 
-    if os.environ.get("VISION_SDPA_REF", "0") != "1":
+    sdpa_ref = os.environ.get("VISION_SDPA_REF", "0") == "1"
+    if not sdpa_ref:
         install_flash_sdpa_shim(vision_mod)
 
     vision_args = load_vision_args(opts.model, inf_dir)
-    svc = EncoderService(opts, vision_args, ip_mod, vision_mod.ViT, vision_mod.Aligner)
+    svc = EncoderService(opts, vision_args, ip_mod, vision_mod.ViT, vision_mod.Aligner, sdpa_ref=sdpa_ref)
     if opts.preload or os.environ.get("VISION_PRELOAD", "0") == "1":
         svc.preload()
 
+    stop_ev = threading.Event()
+
     def unloader():
-        while opts.idle_unload_s > 0:
-            time.sleep(30)
-            svc.maybe_unload()
+        while not stop_ev.wait(30.0):
+            try:
+                svc.maybe_unload()
+            except RuntimeError:
+                break
 
     if opts.idle_unload_s > 0:
         threading.Thread(target=unloader, daemon=True).start()
@@ -402,9 +470,13 @@ def main(argv=None) -> int:
 
     try:
         with _Server((opts.host, opts.port), Handler) as srv:
-            log(f"listening on {opts.host}:{opts.port} (device={opts.device}, max_images={opts.max_images}, max_rows={opts.max_rows})")
+            log(
+                f"listening on {opts.host}:{opts.port} (device={opts.device}, max_images={opts.max_images}, "
+                f"max_rows={opts.max_rows}, cache={svc.cache_max_entries} entries/{svc.cache_max_bytes >> 20} MiB)"
+            )
             srv.serve_forever()
     finally:
+        stop_ev.set()
         svc.close()
     return 0
 

@@ -1,0 +1,1068 @@
+From 07d4f38a613c6362c08700132761b2bbf589547a Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 09:56:49 +0700
+Subject: [PATCH] dsv41: content-hashed image-aware session prefix caching and
+ vision fixes
+
+Motivated by MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks patch 0076
+(PR #169, Apache-2.0, commit 3722dee75dcee04cb28b16482593cdc8503a3c2c),
+extended to full content-hashed caching before, across, and after images:
+
+- vision_key.zig: maps each image span (hash, gh, gw, tokens) into
+  deterministic u32 session-key words in [0x4000_0000, maxInt(i32)],
+  strictly disjoint from text tokens and VBASE virtual ids, injectively
+  carrying all 64 hash bits across k=0..2 with geometry mixed in k>=2.
+  Model input token ids are never modified.
+- forward.zig / forward_follow.zig / sessions_gpu.zig: adds wire op
+  op_sess_vision (49) to sync image span descriptors to follower ranks
+  so every rank records and hashes identical session history keys on
+  commitAt / save / savePrompt / restore (RAM and NVMe).
+- lane_rounds.zig / sched_host.zig / request_admission.zig / target.zig:
+  passes request images to SchedHost.lookFn and threads key_ids/spans
+  through both whole-prompt prefill and piece-prefill (begin/piece/save),
+  clamping matches shorter than min(tokens, 3) rows into an image so all
+  64 hash bits are verified before reuse.
+- session_codec.zig: permits VBASE virtual image ids inside [VBASE,
+  KEY_BASE) in persisted Engram tail and CED stash when f.images is on.
+- vision_cuda.zig / vision_sidecar.zig: validates bytes.len before
+  DeviceBuffer.alloc, synchronizes stream in errdefer before freeing on
+  upload error, bounds virtual ids below KEY_BASE (< pred_sep), and
+  documents rpc() arena allocator requirement.
+- Host tests: vision_key unit + sessions.Store HIT/isolation/multi-image/
+  clamp tests, commitAt chunk-split test, session_codec virtual-id test,
+  and vision_cuda pre-alloc/vidBase boundary tests.
+---
+ zig/src/core/lane_rounds.zig                  |   4 +-
+ .../deepseek_v41/device_host_test.zig         |   1 +
+ zig/src/families/deepseek_v41/forward.zig     |   3 +
+ .../families/deepseek_v41/forward_follow.zig  |  16 +
+ .../deepseek_v41/request_admission.zig        |  33 +-
+ .../deepseek_v41/review_session_test.zig      |  24 ++
+ zig/src/families/deepseek_v41/sched_host.zig  |   3 +-
+ .../families/deepseek_v41/session_codec.zig   |  10 +-
+ .../deepseek_v41/session_codec_test.zig       |  19 +
+ .../families/deepseek_v41/sessions_gpu.zig    |  50 ++-
+ zig/src/families/deepseek_v41/target.zig      |  18 +-
+ zig/src/families/deepseek_v41/vision_cuda.zig |  66 +++-
+ zig/src/families/deepseek_v41/vision_key.zig  | 349 ++++++++++++++++++
+ .../families/deepseek_v41/vision_sidecar.zig  |   1 +
+ 14 files changed, 547 insertions(+), 50 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/vision_key.zig
+
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index b75723d16e..262c5d9713 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -33,7 +33,7 @@ pub const Rounds = struct {
+     pub const Wait = @import("wait_reason.zig").Wait;
+     pub const Verdict = union(enum) { admit, wait: Wait, skip: Wait, refuse };
+     pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
+-    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64, has_images: bool = false };
++    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64, images: []const api.Image = &.{} };
+ 
+     pub const VTable = struct {
+         /// An admission pass starts (a lane is free and requests wait).
+@@ -80,7 +80,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+         while (i < h.queued.items.len and free > 0 and !pressure.holds(h)) {
+             const job = h.queued.items[i];
+             var why: []const u8 = "";
+-            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted), .has_images = job.request.images.len > 0 }, &why);
++            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted), .images = job.request.images }, &why);
+             switch (v) {
+                 .admit => {
+                     if (h.admitted.append(h.gpa, job)) |_| {} else |_| break;
+diff --git a/zig/src/families/deepseek_v41/device_host_test.zig b/zig/src/families/deepseek_v41/device_host_test.zig
+index c8e5bca131..e2334adc2c 100644
+--- a/zig/src/families/deepseek_v41/device_host_test.zig
++++ b/zig/src/families/deepseek_v41/device_host_test.zig
+@@ -24,6 +24,7 @@ test {
+     _ = @import("kv_mirror_test.zig");
+     _ = @import("grammar_gpu_test.zig");
+     _ = @import("vision_cuda.zig");
++    _ = @import("vision_key.zig");
+     _ = @import("vision_sidecar.zig");
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index ecbd24e4e7..28e084604b 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -487,6 +487,8 @@ pub const Forward = struct {
+         reset: *const fn (ptr: *anyopaque) anyerror!void,
+         /// a request's pool admission (op_sess_admit's message): the leader's spills evicted, its pages reserved
+         admit: ?*const fn (ptr: *anyopaque, msg: []const i64) anyerror!void = null,
++        /// a slot's content-hashed image spans (op_sess_vision's message), synced before commits/saves
++        vision: ?*const fn (ptr: *anyopaque, msg: []const i64) anyerror!void = null,
+     };
+ 
+     pub const op_calib_mark = fwd_follow.op_calib_mark;
+@@ -499,6 +501,7 @@ pub const Forward = struct {
+     pub const sendRestore = fwd_follow.sendRestore;
+     pub const sendSess = fwd_follow.sendSess;
+     pub const sendSessAdmit = fwd_follow.sendSessAdmit;
++    pub const sendSessVision = fwd_follow.sendSessVision;
+ 
+     /// The drafter's operations a follower runs (dspark_gpu.zig): its collectives pair up with the leader's.
+     pub const Drafter = struct {
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index c7eebca549..b10306e985 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -7,6 +7,7 @@ const hooks = @import("forward_hooks.zig");
+ const ft = @import("forward_types.zig");
+ const ph = @import("phases.zig");
+ const fwd = @import("forward.zig");
++const vk = @import("vision_key.zig");
+ const Forward = fwd.Forward;
+ 
+ pub const op_window: i64 = 1;
+@@ -37,6 +38,8 @@ pub const op_ced_finish: i64 = 44;
+ pub const op_sess_prompt: i64 = 45;
+ /// 48: [op, need, n, spilled entry ids...] a request's admission (ops 48-51: sessions over several slots)
+ pub const op_sess_admit: i64 = 48;
++/// 49: [op, slot, n, (at, tokens, hash, gh, gw)...] a slot's image span descriptors for content-hashed session keys
++pub const op_sess_vision: i64 = 49;
+ 
+ /// 52: [op, segments, (slot, start, rows) a segment, ids...]; 53: [op, n, slots...] (ops 52-55: prefill runs)
+ pub const op_pf_multi: i64 = 52;
+@@ -187,6 +190,14 @@ pub fn sendSessAdmit(f: *Forward, need: u32, spills: []const u32) !void {
+     try f.link.?.send(msg.items);
+ }
+ 
++/// Rank 0: a slot's image span descriptors to the followers before committing or saving image-bearing prompts.
++pub fn sendSessVision(f: *Forward, slot: u32, spans: []const vk.Span) !void {
++    if (!f.leads()) return;
++    const msg = try vk.encodeWire(f.gpa, op_sess_vision, slot, spans);
++    defer f.gpa.free(msg);
++    try f.link.?.send(msg);
++}
++
+ pub fn dsResetOp() [1]i64 {
+     return .{op_ds_reset};
+ }
+@@ -305,6 +316,11 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
+             const run_ = x.admit orelse return error.BadPlan;
+             try run_(x.ptr, msg);
+         },
++        op_sess_vision => {
++            const x = f.sess orelse return error.BadPlan;
++            const run_ = x.vision orelse return error.BadPlan;
++            try run_(x.ptr, msg);
++        },
+         op_pf_multi => {
+             const ns: usize = @intCast(msg[1]);
+             if (ns == 0 or ns > max_slots or msg.len < 2 + 3 * ns) return error.BadPlan;
+diff --git a/zig/src/families/deepseek_v41/request_admission.zig b/zig/src/families/deepseek_v41/request_admission.zig
+index 7713a68a11..364321971f 100644
+--- a/zig/src/families/deepseek_v41/request_admission.zig
++++ b/zig/src/families/deepseek_v41/request_admission.zig
+@@ -6,7 +6,11 @@ pub const Resumed = struct { at: u64 = 0, damaged: bool = false, miss: @import("
+ 
+ /// A failed cache restore loses its shared-page credit; re-price the empty slot before any prompt row runs.
+ pub fn resumeRequest(s: anytype, prompt: []const u32, max_new: u64) !Resumed {
+-    const hit = try s.find(prompt);
++    return resumeWith(s, prompt, max_new, try s.find(prompt));
++}
++
++/// Same as `resumeRequest`, using a caller-resolved hit (for content-hashed image session keys).
++pub fn resumeWith(s: anytype, prompt: []const u32, max_new: u64, hit: anytype) !Resumed {
+     const r = try apply(s, prompt, max_new, hit);
+     if (r.damaged) {
+         try afterMiss(s, prompt, max_new);
+@@ -14,20 +18,8 @@ pub fn resumeRequest(s: anytype, prompt: []const u32, max_new: u64) !Resumed {
+     return r;
+ }
+ 
+-/// Reserve pool pages for an empty slot without resuming a saved prefix (used for image prompts).
+-pub fn reserveFresh(s: anytype, prompt: []const u32, max_new: u64) !Resumed {
+-    return apply(s, prompt, max_new, @as(?@import("kv").sessions.store.Hit, null));
+-}
+-
+-/// Begin-time session admission: uses planned entry when present, skipping cache restore for image prompts.
+-pub fn beginSession(s: anytype, planned: anytype, prompt: []const u32, max_new: u64, has_images: bool) !Resumed {
+-    if (has_images) {
+-        if (planned) |a| {
+-            const r = try s.resumePlanned(prompt, a.need, null, a.spills, a.miss);
+-            return .{ .at = r.at, .damaged = r.damaged, .miss = r.miss };
+-        }
+-        return reserveFresh(s, prompt, max_new);
+-    }
++/// Begin-time session admission: uses planned entry when present, else resumes directly with session key ids.
++pub fn beginSession(s: anytype, planned: anytype, prompt: []const u32, max_new: u64) !Resumed {
+     if (planned) |a| {
+         const r = try s.resumePlanned(prompt, a.need, a.hit, a.spills, a.miss);
+         if (r.damaged) try afterMiss(s, prompt, max_new);
+@@ -38,6 +30,17 @@ pub fn beginSession(s: anytype, planned: anytype, prompt: []const u32, max_new:
+     return .{ .at = r.at, .damaged = s.stats.damaged != before, .miss = r.miss };
+ }
+ 
++/// Sync `spans` to `s` on `slot`, then resume (using `planned` or clamping short image prefixes).
++pub fn beginVision(s: anytype, slot: u32, planned: anytype, key_ids: []const u32, spans: anytype, max_new: u64) !Resumed {
++    try s.setImageKeys(slot, spans);
++    if (planned == null and spans.len > 0) {
++        const before = s.stats.damaged;
++        const r = try resumeWith(s, key_ids, max_new, try s.findWithSpans(key_ids, spans));
++        return .{ .at = r.at, .damaged = r.damaged or s.stats.damaged != before, .miss = r.miss };
++    }
++    return beginSession(s, planned, key_ids, max_new);
++}
++
+ /// Called after an agreed restore miss, also by the round planner's pre-planned admission path.
+ pub fn afterMiss(s: anytype, prompt: []const u32, max_new: u64) !void {
+     if (s.kx.slot.len != 0) return error.SlotNotEmpty;
+diff --git a/zig/src/families/deepseek_v41/review_session_test.zig b/zig/src/families/deepseek_v41/review_session_test.zig
+index b53a7d9ed4..f6e5f61f9a 100644
+--- a/zig/src/families/deepseek_v41/review_session_test.zig
++++ b/zig/src/families/deepseek_v41/review_session_test.zig
+@@ -12,6 +12,7 @@ test "Completion ownership: bounded restore rejects missing duplicate and imposs
+     var f: fwd.Forward = undefined;
+     f.slot = .{};
+     f.cfg = &cfg;
++    f.images = false;
+     var state: @import("forward_prefill.zig").State = .{};
+     f.prefill_state = &state;
+     var s: sg.Sessions = undefined;
+@@ -53,6 +54,7 @@ fn historyFail(a: std.mem.Allocator) !void {
+     var histories = [_]std.ArrayList(i32){.empty};
+     s.gpa = a;
+     s.hist = &histories;
++    s.image_keys = &.{};
+     defer histories[0].deinit(a);
+     var ids: [128]u32 = @splat(7);
+     s.commitAt(0, &ids) catch |e| {
+@@ -65,6 +67,28 @@ test "Completion ownership: history allocation failure never publishes a partial
+     try t.checkAllAllocationFailures(t.allocator, historyFail, .{});
+ }
+ 
++test "Completion ownership: commitAt maps VBASE image spans into content-hashed session keys across chunks" {
++    const vk = @import("vision_key.zig");
++    const vbase = @import("image_opts.zig").VBASE;
++    const sp: vk.Span = .{ .at = 2, .tokens = 4, .hash = 0xCAFE_BABE_1234_5678, .gh = 4, .gw = 5120 };
++    var s: sg.Sessions = undefined;
++    var histories = [_]std.ArrayList(i32){.empty};
++    defer histories[0].deinit(t.allocator);
++    var img_keys = [_]std.ArrayList(vk.Span){.empty};
++    defer img_keys[0].deinit(t.allocator);
++    try img_keys[0].append(t.allocator, sp);
++    s.gpa = t.allocator;
++    s.hist = &histories;
++    s.image_keys = &img_keys;
++
++    // Split right across the image span: [0..4) then [4..8).
++    try s.commitAt(0, &.{ 10, 20, vbase, vbase + 1 });
++    try s.commitAt(0, &.{ vbase + 2, vbase + 3, 30, 40 });
++    const want = try vk.encodeI32(t.allocator, &.{ 10, 20, 129264, 129264, 129264, 129264, 30, 40 }, &.{sp});
++    defer t.allocator.free(want);
++    try t.expectEqualSlices(i32, want, histories[0].items);
++}
++
+ fn allocationFails(_: *anyopaque, _: []const u32) !void {
+     return error.OutOfMemory;
+ }
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index 98c428f5ca..4d47814f60 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -147,9 +147,8 @@ pub const SchedHost = struct {
+     fn lookFn(ctx: *anyopaque, key: usize) anyerror!sched.Store.Look {
+         const h = self(ctx);
+         std.debug.assert(key == h.cur.key);
+-        if (h.cur.has_images) return .{ .hit = null, .miss = .{} };
+         const ss = h.gt.sessions.?;
+-        const x = try ss.find(h.cur.prompt);
++        const x = if (h.cur.images.len > 0) try ss.findWithImages(h.cur.prompt, h.cur.images) else try ss.find(h.cur.prompt);
+         return .{ .hit = if (x) |y| .{ .id = y.id, .pos = y.pos, .ram = y.ram } else null, .miss = ss.store.last };
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/session_codec.zig b/zig/src/families/deepseek_v41/session_codec.zig
+index 181f74e563..f8820c5856 100644
+--- a/zig/src/families/deepseek_v41/session_codec.zig
++++ b/zig/src/families/deepseek_v41/session_codec.zig
+@@ -3,7 +3,13 @@ const std = @import("std");
+ const sg = @import("sessions_gpu.zig");
+ const ced = @import("ced.zig");
+ const eh = @import("engram_host.zig");
++const image_opts = @import("image_opts.zig");
++const vk = @import("vision_key.zig");
+ const Blob = @import("kv").sessions.disk.Blob;
++
++fn validToken(s: *const sg.Sessions, t: u32) bool {
++    return t < s.f.cfg.vocab or (s.f.images and t >= image_opts.VBASE and t < vk.KEY_BASE);
++}
+ pub const Metadata = struct { pos: u64, tail_len: usize, tail: [eh.max_ngram]u32, stash: ced.Stash, ds: u64 };
+ pub fn validate(s: *const sg.Sessions, bs: []const Blob) !Metadata {
+     if (bs.len != s.pieces.len + 1) return error.BadBlob;
+@@ -27,7 +33,7 @@ pub fn validate(s: *const sg.Sessions, bs: []const Blob) !Metadata {
+     var m: Metadata = .{ .pos = pos, .tail_len = @intCast(tail_len), .tail = @splat(0), .stash = .{}, .ds = std.mem.readInt(u64, bytes[sg.Sessions.ds_at..][0..8], .little) };
+     for (&m.tail, 0..) |*t, i| {
+         t.* = std.mem.readInt(u32, bytes[16 + 4 * i ..][0..4], .little);
+-        if (i < tail_len and t.* >= s.f.cfg.vocab) return error.BadBlob;
++        if (i < tail_len and !validToken(s, t.*)) return error.BadBlob;
+     }
+     const c = bytes[sg.Sessions.ced_at..];
+     m.stash.from = std.mem.readInt(u64, c[0..8], .little);
+@@ -36,7 +42,7 @@ pub fn validate(s: *const sg.Sessions, bs: []const Blob) !Metadata {
+     if (!s.measure.replay and (m.stash.from != 0 or m.stash.hi != 0)) return error.BadBlob;
+     for (&m.stash.ids, 0..) |*t, i| t.* = std.mem.readInt(u32, c[16 + 4 * i ..][0..4], .little);
+     var at = @max(m.stash.from, m.stash.hi -| ced.keep);
+-    while (at < m.stash.hi) : (at += 1) if (m.stash.ids[@intCast(at % ced.ring)] >= s.f.cfg.vocab) return error.BadBlob;
++    while (at < m.stash.hi) : (at += 1) if (!validToken(s, m.stash.ids[@intCast(at % ced.ring)])) return error.BadBlob;
+     if (m.ds > pos or m.ds > s.measure.window) return error.BadBlob;
+     return m;
+ }
+diff --git a/zig/src/families/deepseek_v41/session_codec_test.zig b/zig/src/families/deepseek_v41/session_codec_test.zig
+index e68ca9635a..6620f7d282 100644
+--- a/zig/src/families/deepseek_v41/session_codec_test.zig
++++ b/zig/src/families/deepseek_v41/session_codec_test.zig
+@@ -47,6 +47,7 @@ fn sessions(im: *Image, m: Measure, ds_rings: bool) !sg.Sessions {
+     const f = try a.create(fwd.Forward);
+     f.* = undefined;
+     f.cfg = cfg;
++    f.images = false;
+     const kx = try a.create(cuda_kv.Kv);
+     kx.* = undefined;
+     kx.opts.capacity = capacity;
+@@ -211,3 +212,21 @@ test "session_codec: a stash outside replay still fails" {
+     const s = try sessions(&im, meas(false, 0), true);
+     try t.expectError(error.BadBlob, codec.validate(&s, im.blobs));
+ }
++
++test "session_codec: virtual image ids pass in tail and stash only when images are enabled" {
++    const vid = @import("image_opts.zig").VBASE + 7;
++    const key_word = @import("vision_key.zig").KEY_BASE;
++    var im = try image(59776, 3, 0, 59776, 128);
++    defer free(&im);
++    im.writeId(16, vid);
++    im.writeId(idOff((59776 - 1) % ced.ring), vid);
++    const s = try sessions(&im, meas(true, 1), false);
++    try t.expectError(error.BadBlob, codec.validate(&s, im.blobs));
++    s.f.images = true;
++    _ = try codec.validate(&s, im.blobs);
++    im.writeId(16, key_word);
++    try t.expectError(error.BadBlob, codec.validate(&s, im.blobs));
++    im.writeId(16, vid);
++    im.writeId(idOff((59776 - 1) % ced.ring), vocab);
++    try t.expectError(error.BadBlob, codec.validate(&s, im.blobs));
++}
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index abfd4b543c..9fe43a12b7 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -15,6 +15,7 @@ const slots_mod = @import("slots.zig");
+ const graphs = @import("graphs.zig");
+ const lockstep = @import("lockstep.zig");
+ const dspark_emit = @import("dspark_emit.zig");
++const vk = @import("vision_key.zig");
+ 
+ const sessions = kv.sessions;
+ const Store = sessions.Store;
+@@ -94,6 +95,8 @@ pub const Sessions = struct {
+     bounded_bytes: u64,
+     /// each slot's committed ids (prefill and kept windows append): a saved entry's ids
+     hist: []std.ArrayList(i32),
++    /// each slot's content-hashed image spans (synced from rank 0 via op_sess_vision); cleared on reset
++    image_keys: []std.ArrayList(vk.Span) = &.{},
+     /// each slot's drafter context start (0 after a reset, pos - n after restoring n rows), for the measure
+     ds_valid: []u64,
+     measure: kv.sess.Measure,
+@@ -120,6 +123,8 @@ pub const Sessions = struct {
+         const na = s.names.allocator();
+         s.hist = try na.alloc(std.ArrayList(i32), shape.slots);
+         @memset(s.hist, .empty);
++        s.image_keys = try na.alloc(std.ArrayList(vk.Span), shape.slots);
++        @memset(s.image_keys, .empty);
+         s.ds_valid = try na.alloc(u64, shape.slots);
+         @memset(s.ds_valid, 0);
+         // the bounded roles in a fixed order (both ranks); in row mode a slot's bytes are the plan's / S
+@@ -197,7 +202,7 @@ pub const Sessions = struct {
+             const kept = if (s.agreement) |*a| try s.store.reconcileSplit(a.peer()) else try s.store.reconcile();
+             if (!quiet and kept > 0 and f.comm.rank() == 0) std.log.scoped(.dsv41).info("sessions: reconciled {d} saved conversations from NVMe", .{kept});
+         }
+-        f.sess = .{ .ptr = s, .reserve = reserveFn, .commit = commitFn, .save = saveFn, .restore = restoreFn, .reset = resetFn, .prompt = promptFn, .admit = admitFn };
++        f.sess = .{ .ptr = s, .reserve = reserveFn, .commit = commitFn, .save = saveFn, .restore = restoreFn, .reset = resetFn, .prompt = promptFn, .admit = admitFn, .vision = visionFn };
+         return s;
+     }
+ 
+@@ -245,6 +250,14 @@ pub const Sessions = struct {
+         try s.applyAdmit(@intCast(msg[1]), ids.items);
+     }
+ 
++    fn visionFn(ptr: *anyopaque, msg: []const i64) anyerror!void {
++        return vk.followOn(@as(*Sessions, @ptrCast(@alignCast(ptr))), msg);
++    }
++
++    pub fn setImageKeys(s: *Sessions, slot: u32, spans: []const vk.Span) !void {
++        return vk.setOn(s, slot, spans);
++    }
++
+     pub fn drain(s: *Sessions) !void {
+         try s.f.runner.stream.synchronize();
+         try s.kx.dev.io.synchronize();
+@@ -260,6 +273,7 @@ pub const Sessions = struct {
+         s.store.deinit();
+         if (s.disk) |d| d.close();
+         for (s.hist) |*h| h.deinit(s.gpa);
++        for (s.image_keys) |*k| k.deinit(s.gpa);
+         s.names.deinit();
+         s.gpa.destroy(s);
+     }
+@@ -275,15 +289,31 @@ pub const Sessions = struct {
+         if (ss.active != s.cur()) return error.SlotNotActive;
+     }
+ 
++    fn spansOf(s: *const Sessions, slot: u32) []const vk.Span {
++        return if (slot < s.image_keys.len) s.image_keys[slot].items else &.{};
++    }
++
+     /// Slot `slot` committed `ids` (prefill segments and kept windows on the active slot; row windows by slot).
+     pub fn commitAt(s: *Sessions, slot: u32, ids: []const u32) !void {
+         try s.reserveAt(slot, ids);
+-        for (ids) |t| s.hist[slot].appendAssumeCapacity(@intCast(t));
++        const h = &s.hist[slot];
++        const spans = s.spansOf(slot);
++        if (spans.len == 0) {
++            for (ids) |t| h.appendAssumeCapacity(@intCast(t));
++            return;
++        }
++        const base: u64 = h.items.len;
++        for (ids, 0..) |t, i| h.appendAssumeCapacity(@intCast(vk.wordAt(spans, base + i, t)));
+     }
+ 
+     pub fn reserveAt(s: *Sessions, slot: u32, ids: []const u32) !void {
+         if (slot >= s.hist.len) return error.SlotRange;
+-        for (ids) |t| if (t > std.math.maxInt(i32)) return error.BadToken;
++        const spans = s.spansOf(slot);
++        const base: u64 = s.hist[slot].items.len;
++        for (ids, 0..) |t, i| {
++            const w = if (spans.len == 0) t else vk.wordAt(spans, base + i, t);
++            if (w > std.math.maxInt(i32)) return error.BadToken;
++        }
+         try s.hist[slot].ensureUnusedCapacity(s.gpa, ids.len);
+     }
+     // -- the bounded state (store.Bounded) ----
+@@ -415,6 +445,7 @@ pub const Sessions = struct {
+         try s.kx.release();
+         s.f.slot = .{};
+         s.hist[s.cur()].clearRetainingCapacity();
++        if (s.cur() < s.image_keys.len) s.image_keys[s.cur()].clearRetainingCapacity();
+         s.ds_valid[s.cur()] = 0;
+     }
+ 
+@@ -428,11 +459,22 @@ pub const Sessions = struct {
+     pub fn find(s: *Sessions, prompt: []const u32) !?sessions.store.Hit {
+         const ids = try s.gpa.alloc(i32, prompt.len);
+         defer s.gpa.free(ids);
+-        for (ids, prompt) |*d, t| d.* = @intCast(t);
++        for (ids, prompt) |*d, t| {
++            if (t > std.math.maxInt(i32)) return error.BadToken;
++            d.* = @intCast(t);
++        }
+         const h = (try s.store.find(s.tag(), ids)) orelse return null;
+         return if (h.pos >= prompt.len) null else h;
+     }
+ 
++    pub fn findWithSpans(s: *Sessions, key_ids: []const u32, spans: []const vk.Span) !?sessions.store.Hit {
++        return if (spans.len == 0) s.find(key_ids) else vk.findOn(s, s.tag(), key_ids, spans);
++    }
++
++    pub fn findWithImages(s: *Sessions, prompt: []const u32, images: anytype) !?sessions.store.Hit {
++        return if (images.len == 0) s.find(prompt) else vk.findImagesOn(s, s.tag(), prompt, images);
++    }
++
+     /// The pool decision for a request (kv/sess.zig `admit`; the round planner's: kv/sched.zig).
+     pub fn poolPlan(s: *Sessions, n: u64, max_new: u64, hit: ?sessions.store.Hit, held: []const u32, extra: u32, spills: *std.ArrayList(u32)) !kv.sess.Plan {
+         return kv.sess.admit(&s.store, hit, n, max_new, s.kx.slot.capacity, held, extra, spills);
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index ffb7b4c069..74417cc702 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -162,8 +162,7 @@ pub const GpuTarget = struct {
+         const eff = t.vision.idsOf(slot, ids);
+         const has_img = t.vision.has(slot);
+         const at: usize = if (t.sessions) |ss| blk: {
+-            const ra = @import("request_admission.zig");
+-            const r = if (has_img) try ra.reserveFresh(ss, eff, max_new orelse 0) else try ra.resumeRequest(ss, ids, max_new orelse 0);
++            const r = try @import("request_admission.zig").beginVision(ss, slot, @as(?Planned, null), t.vision.keyIdsOf(slot, ids), t.vision.spansOf(slot), max_new orelse 0);
+             if (slot < t.last_miss.len) t.last_miss[slot] = r.miss;
+             break :blk @intCast(r.at);
+         } else 0;
+@@ -172,7 +171,7 @@ pub const GpuTarget = struct {
+         if (t.own_prefill and t.prompt_tail == .verify) {
+             const sp = pk.promptSplit(rest.len, .verify);
+             pf.state(t.f).taps_rows = 0; // a one-token prompt prefills nothing: no stale taps handed over
+-            const save_at: ?u64 = if (t.sessions != null and !has_img) ced.savePoint(eff.len, at) else null;
++            const save_at: ?u64 = if (t.sessions != null) ced.savePoint(eff.len, at) else null;
+             if (save_at) |s_at| {
+                 const cut: usize = @intCast(s_at);
+                 try t.vision.runPrefill(slot, t.f, eff[at..cut]);
+@@ -250,7 +249,7 @@ pub const GpuTarget = struct {
+         try t.vision.prepare(slot, t.f, ids);
+         pf.state(t.f).taps_rows = 0;
+         const ss = t.sessions orelse return .{};
+-        const r = try @import("request_admission.zig").beginSession(ss, planned, t.vision.idsOf(slot, ids), max_new orelse 0, t.vision.has(slot));
++        const r = try @import("request_admission.zig").beginVision(ss, slot, planned, t.vision.keyIdsOf(slot, ids), t.vision.spansOf(slot), max_new orelse 0);
+         return .{ .at = r.at, .damaged = r.damaged, .miss = r.miss };
+     }
+ 
+@@ -258,12 +257,11 @@ pub const GpuTarget = struct {
+         const t = self_(p);
+         try t.onSlot(slot);
+         const eff = t.vision.idsOf(slot, ids);
+-        const allow_save = save and !t.vision.hadImage(slot);
+         if (start == end and save) {
+             if (t.f.slot.pos != start or start < ced.session_min or end + 1 > eff.len) return error.NotAChain;
+-            if (allow_save) if (t.sessions) |ss| {
++            if (t.sessions) |ss| {
+                 _ = try ss.savePrompt();
+-            };
++            }
+             return;
+         }
+         if (t.f.slot.pos != start or start >= end or end + 1 > eff.len) return error.NotAChain;
+@@ -274,7 +272,7 @@ pub const GpuTarget = struct {
+             return err;
+         };
+         const ph = @import("piece_handoff.zig");
+-        ph.finish(ph.End(GpuTarget){ .target = t, .slot = slot }, pf.state(t.f).mode == .full, allow_save and end >= ced.session_min) catch |err| {
++        ph.finish(ph.End(GpuTarget){ .target = t, .slot = slot }, pf.state(t.f).mode == .full, save and end >= ced.session_min) catch |err| {
+             if (err == error.PoolExhausted) t.abandon(slot);
+             return err;
+         };
+@@ -574,7 +572,7 @@ pub const GpuTarget = struct {
+     }
+     fn releaseNow(t: *GpuTarget, slot: u32) !void {
+         if (t.rows) |b| {
+-            if (t.sessions) |ss| if (!t.vision.hadImage(slot) and !(t.own_prefill and t.prompt_tail == .verify)) {
++            if (t.sessions) |ss| if (!(t.own_prefill and t.prompt_tail == .verify)) {
+                 b.saveTurn(slot, ss) catch {
+                     try b.release(slot);
+                 };
+@@ -585,7 +583,7 @@ pub const GpuTarget = struct {
+         if (slot != 0) return error.Slots;
+         t.tree.clear();
+         if (t.sessions) |ss| {
+-            if (t.vision.hadImage(slot) or (t.own_prefill and t.prompt_tail == .verify)) return t.f.release();
++            if (t.own_prefill and t.prompt_tail == .verify) return t.f.release();
+             if (t.f.slot.pending) |w| try t.f.keep(w.n - 1);
+             _ = ss.save() catch {
+                 try t.f.release();
+diff --git a/zig/src/families/deepseek_v41/vision_cuda.zig b/zig/src/families/deepseek_v41/vision_cuda.zig
+index 16958003ed..98e9afee12 100644
+--- a/zig/src/families/deepseek_v41/vision_cuda.zig
++++ b/zig/src/families/deepseek_v41/vision_cuda.zig
+@@ -9,6 +9,7 @@ const fwd = @import("forward.zig");
+ const hooks = @import("forward_hooks.zig");
+ const iface = @import("draft/iface.zig");
+ const image_opts = @import("image_opts.zig");
++const vk = @import("vision_key.zig");
+ const named = @import("named.zig");
+ const pack_mod = @import("pack.zig");
+ const Pack = pack_mod.Pack;
+@@ -24,19 +25,24 @@ pub const Rows = struct {
+     dim: usize,
+ 
+     pub fn fromImages(d: *const cuda.Driver, stream: cuda.Stream, images: []const lanes.stream.Image, dim: usize) !Rows {
+-        var total_rows: usize = 0;
+-        for (images) |im| total_rows = try std.math.add(usize, total_rows, im.tokens);
+         const row_bytes = try std.math.mul(usize, dim, 2);
++        var total_rows: usize = 0;
++        for (images) |im| {
++            const need = try std.math.mul(usize, im.tokens, row_bytes);
++            if (std.mem.sliceAsBytes(im.pixels).len != need) return error.BadImageRows;
++            total_rows = try std.math.add(usize, total_rows, im.tokens);
++        }
+         const total_bytes = try std.math.mul(usize, total_rows, row_bytes);
+         var buf = try cuda.DeviceBuffer.alloc(d, @max(total_bytes, 256));
+-        errdefer buf.free();
++        errdefer {
++            stream.synchronize() catch {};
++            buf.free();
++        }
+         var off: usize = 0;
+         for (images) |im| {
+             const bytes = std.mem.sliceAsBytes(im.pixels);
+-            const need = try std.math.mul(usize, im.tokens, row_bytes);
+-            if (bytes.len != need) return error.BadImageRows;
+             try buf.uploadAsync(off, bytes, stream.handle);
+-            off += need;
++            off += bytes.len;
+         }
+         try stream.synchronize();
+         return .{ .buf = buf, .n_rows = total_rows, .dim = dim };
+@@ -51,8 +57,9 @@ pub const Rows = struct {
+ const Slot = struct {
+     staged: []const lanes.stream.Image = &.{},
+     vid_ids: ?[]u32 = null,
++    key_ids: ?[]u32 = null,
++    spans: ?[]vk.Span = null,
+     rows: ?Rows = null,
+-    had_image: bool = false,
+ };
+ 
+ /// Per-slot vision staging and device-row ownership across whole-prompt and piece-prefill lifecycles.
+@@ -68,10 +75,6 @@ pub const Slots = struct {
+         return slot < s.items.len and s.items[slot].rows != null;
+     }
+ 
+-    pub fn hadImage(s: *const Slots, slot: u32) bool {
+-        return slot < s.items.len and s.items[slot].had_image;
+-    }
+-
+     pub fn any(s: *const Slots, list: []const iface.Target.Piece) bool {
+         for (list) |q| if (s.has(q.slot)) return true;
+         return false;
+@@ -81,6 +84,14 @@ pub const Slots = struct {
+         return if (slot < s.items.len) (s.items[slot].vid_ids orelse fallback) else fallback;
+     }
+ 
++    pub fn keyIdsOf(s: *const Slots, slot: u32, fallback: []const u32) []const u32 {
++        return if (slot < s.items.len) (s.items[slot].key_ids orelse fallback) else fallback;
++    }
++
++    pub fn spansOf(s: *const Slots, slot: u32) []const vk.Span {
++        return if (slot < s.items.len) (s.items[slot].spans orelse &.{}) else &.{};
++    }
++
+     pub fn rowsPtr(s: *Slots, slot: u32) ?*anyopaque {
+         if (slot >= s.items.len) return null;
+         return if (s.items[slot].rows) |*r| r else null;
+@@ -93,8 +104,12 @@ pub const Slots = struct {
+         if (imgs.len == 0) return;
+         const vid_ids = try buildVidIds(f.gpa, ids, imgs);
+         errdefer f.gpa.free(vid_ids);
++        const spans = try vk.fromImages(f.gpa, imgs);
++        errdefer f.gpa.free(spans);
++        const key_ids = try vk.encode(f.gpa, ids, spans);
++        errdefer f.gpa.free(key_ids);
+         const rows = try Rows.fromImages(f.runner.d, f.runner.stream, imgs, f.cfg.hidden);
+-        s.items[slot] = .{ .staged = &.{}, .vid_ids = vid_ids, .rows = rows, .had_image = true };
++        s.items[slot] = .{ .staged = &.{}, .vid_ids = vid_ids, .key_ids = key_ids, .spans = spans, .rows = rows };
+     }
+ 
+     pub fn runPrefill(s: *Slots, slot: u32, f: *fwd.Forward, slice: []const u32) !void {
+@@ -117,11 +132,18 @@ pub const Slots = struct {
+             f.gpa.free(b);
+             entry.vid_ids = null;
+         }
++        if (entry.key_ids) |b| {
++            f.gpa.free(b);
++            entry.key_ids = null;
++        }
++        if (entry.spans) |b| {
++            f.gpa.free(b);
++            entry.spans = null;
++        }
+     }
+ 
+     pub fn clear(s: *Slots, slot: u32, f: *fwd.Forward) void {
+         s.releaseRows(slot, f);
+-        if (slot < s.items.len) s.items[slot].had_image = false;
+     }
+ 
+     pub fn deinitAll(s: *Slots, f: *fwd.Forward) void {
+@@ -129,6 +151,17 @@ pub const Slots = struct {
+     }
+ };
+ 
++/// Keep virtual ids inside [VBASE, KEY_BASE), disjoint from text ids, session keys, and pred_sep (maxInt(u32)).
++pub const max_vid: u32 = vk.KEY_BASE - 1;
++
++pub fn vidBase(row_off: u32, tokens: u32) !u32 {
++    if (tokens == 0) return error.BadImageSpan;
++    const base = std.math.add(u32, image_opts.VBASE, row_off) catch return error.BadImageSpan;
++    if (base >= max_vid + 1 or base >= std.math.maxInt(u32)) return error.BadImageSpan;
++    if (tokens - 1 > max_vid - base) return error.BadImageSpan;
++    return base;
++}
++
+ /// Copy `ids` and replace each image placeholder span with contiguous virtual ids starting at VBASE.
+ pub fn buildVidIds(a: Allocator, ids: []const u32, images: []const lanes.stream.Image) ![]u32 {
+     const out = try a.dupe(u32, ids);
+@@ -137,8 +170,7 @@ pub fn buildVidIds(a: Allocator, ids: []const u32, images: []const lanes.stream.
+     for (images) |im| {
+         if (im.tokens == 0) return error.BadImageSpan;
+         if (@as(u64, im.at) + im.tokens > out.len) return error.BadImageSpan;
+-        const base = std.math.add(u32, image_opts.VBASE, row_off) catch return error.BadImageSpan;
+-        if (im.tokens - 1 > std.math.maxInt(u32) - base) return error.BadImageSpan;
++        const base = try vidBase(row_off, im.tokens);
+         for (0..im.tokens) |k| {
+             const idx = im.at + k;
+             if (image_opts.isVid(out[idx])) return error.BadImageSpan;
+@@ -311,6 +343,10 @@ test "vision_cuda: buildVidIds replaces spans without modifying caller slice and
+         .{ .at = 2, .tokens = 2, .pixels = &.{}, .gh = 2, .gw = 5120, .hash = 2 },
+     };
+     try t.expectError(error.BadImageSpan, buildVidIds(a, &ids, &overlap));
++    try t.expectEqual(max_vid, try vidBase(max_vid - image_opts.VBASE, 1));
++    try t.expectError(error.BadImageSpan, vidBase(max_vid - image_opts.VBASE, 2));
++    try t.expectError(error.BadImageSpan, vidBase(max_vid - image_opts.VBASE + 1, 1));
++    try t.expectError(error.BadImageRows, Rows.fromImages(undefined, undefined, &.{.{ .at = 0, .tokens = 2, .pixels = &.{}, .gh = 2, .gw = 4, .hash = 1 }}, 4));
+ }
+ 
+ test "vision_cuda: decodeFloat widens bf16, f16 and f32 accurately" {
+diff --git a/zig/src/families/deepseek_v41/vision_key.zig b/zig/src/families/deepseek_v41/vision_key.zig
+new file mode 100644
+index 0000000000..83b44a953a
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/vision_key.zig
+@@ -0,0 +1,349 @@
++//! Content-hashed session prefix keys for image spans, disjoint from text tokens and VBASE virtual ids.
++const std = @import("std");
++const image_opts = @import("image_opts.zig");
++
++const Allocator = std.mem.Allocator;
++
++/// Reserved u32 range [KEY_BASE, maxInt(i32)] for session-key image words (0 <= text < VBASE <= vid < KEY_BASE).
++pub const KEY_BASE: u32 = 0x4000_0000;
++pub const KEY_MASK: u32 = 0x3FFF_FFFF;
++pub const min_match_words: u32 = 3; // k = 0, 1, 2 carry all 64 bits of `hash` injectively
++pub const wire_fields: usize = 5;
++pub const max_wire_spans: usize = 4096;
++
++comptime {
++    std.debug.assert(image_opts.VBASE < KEY_BASE);
++    std.debug.assert(KEY_BASE + KEY_MASK == std.math.maxInt(i32));
++}
++
++pub const Span = struct {
++    at: u32,
++    tokens: u32,
++    hash: u64,
++    gh: u32,
++    gw: u32,
++};
++
++pub fn isKeyWord(t: u32) bool {
++    return t >= KEY_BASE and t <= std.math.maxInt(i32);
++}
++
++fn geomHash(sp: Span) u64 {
++    var buf: [12]u8 = undefined;
++    std.mem.writeInt(u32, buf[0..4], sp.gh, .little);
++    std.mem.writeInt(u32, buf[4..8], sp.gw, .little);
++    std.mem.writeInt(u32, buf[8..12], sp.tokens, .little);
++    return std.hash.Wyhash.hash(0x6473_7634_3167_656f, &buf); // "dsv41geo"
++}
++
++/// Deterministic session-key word for row `k` of `sp`, always inside [KEY_BASE, maxInt(i32)].
++pub fn word(sp: Span, k: u32) u32 {
++    const geom = geomHash(sp);
++    const bits: u32 = switch (k) {
++        0 => @truncate(sp.hash & KEY_MASK),
++        1 => @truncate((sp.hash >> 30) & KEY_MASK),
++        2 => @truncate(((sp.hash >> 60) | (geom << 4)) & KEY_MASK),
++        3 => @truncate((geom >> 26) & KEY_MASK),
++        else => blk: {
++            var kb: [4]u8 = undefined;
++            std.mem.writeInt(u32, &kb, k, .little);
++            break :blk @truncate(std.hash.Wyhash.hash(sp.hash ^ geom, &kb) & KEY_MASK);
++        },
++    };
++    return KEY_BASE | bits;
++}
++
++/// Session-key word at prompt position `pos` (returns `fallback` outside every image span).
++pub fn wordAt(spans: []const Span, pos: u64, fallback: u32) u32 {
++    for (spans) |sp| {
++        if (pos >= sp.at and pos - sp.at < sp.tokens) return word(sp, @intCast(pos - sp.at));
++    }
++    return fallback;
++}
++
++/// If `pos` stops within the first < min(tokens, 3) rows of an image, return its start to clamp lookup.
++pub fn shortImagePrefix(spans: []const Span, pos: u64) ?u32 {
++    for (spans) |sp| {
++        const need: u64 = @min(sp.tokens, min_match_words);
++        if (pos > sp.at and pos < @as(u64, sp.at) + need) return sp.at;
++    }
++    return null;
++}
++
++pub fn fromImages(a: Allocator, images: anytype) ![]Span {
++    const out = try a.alloc(Span, images.len);
++    for (images, out) |im, *sp| {
++        sp.* = .{ .at = im.at, .tokens = im.tokens, .hash = im.hash, .gh = im.gh, .gw = im.gw };
++    }
++    return out;
++}
++
++/// Copy `ids` and replace each image placeholder span with deterministic content-hashed session-key words.
++pub fn encode(a: Allocator, ids: []const u32, spans: []const Span) ![]u32 {
++    const out = try a.dupe(u32, ids);
++    errdefer a.free(out);
++    for (out) |t| if (t >= image_opts.VBASE) return error.BadToken;
++    for (spans) |sp| {
++        if (sp.tokens == 0) return error.BadImageSpan;
++        if (@as(u64, sp.at) + sp.tokens > out.len) return error.BadImageSpan;
++        for (0..sp.tokens) |k| {
++            const idx = sp.at + k;
++            if (isKeyWord(out[idx])) return error.BadImageSpan;
++            out[idx] = word(sp, @intCast(k));
++        }
++    }
++    return out;
++}
++
++/// Same as `encode`, writing directly into `i32` for `sessions.Store.find`.
++pub fn encodeI32(a: Allocator, ids: []const u32, spans: []const Span) ![]i32 {
++    const out = try a.alloc(i32, ids.len);
++    errdefer a.free(out);
++    for (ids, out) |t, *d| {
++        if (t >= image_opts.VBASE) return error.BadToken;
++        d.* = @intCast(t);
++    }
++    for (spans) |sp| {
++        if (sp.tokens == 0) return error.BadImageSpan;
++        if (@as(u64, sp.at) + sp.tokens > out.len) return error.BadImageSpan;
++        for (0..sp.tokens) |k| {
++            const idx = sp.at + k;
++            if (isKeyWord(@intCast(out[idx]))) return error.BadImageSpan;
++            out[idx] = @intCast(word(sp, @intCast(k)));
++        }
++    }
++    return out;
++}
++
++pub fn encodeWire(a: Allocator, op: i64, slot: u32, spans: []const Span) ![]i64 {
++    if (spans.len > max_wire_spans) return error.BadImageSpan;
++    const msg = try a.alloc(i64, 3 + spans.len * wire_fields);
++    msg[0] = op;
++    msg[1] = slot;
++    msg[2] = @intCast(spans.len);
++    for (spans, 0..) |sp, i| {
++        const off = 3 + i * wire_fields;
++        msg[off + 0] = sp.at;
++        msg[off + 1] = sp.tokens;
++        msg[off + 2] = @bitCast(sp.hash);
++        msg[off + 3] = sp.gh;
++        msg[off + 4] = sp.gw;
++    }
++    return msg;
++}
++
++pub const DecodedWire = struct { slot: u32, spans: []Span };
++
++pub fn decodeWire(a: Allocator, msg: []const i64, max_slots: usize) !DecodedWire {
++    if (msg.len < 3 or msg[1] < 0 or msg[2] < 0) return error.BadPlan;
++    const slot_u64: u64 = @intCast(msg[1]);
++    const n_u64: u64 = @intCast(msg[2]);
++    if (slot_u64 >= max_slots or n_u64 > max_wire_spans) return error.BadPlan;
++    const n: usize = @intCast(n_u64);
++    if (msg.len != 3 + n * wire_fields) return error.BadPlan;
++    const spans = try a.alloc(Span, n);
++    errdefer a.free(spans);
++    for (spans, 0..) |*sp, i| {
++        const off = 3 + i * wire_fields;
++        const at_i = msg[off + 0];
++        const tok_i = msg[off + 1];
++        const gh_i = msg[off + 3];
++        const gw_i = msg[off + 4];
++        if (at_i < 0 or at_i > std.math.maxInt(u32) or
++            tok_i <= 0 or tok_i > std.math.maxInt(u32) or
++            gh_i < 0 or gh_i > std.math.maxInt(u32) or
++            gw_i < 0 or gw_i > std.math.maxInt(u32)) return error.BadPlan;
++        sp.* = .{
++            .at = @intCast(at_i),
++            .tokens = @intCast(tok_i),
++            .hash = @bitCast(msg[off + 2]),
++            .gh = @intCast(gh_i),
++            .gw = @intCast(gw_i),
++        };
++    }
++    return .{ .slot = @intCast(slot_u64), .spans = spans };
++}
++
++pub fn setOn(s: anytype, slot: u32, spans: []const Span) !void {
++    if (slot >= s.image_keys.len) return error.SlotRange;
++    if (spans.len == 0 and s.image_keys[slot].items.len == 0) return;
++    try s.image_keys[slot].ensureTotalCapacity(s.gpa, spans.len);
++    try s.f.sendSessVision(slot, spans);
++    s.image_keys[slot].clearRetainingCapacity();
++    s.image_keys[slot].appendSliceAssumeCapacity(spans);
++}
++
++pub fn followOn(s: anytype, msg: []const i64) !void {
++    const dec = try decodeWire(s.gpa, msg, s.image_keys.len);
++    defer s.gpa.free(dec.spans);
++    s.image_keys[dec.slot].clearRetainingCapacity();
++    try s.image_keys[dec.slot].appendSlice(s.gpa, dec.spans);
++}
++
++pub fn findEncoded(s: anytype, tag_val: u32, ids: []const i32, spans: []const Span) !?@import("kv").sessions.store.Hit {
++    var limit = ids.len;
++    while (limit > 0) {
++        const h = (try s.store.find(tag_val, ids[0..limit])) orelse return null;
++        if (h.pos >= limit) {
++            limit -|= 1;
++            continue;
++        }
++        const cut = shortImagePrefix(spans, h.pos) orelse return h;
++        limit = cut + 1;
++    }
++    return null;
++}
++
++pub fn findOn(s: anytype, tag_val: u32, key_ids: []const u32, spans: []const Span) !?@import("kv").sessions.store.Hit {
++    const ids = try s.gpa.alloc(i32, key_ids.len);
++    defer s.gpa.free(ids);
++    for (ids, key_ids) |*d, t| {
++        if (t > std.math.maxInt(i32)) return error.BadToken;
++        d.* = @intCast(t);
++    }
++    return findEncoded(s, tag_val, ids, spans);
++}
++
++pub fn findImagesOn(s: anytype, tag_val: u32, prompt: []const u32, images: anytype) !?@import("kv").sessions.store.Hit {
++    const spans = try fromImages(s.gpa, images);
++    defer s.gpa.free(spans);
++    const ids = try encodeI32(s.gpa, prompt, spans);
++    defer s.gpa.free(ids);
++    return findEncoded(s, tag_val, ids, spans);
++}
++
++test "vision_key: identical images match, any hash bit or geometry change diverges, wire round-trips" {
++    const t = std.testing;
++    const a = t.allocator;
++    const base_ids = [_]u32{ 10, 20, 129264, 129264, 129264, 129264, 30, 40 };
++    const sp_a: Span = .{ .at = 2, .tokens = 4, .hash = 0xDEAD_BEEF_CAFE_BABE, .gh = 4, .gw = 5120 };
++    const key_a1 = try encode(a, &base_ids, &.{sp_a});
++    defer a.free(key_a1);
++    const key_a2 = try encode(a, &base_ids, &.{sp_a});
++    defer a.free(key_a2);
++    try t.expectEqualSlices(u32, &.{ 10, 20, 129264, 129264, 129264, 129264, 30, 40 }, &base_ids);
++    try t.expectEqualSlices(u32, key_a1, key_a2);
++    try t.expectEqual(@as(u32, 10), key_a1[0]);
++    try t.expectEqual(@as(u32, 20), key_a1[1]);
++    try t.expectEqual(@as(u32, 30), key_a1[6]);
++    for (key_a1[2..6]) |w| try t.expect(isKeyWord(w));
++    for (0..base_ids.len) |i| try t.expectEqual(key_a1[i], wordAt(&.{sp_a}, i, base_ids[i]));
++
++    // Every single hash bit (0..63) and every geometry field changes the encoded span.
++    for (0..64) |bit| {
++        var mod = sp_a;
++        mod.hash ^= @as(u64, 1) << @intCast(bit);
++        const key_b = try encode(a, &base_ids, &.{mod});
++        defer a.free(key_b);
++        try t.expect(!std.mem.eql(u32, key_a1[2..5], key_b[2..5]));
++    }
++    var diff_gh = sp_a;
++    diff_gh.gh = 5;
++    const k_gh = try encode(a, &base_ids, &.{diff_gh});
++    defer a.free(k_gh);
++    try t.expect(!std.mem.eql(u32, key_a1[2..6], k_gh[2..6]));
++
++    try t.expectEqual(@as(?u32, null), shortImagePrefix(&.{sp_a}, 2));
++    try t.expectEqual(@as(?u32, 2), shortImagePrefix(&.{sp_a}, 3));
++    try t.expectEqual(@as(?u32, 2), shortImagePrefix(&.{sp_a}, 4));
++    try t.expectEqual(@as(?u32, null), shortImagePrefix(&.{sp_a}, 5));
++    try t.expectEqual(@as(?u32, null), shortImagePrefix(&.{sp_a}, 6));
++
++    try t.expectError(error.BadImageSpan, encode(a, &base_ids, &.{.{ .at = 6, .tokens = 4, .hash = 1, .gh = 4, .gw = 5120 }}));
++    try t.expectError(error.BadImageSpan, encode(a, &base_ids, &.{.{ .at = 2, .tokens = 0, .hash = 1, .gh = 0, .gw = 5120 }}));
++    try t.expectError(error.BadImageSpan, encode(a, &base_ids, &.{ sp_a, .{ .at = 4, .tokens = 2, .hash = 2, .gh = 2, .gw = 5120 } }));
++
++    const msg = try encodeWire(a, 49, 3, &.{sp_a});
++    defer a.free(msg);
++    const dec = try decodeWire(a, msg, 32);
++    defer a.free(dec.spans);
++    try t.expectEqual(@as(u32, 3), dec.slot);
++    try t.expectEqual(@as(usize, 1), dec.spans.len);
++    try t.expectEqual(sp_a, dec.spans[0]);
++    try t.expectError(error.BadPlan, decodeWire(a, msg[0 .. msg.len - 1], 32));
++    try t.expectError(error.BadPlan, decodeWire(a, msg, 3));
++}
++
++test "vision_key: sessions.Store hits identical image + follow-up, isolates differing image, and clamps partial match" {
++    const t = std.testing;
++    const a = t.allocator;
++    const sessions = @import("kv").sessions;
++    const fams = [_]sessions.Family{.{ .name = "kv", .ratio = 1, .row_bytes = 1 }};
++    const Bound = struct {
++        dummy: u8 = 0,
++        fn bytes(_: *anyopaque) u64 {
++            return 1;
++        }
++        fn blobs(_: *anyopaque, _: Allocator) ![]sessions.disk.Blob {
++            return error.Unused;
++        }
++        fn release(_: *anyopaque) void {}
++        fn value(self: *@This()) sessions.store.Bounded {
++            return .{ .ptr = self, .vtable = &.{ .nbytes = bytes, .blobs = blobs, .release = release } };
++        }
++    };
++    var pool = try sessions.Pool.init(a, .{ .families = &fams, .page = 16 }, 512, 1, 0);
++    defer pool.deinit();
++    var host = try sessions.HostPool.init(a, &pool);
++    defer host.deinit();
++    var store = try sessions.Store.init(a, t.io, &pool, host.store(), null, .{ .ram_bytes = 1 << 20 });
++    defer store.deinit();
++    const slot = try pool.newSlot(512);
++    var b: Bound = .{};
++
++    var prompt: [160]u32 = undefined;
++    for (&prompt, 0..) |*p, i| p.* = @intCast(100 + i);
++    for (prompt[48..64]) |*p| p.* = 129264;
++    const img_a: Span = .{ .at = 48, .tokens = 16, .hash = 0x1111_2222_3333_4444, .gh = 16, .gw = 5120 };
++    const img_b: Span = .{ .at = 48, .tokens = 16, .hash = 0x9999_8888_7777_6666, .gh = 16, .gw = 5120 };
++
++    // Save pure-text prefix [0..32) and Turn 1 with img_a [0..80).
++    const key_a_full = try encodeI32(a, &prompt, &.{img_a});
++    defer a.free(key_a_full);
++    try slot.ensure(32);
++    _ = try store.save(slot, b.value(), key_a_full[0..32], 41, 1);
++    _ = try slot.releaseAll();
++    try slot.ensure(80);
++    _ = try store.save(slot, b.value(), key_a_full[0..80], 41, 1);
++    _ = try slot.releaseAll();
++
++    // Turn 2: same img_a + follow-up text -> HIT at 80 (covers text prefix + img_a + Turn 1 text).
++    const hit_a = (try store.find(41, key_a_full[0..120])).?;
++    try t.expectEqual(@as(u64, 80), hit_a.pos);
++
++    // Turn 3: same text + differing img_b at same position -> stops strictly before img_b (at 32, never 80).
++    const key_b_full = try encodeI32(a, &prompt, &.{img_b});
++    defer a.free(key_b_full);
++    const hit_b = (try store.find(41, key_b_full[0..120])).?;
++    try t.expectEqual(@as(u64, 32), hit_b.pos);
++
++    // Multi-image: save img_a + img_b at [0..112), follow-up hits 112, changing second image to img_c falls back to 80.
++    for (prompt[80..96]) |*p| p.* = 129264;
++    const img_b2: Span = .{ .at = 80, .tokens = 16, .hash = 0xAAAA_BBBB_CCCC_DDDD, .gh = 16, .gw = 5120 };
++    const img_c2: Span = .{ .at = 80, .tokens = 16, .hash = 0xEEEE_FFFF_0000_1111, .gh = 16, .gw = 5120 };
++    const key_ab = try encodeI32(a, &prompt, &.{ img_a, img_b2 });
++    defer a.free(key_ab);
++    try slot.ensure(112);
++    _ = try store.save(slot, b.value(), key_ab[0..112], 41, 1);
++    _ = try slot.releaseAll();
++    try t.expectEqual(@as(u64, 112), (try store.find(41, key_ab)).?.pos);
++    const key_ac = try encodeI32(a, &prompt, &.{ img_a, img_c2 });
++    defer a.free(key_ac);
++    try t.expectEqual(@as(u64, 80), (try store.find(41, key_ac)).?.pos);
++
++    // Short mid-image prefix (1 token into img_a) is rejected by shortImagePrefix so lookup re-queries before at.
++    try slot.ensure(49);
++    _ = try store.save(slot, b.value(), key_a_full[0..49], 41, 1);
++    _ = try slot.releaseAll();
++    var limit: usize = 64;
++    var resolved: ?sessions.store.Hit = null;
++    while (limit > 0) {
++        const h = (try store.find(41, key_a_full[0..limit])) orelse break;
++        const cut = shortImagePrefix(&.{img_a}, h.pos) orelse {
++            resolved = h;
++            break;
++        };
++        limit = cut + 1;
++    }
++    try t.expectEqual(@as(u64, 32), resolved.?.pos);
++}
+diff --git a/zig/src/families/deepseek_v41/vision_sidecar.zig b/zig/src/families/deepseek_v41/vision_sidecar.zig
+index 82cb6480e3..22abf39323 100644
+--- a/zig/src/families/deepseek_v41/vision_sidecar.zig
++++ b/zig/src/families/deepseek_v41/vision_sidecar.zig
+@@ -158,6 +158,7 @@ pub const Sidecar = struct {
+         }
+     }
+ 
++    /// Send one framed RPC request; caller `a` must be an arena (`hdr_bytes` is borrowed by `json.parseText`).
+     pub fn rpc(self: *const Sidecar, a: Allocator, req_json: []const u8) !struct { hdr: json.Value, blob: []u8 } {
+         if (req_json.len > (256 << 20)) return error.VisionProtocol;
+         const fd = try self.connect();

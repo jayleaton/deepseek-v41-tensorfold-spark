@@ -116,6 +116,22 @@ MiaAI-Lab DeepSeek-V4.1-Flash-1214 2x DGX Sparks recipe (patches/0021, patches/0
   scripts/vision/inference/{vision.py,image_processor.py,config.json} are DeepSeek's reference vision modules
   from deepseek-ai/DeepSeek-V4.1-Flash-1214 (Copyright (c) 2023-2026 DeepSeek, MIT License).
 
+  Wave 4A stability & image-aware session prefix caching (patches/0029..0032):
+    - patches/0029: cherry-picked from ashhart/TensorFold PR #8272 (Apache License 2.0, commit
+      d08b2d379921ef327abf36c7aa32bf547bf477d7) — bulk dual-HCA RoCE shape overflow checks, MoE combine
+      parameter bounds, and FabricSim u32 slot_bytes limit.
+    - patches/0030: cherry-picked from ashhart/TensorFold PR #8278 (Apache License 2.0, commit
+      785edd3d3481d37c39aee5c2d627245a7b342dcd) — paired NVFP4 prompt row stride/slot/split validation.
+    - patches/0031: adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks patch 0075 (PR #163,
+      Apache License 2.0, commit 3722dee75dcee04cb28b16482593cdc8503a3c2c) — skips shared_reprobe.apply()
+      when a family trim policy owns row allocation (e.trim != null), plus a host regression test.
+    - patches/0032 & scripts/vision/vision_encoder.py: motivated by MiaAI-Lab patch 0076 (PR #169,
+      Apache License 2.0, commit 3722dee75dcee04cb28b16482593cdc8503a3c2c, pure-text prefix before first
+      image); implemented as full content-hashed image-aware session prefix caching (`vision_key.zig`,
+      `op_sess_vision` TP sync, whole-prompt and piece-prefill/SchedHost paths, NVMe `session_codec.zig`
+      virtual-ID validation, never altering model input token IDs), bounded in-memory LRU cache and
+      clean unloader shutdown in `vision_encoder.py`, and pre-alloc/errdefer/vid-range/doc follow-ups.
+
 MMLU (bench/data/mmlu200.jsonl)
   200 questions of the MMLU test set (Hendrycks et al., https://github.com/hendrycks/test), MIT License.
 

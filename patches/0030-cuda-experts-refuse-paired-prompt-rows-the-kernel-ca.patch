@@ -1,0 +1,88 @@
+From 557f54ebc3244dffca6289bdc0f89e2066fe4b88 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 09:56:48 +0700
+Subject: [PATCH] cuda(experts): refuse paired prompt rows the kernel cannot
+ see
+
+Cherry-picked from upstream ashhart/TensorFold PR #8278 (Apache-2.0,
+commit 785edd3d3481d37c39aee5c2d627245a7b342dcd).
+---
+ zig/build/cuda_host_more.zig  |  1 +
+ zig/src/cuda/experts_fact.zig |  4 ++++
+ zig/src/cuda/experts_pair.zig | 35 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 40 insertions(+)
+
+diff --git a/zig/build/cuda_host_more.zig b/zig/build/cuda_host_more.zig
+index 0d3f34a777..88a5e32d31 100644
+--- a/zig/build/cuda_host_more.zig
++++ b/zig/build/cuda_host_more.zig
+@@ -14,6 +14,7 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
+     // the checkpoint maps its file with mmap: not Windows
+     if (host.result.os.tag != .windows) step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = h3_checkpoint })).step);
+     @import("pull_tests.zig").add(b, host, .debug, native_modules.engines, mods.core, step);
++    b.step("test-cuda-experts-pair-host", "Paired NVFP4 prompt experts: B's rows and the split checked before any launch").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"experts pair:"} })).step);
+     b.step("test-save-reopen-host", "Unresolved save through actual checkpoint admission").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mods.core, .filters = &.{"Save recovery:"} })).step);
+     b.step("test-trainer-close-host", "Actual native close and real Flash Next trainer ownership sentinels").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native, .filters = &.{"Save recovery:"} })).step);
+     const template, const server_tests = @import("cuda_server_host.zig").steps(b, host, cuda, mods, native_modules, build_options, windows_port, step, server_steps);
+diff --git a/zig/src/cuda/experts_fact.zig b/zig/src/cuda/experts_fact.zig
+index 8f113c247e..cb75820531 100644
+--- a/zig/src/cuda/experts_fact.zig
++++ b/zig/src/cuda/experts_fact.zig
+@@ -83,3 +83,7 @@ test "experts FACT layout: FACT128's staging bytes are the kernel's, and the gri
+         for (seen[0 .. items * nb]) |v| try t.expectEqual(@as(u8, 1), v);
+     };
+ }
++
++test {
++    _ = @import("experts_pair.zig");
++}
+diff --git a/zig/src/cuda/experts_pair.zig b/zig/src/cuda/experts_pair.zig
+index 523bd5d781..4caa36f4a8 100644
+--- a/zig/src/cuda/experts_pair.zig
++++ b/zig/src/cuda/experts_pair.zig
+@@ -10,6 +10,7 @@ const Stream = @import("stream.zig").Stream;
+ pub fn run(e: *const experts.Nvfp4Experts, s: Stream, epi: experts.Epi, a: experts.Rows, b: experts.Rows, l: experts.Layer, p: Plan, out_a: u64, out_b: u64, split: usize, items: usize, skip: i32) !void {
+     if (epi == .down_f32 or (epi == .up and l.relu2)) return error.EpilogueNotBuilt;
+     const gate = epi == .up;
++    try sameRows(gate, a, b, split);
+     const parts: usize = if (gate) 2 else 1;
+     const nb = (if (gate) l.width else l.dims) / experts.Nvfp4Experts.cols;
+     if (items < 1) return;
+@@ -33,3 +34,37 @@ pub fn run(e: *const experts.Nvfp4Experts, s: Stream, epi: experts.Epi, a: exper
+     const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(items * ((nb + wn - 1) / wn)), .y = 1, .z = 1 }, .block = .{ .x = @intCast(2 * wn * 32), .y = 1, .z = 1 }, .shared = layout.pairPromptSmem(parts, wn) };
+     try launch_.launch(e.pair_fns[fi], cfg, s, &args);
+ }
++
++/// The kernel takes A's stride and slots for both chunks, so B must match them and `split` must end one of A's rows.
++fn sameRows(gate: bool, a: experts.Rows, b: experts.Rows, split: usize) !void {
++    if (a.stride != b.stride or (gate and a.slots != b.slots)) return error.PairRowsDiffer;
++    if (gate and a.slots > 0 and split % a.slots != 0) return error.PairSplitMidRow;
++}
++
++const testing = @import("std").testing;
++
++fn layer() experts.Layer {
++    return .{ .format = .nvfp4, .up = 0, .down = 0, .width = 64, .dims = 64, .experts = 4 };
++}
++
++/// No items: `run` returns before any launch, so a host test sees only its argument checks.
++fn noItems(epi: experts.Epi, a: experts.Rows, b: experts.Rows, split: usize) !void {
++    const plan: Plan = .{ .members = 0, .items = 0, .counts = 0, .rank = 0, .hist = 0 };
++    return run(undefined, undefined, epi, a, b, layer(), plan, 0, 0, split, 0, -1);
++}
++
++test "experts pair: B with A's stride and slots and a split on a row of A passes, as the GLM pair calls them" {
++    const slots = 9;
++    try noItems(.up, .{ .x = 1, .stride = 64, .slots = slots }, .{ .x = 2, .stride = 64, .slots = slots }, 3 * slots);
++    try noItems(.down_bf16, .{ .x = 1, .stride = 64 }, .{ .x = 2, .stride = 64 }, 3 * slots);
++    try noItems(.up, .{ .x = 1, .stride = 64, .slots = slots }, .{ .x = 2, .stride = 64, .slots = slots }, 0);
++}
++
++test "experts pair: a B stride or slot count the kernel would not see, or a split inside a row, is refused" {
++    const slots = 9;
++    try testing.expectError(error.PairRowsDiffer, noItems(.up, .{ .x = 1, .stride = 64, .slots = slots }, .{ .x = 2, .stride = 128, .slots = slots }, slots));
++    try testing.expectError(error.PairRowsDiffer, noItems(.up, .{ .x = 1, .stride = 64, .slots = slots }, .{ .x = 2, .stride = 64, .slots = 8 }, slots));
++    try testing.expectError(error.PairRowsDiffer, noItems(.down_bf16, .{ .x = 1, .stride = 64 }, .{ .x = 2, .stride = 32 }, slots));
++    try testing.expectError(error.PairSplitMidRow, noItems(.up, .{ .x = 1, .stride = 64, .slots = slots }, .{ .x = 2, .stride = 64, .slots = slots }, slots + 1));
++    try noItems(.down_bf16, .{ .x = 1, .stride = 64 }, .{ .x = 2, .stride = 64 }, slots + 1);
++}
