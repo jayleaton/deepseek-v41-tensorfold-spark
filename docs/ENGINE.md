@@ -30,6 +30,20 @@ the upstream commit as `org.tensorfold.revision` and the tree as `org.tensorfold
 image whose labels differ from the two files. The older native export stays in `engine/zig` solely to preserve the
 existing generator/reference dependencies pending their equivalence audit.
 
+Wave 9.1 release polish promotes the verified engine defaults in the two example profiles while keeping the engine's
+own unset defaults unchanged: both [`config/prod-zig-rtx-pro6000-tp2.env.example`](../config/prod-zig-rtx-pro6000-tp2.env.example)
+and [`config/prod-zig-flash1214.env.example`](../config/prod-zig-flash1214.env.example) enable
+`TF_DSV41_ATTN_PF_CUDA=1` (float64 `KL(P||Q)` pass: `0.024992 <= 0.025` all, McNemar `p=0.155`, `0.001203` assistant,
+`100.000%` top-5 assistant), `TF_DSV41_GM_FP8_V2=1` (bit-identical to `TF_DSV41_GM_FP8`, no-op unless
+`TF_DSV41_GM_FP8=1`), `TF_DSV41_MHC_PF_FUSED=1`, `TF_DSV41_MHC_PF_SPLIT=1`, `TF_DSV41_PREFETCH_AHEAD=1`, and
+`TF_DSV41_STREAM_RB=4`, with `TF_DSV41_PF_OVERLAP=0`, `TF_DSV41_X3LD_EPI=0`, `TF_DSV41_ROUTER_SK=0`, and
+`TF_DSV41_X3LD_GU_SK=0` pinned explicitly. The `2x DGX Spark` profile also sets `TF_DSV41_PF_TBO=0`,
+`TF_TP_ROCE_CPU=auto`, and `TF_DSV41_PF_KEEP_WS=1` (`2,036 MiB`/rank retained at 4K default, `3,152 MiB`/rank at 8K
+with opt-in FP8/TC; safe at `TF_DSV41_POOL_TOKENS=1200000` with `~26 GiB` free/rank — disable before raising
+`POOL_TOKENS` to `4M` without checking headroom). `TF_DSV41_PF_8K`, `TF_DSV41_DENSE3_MINB4`, lossy FP8 prefill flags (`TF_DSV41_GM_FP8`,
+`TF_DSV41_PF_DENSE_FP8`, `TF_DSV41_RG_TC`), and `TF_DSV41_PF_KEEP_WS` on `2x RTX PRO 6000 Blackwell Max-Q` remain
+opt-in.
+
 ## The patch series
 
 Patches `0001`-`0072` are the DeepSeek-V4.1 engine the pair serves (G, `6c4eeccda`) that is not on upstream `main` yet: G's
