@@ -1,0 +1,331 @@
+From 5d6d34cf018dfce101a7f3b85c7c3e608f6bcd37 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:47:46 +0700
+Subject: [PATCH 54/67] tp/dsv41: wire opt-in mailbox copy-engine path for
+ eager prefill
+
+Pass TF_TP_MAILBOX_CE_KB through tp.Session.open into Mailbox.init via
+mailboxOptions (defaulting to 0 / disabled unless explicitly configured
+and within mailbox_max_bytes so existing layouts and VRAM are unchanged;
+gpu_xchg keeps its 1 MiB default when unset).
+
+Expose an optional setCopyEngineScope hook on tp.collective.Collective,
+implemented only for Hybrid mailbox sessions (leaving RoCE vtables null
+and untouched). Enable CE scope around eager dsv41 prefill windows in
+forward_prefill.runWindow outside CUDA graph capture, keeping it off for
+decode and two-stream PF_TBO pairs where exchanges are not joined across
+streams.
+---
+ zig/src/fabric/tp/collective.zig              |  6 ++
+ zig/src/fabric/tp/config.zig                  |  6 +-
+ zig/src/fabric/tp/gpu_xchg.zig                |  5 +-
+ zig/src/fabric/tp/hybrid.zig                  |  8 +++
+ zig/src/fabric/tp/mailbox_abi.zig             |  2 +-
+ zig/src/fabric/tp/tp.zig                      | 48 +++++++++++++-
+ .../families/deepseek_v41/forward_prefill.zig | 64 ++++++++++++++++++-
+ .../deepseek_v41/forward_prefill_finish.zig   |  6 +-
+ 8 files changed, 133 insertions(+), 12 deletions(-)
+
+diff --git a/zig/src/fabric/tp/collective.zig b/zig/src/fabric/tp/collective.zig
+index 6f7f5c272b..7990c836a4 100644
+--- a/zig/src/fabric/tp/collective.zig
++++ b/zig/src/fabric/tp/collective.zig
+@@ -60,6 +60,8 @@ pub const Collective = struct {
+         var_fits: ?*const fn (ptr: *anyopaque, bytes: usize) bool = null,
+         /// Host: whether every rank's transport takes device lengths, agreed once per communicator. Null: false.
+         var_agreed: ?*const fn (ptr: *anyopaque) Error!bool = null,
++        /// Host: toggle copy-engine routing for eager two-rank mailbox scopes. Null: no-op.
++        set_copy_engine_scope: ?*const fn (ptr: *anyopaque, on: bool) void = null,
+     };
+ 
+     pub fn kind(c: Collective) Kind {
+@@ -123,6 +125,10 @@ pub const Collective = struct {
+     pub fn abort(c: Collective) void {
+         c.vtable.abort(c.ptr);
+     }
++
++    pub fn setCopyEngineScope(c: Collective, on: bool) void {
++        if (c.vtable.set_copy_engine_scope) |f| f(c.ptr, on);
++    }
+ };
+ 
+ /// Refuses a peer that is this rank or out of range.
+diff --git a/zig/src/fabric/tp/config.zig b/zig/src/fabric/tp/config.zig
+index f74db8b150..1336ebc515 100644
+--- a/zig/src/fabric/tp/config.zig
++++ b/zig/src/fabric/tp/config.zig
+@@ -55,8 +55,8 @@ pub const Config = struct {
+     mailbox_inbox: Inbox = .host,
+     /// TF_TP_MAILBOX_LL_KB: two-rank calls up to this many bytes per rank use the LL kernel (0: off).
+     mailbox_ll_bytes: usize = 0,
+-    /// TF_TP_MAILBOX_CE_KB: two-rank calls >= this size/rank use copy-engine (0 or > slot disables CE).
+-    mailbox_ce_bytes: usize = 1024 * 1024,
++    /// TF_TP_MAILBOX_CE_KB: two-rank calls >= this size/rank use copy-engine (0 or > slot disables CE; default 0).
++    mailbox_ce_bytes: usize = 0,
+     failfast: bool = true,
+     /// After a failure: time for the HTTP threads to answer before exit 70.
+     grace_ns: u64 = std.time.ns_per_s,
+@@ -140,7 +140,7 @@ pub const Config = struct {
+             return error.BadSetting;
+         };
+         c.mailbox_ll_bytes = 1024 * try int(usize, get, "TF_TP_MAILBOX_LL_KB", 0, 0, 1024);
+-        c.mailbox_ce_bytes = 1024 * try int(usize, get, "TF_TP_MAILBOX_CE_KB", 1024, 0, 1 << 20);
++        c.mailbox_ce_bytes = 1024 * try int(usize, get, "TF_TP_MAILBOX_CE_KB", 0, 0, 1 << 20);
+         if (get("TF_TP_FAILFAST")) |v| c.failfast = !(std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "off"));
+         c.grace_ns = try seconds(get, "TF_TP_FAILFAST_GRACE_S", 1.0, 0, 60);
+         c.report_ns = try seconds(get, "TF_TP_PEER_MEM_S", 0.5, 0.01, 60);
+diff --git a/zig/src/fabric/tp/gpu_xchg.zig b/zig/src/fabric/tp/gpu_xchg.zig
+index 9943c8ca74..de1129f590 100644
+--- a/zig/src/fabric/tp/gpu_xchg.zig
++++ b/zig/src/fabric/tp/gpu_xchg.zig
+@@ -53,10 +53,11 @@ pub fn run(cfg: tp.Config, image: []const u8) !u8 {
+     var t: T = .{ .d = &driver, .b = &b, .rank = cfg.rank, .world = cfg.world, .stream = try cuda.Stream.init(&driver, true) };
+     defer t.stream.deinit();
+     const inbox: tp.config.Inbox = if (@import("sys").environment.Process.get(.{}, "TF_TP_INBOX") == null) .auto else cfg.mailbox_inbox;
++    const ce_min: usize = if (@import("sys").environment.Process.get(.{}, "TF_TP_MAILBOX_CE_KB") == null) 1024 * 1024 else cfg.mailbox_ce_bytes;
+ 
+     // 1. the planted probe fault must refuse device inboxes and leave working host inboxes
+     {
+-        var m = try Mailbox.init(&driver, &b, image, .{ .max_bytes = slot, .timeout_ns = cfg.mailbox_timeout_ns, .inbox = .auto, .plant_probe_fault = true, .probe_timeout_ns = 5 * std.time.ns_per_s, .ll_max_bytes = cfg.mailbox_ll_bytes, .ce_min_bytes = cfg.mailbox_ce_bytes });
++        var m = try Mailbox.init(&driver, &b, image, .{ .max_bytes = slot, .timeout_ns = cfg.mailbox_timeout_ns, .inbox = .auto, .plant_probe_fault = true, .probe_timeout_ns = 5 * std.time.ns_per_s, .ll_max_bytes = cfg.mailbox_ll_bytes, .ce_min_bytes = ce_min });
+         defer m.deinit();
+         t.verdict(!m.isDirect(), "planted probe fault (rank 0 flips one bit of its patterns): device inboxes {s}", .{if (m.isDirect()) "KEPT (the probe did not see it)" else "refused, host inboxes in use"});
+         try exchanges(&t, &m, "fallback", &.{ 1, 8, 128 });
+@@ -64,7 +65,7 @@ pub fn run(cfg: tp.Config, image: []const u8) !u8 {
+     try t.barrier();
+ 
+     // 2. the mailbox as asked
+-    var m = Mailbox.init(&driver, &b, image, .{ .max_bytes = slot, .timeout_ns = cfg.mailbox_timeout_ns, .inbox = inbox, .ll_max_bytes = cfg.mailbox_ll_bytes, .ce_min_bytes = cfg.mailbox_ce_bytes }) catch |e| {
++    var m = Mailbox.init(&driver, &b, image, .{ .max_bytes = slot, .timeout_ns = cfg.mailbox_timeout_ns, .inbox = inbox, .ll_max_bytes = cfg.mailbox_ll_bytes, .ce_min_bytes = ce_min }) catch |e| {
+         std.debug.print("FAIL rank {d}: the mailbox did not open with TF_TP_INBOX={t}: {t}\n", .{ t.rank, inbox, e });
+         return 1;
+     };
+diff --git a/zig/src/fabric/tp/hybrid.zig b/zig/src/fabric/tp/hybrid.zig
+index 77f831fe02..54ca9ec87e 100644
+--- a/zig/src/fabric/tp/hybrid.zig
++++ b/zig/src/fabric/tp/hybrid.zig
+@@ -100,6 +100,7 @@ pub const Hybrid = struct {
+             .all_gather_v = allGatherV,
+             .var_fits = varFits,
+             .var_agreed = varAgreed,
++            .set_copy_engine_scope = if (kind == .hybrid) setCopyEngineScope else null,
+         };
+     }
+ 
+@@ -182,6 +183,13 @@ pub const Hybrid = struct {
+         return self_(ptr).var_agreed;
+     }
+ 
++    fn setCopyEngineScope(ptr: *anyopaque, on: bool) void {
++        switch (self_(ptr).small) {
++            .mailbox => |m| m.setCopyEngineScope(on),
++            .roce, .roce_multi => {},
++        }
++    }
++
+     fn exchange(ptr: *anyopaque, s: DevicePtr, r: DevicePtr, count: usize, t: DType, peer: u32, stream: collective.Stream) Error!void {
+         const h = self_(ptr);
+         try collective.checkPeer(h.nccl.me, h.nccl.size, peer);
+diff --git a/zig/src/fabric/tp/mailbox_abi.zig b/zig/src/fabric/tp/mailbox_abi.zig
+index 6bf759fb82..49ebd8e70a 100644
+--- a/zig/src/fabric/tp/mailbox_abi.zig
++++ b/zig/src/fabric/tp/mailbox_abi.zig
+@@ -417,7 +417,7 @@ pub const Options = struct {
+     /// Two ranks' calls of at most this many bytes a rank (multiples of 8) take the LL kernel (tp_mailbox_ll) when t...
+     ll_max_bytes: usize = 0,
+     /// Two ranks' calls of at least this many bytes a rank (and at most a slot) go through the copy engines (tp_ce_*...
+-    ce_min_bytes: usize = 0, // the config passes TF_TP_MAILBOX_CE_KB (default 1 MiB) for Flash Next only; GLM and the generic TP route leave it 0
++    ce_min_bytes: usize = 0, // Session.open passes TF_TP_MAILBOX_CE_KB when > 0 and <= mailbox_max_bytes (default 0, off)
+ };
+ 
+ /// A /dev/shm region every rank maps and the GPU addresses it at.
+diff --git a/zig/src/fabric/tp/tp.zig b/zig/src/fabric/tp/tp.zig
+index 893f384a60..cc7668ddfe 100644
+--- a/zig/src/fabric/tp/tp.zig
++++ b/zig/src/fabric/tp/tp.zig
+@@ -75,7 +75,7 @@ pub const Session = struct {
+         switch (cfg.backend) {
+             .nccl => {},
+             .mailbox => if (try mailbox.possible(&b, kernel_image, cfg.mailbox_ranks)) {
+-                s.mail = try mailbox.Mailbox.init(d, &b, kernel_image, .{ .max_bytes = cfg.mailbox_max_bytes, .timeout_ns = cfg.mailbox_timeout_ns, .inbox = cfg.mailbox_inbox, .ll_max_bytes = cfg.mailbox_ll_bytes });
++                s.mail = try mailbox.Mailbox.init(d, &b, kernel_image, mailboxOptions(cfg));
+                 s.route = .{ .small = .{ .mailbox = &s.mail.? }, .nccl = &s.nccl, .max_bytes = cfg.mailbox_max_bytes };
+             } else if (cfg.rank == 0) {
+                 log.warn("[tensorfold] tp: TF_COMM_BACKEND=mailbox needs 2 to {d} ranks on one host and the kernel; every rank uses NCCL", .{@min(cfg.mailbox_ranks, mailbox.max_world)});
+@@ -223,6 +223,52 @@ pub const Session = struct {
+     }
+ };
+ 
++/// Mailbox init options resolved from `cfg`; CE stays disabled unless explicitly set and within the slot ceiling.
++pub fn mailboxOptions(cfg: Config) mailbox.Options {
++    return .{
++        .max_bytes = cfg.mailbox_max_bytes,
++        .timeout_ns = cfg.mailbox_timeout_ns,
++        .inbox = cfg.mailbox_inbox,
++        .ll_max_bytes = cfg.mailbox_ll_bytes,
++        .ce_min_bytes = if (cfg.mailbox_ce_bytes > 0 and cfg.mailbox_ce_bytes <= cfg.mailbox_max_bytes) cfg.mailbox_ce_bytes else 0,
++    };
++}
++
++test "mailboxOptions and Hybrid copy-engine scope stay opt-in and leave RoCE untouched" {
++    const Fake = struct {
++        var pairs: []const [2][]const u8 = &.{};
++        fn get(name: []const u8) ?[]const u8 {
++            for (pairs) |p| if (std.mem.eql(u8, p[0], name)) return p[1];
++            return null;
++        }
++    };
++    defer Fake.pairs = &.{};
++    Fake.pairs = &.{};
++    const def = try Config.parse(&Fake.get);
++    try std.testing.expectEqual(@as(usize, 0), def.mailbox_ce_bytes);
++    try std.testing.expectEqual(@as(usize, 0), mailboxOptions(def).ce_min_bytes);
++    Fake.pairs = &.{ .{ "TF_TP_MAILBOX_MAX_KB", "4096" }, .{ "TF_TP_MAILBOX_CE_KB", "1024" } };
++    try std.testing.expectEqual(@as(usize, 1024 * 1024), mailboxOptions(try Config.parse(&Fake.get)).ce_min_bytes);
++    Fake.pairs = &.{ .{ "TF_TP_MAILBOX_MAX_KB", "4096" }, .{ "TF_TP_MAILBOX_CE_KB", "4096" } };
++    try std.testing.expectEqual(@as(usize, 4096 * 1024), mailboxOptions(try Config.parse(&Fake.get)).ce_min_bytes);
++    Fake.pairs = &.{ .{ "TF_TP_MAILBOX_MAX_KB", "256" }, .{ "TF_TP_MAILBOX_CE_KB", "1024" } };
++    try std.testing.expectEqual(@as(usize, 0), mailboxOptions(try Config.parse(&Fake.get)).ce_min_bytes);
++    Fake.pairs = &.{.{ "TF_TP_MAILBOX_CE_KB", "1048577" }};
++    try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
++    var mb: mailbox.Mailbox = undefined;
++    mb.ce_scope = false;
++    var hm: hybrid.Hybrid = .{ .small = .{ .mailbox = &mb }, .nccl = undefined, .max_bytes = 4096 };
++    const cm = hm.iface();
++    cm.setCopyEngineScope(true);
++    try std.testing.expect(mb.ce_scope);
++    cm.setCopyEngineScope(false);
++    try std.testing.expect(!mb.ce_scope);
++    var hr: hybrid.Hybrid = .{ .small = .{ .roce = undefined }, .nccl = undefined, .max_bytes = 4096 };
++    const cr = hr.iface();
++    try std.testing.expect(cr.vtable.set_copy_engine_scope == null);
++    cr.setCopyEngineScope(true);
++}
++
+ test {
+     _ = group;
+     _ = collective;
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index 2ff0c4b982..ce3f2b99db 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -384,7 +384,7 @@ fn segmentPair(f: *Forward, ia: []const u32, ib: []const u32) !bool {
+         std.mem.swap(?cuda.DeviceBuffer, &f.send, &st.k4ws.send);
+         std.mem.swap(?cuda.DeviceBuffer, &f.gathered, &st.k4ws.gathered);
+     }
+-    try longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
++    try runWindow(f, st, start, cs, false); // PF_TBO overlaps A and B on two streams without joining exchanges
+     if (f.runner.prof) |pr| pr.prefillRows(@intCast(na + nb), false);
+     // the commit: both micro-batches' rows as one segment, the carries from B's last rows (its roles in the workspace)
+     const both = ia.ptr[0 .. na + nb];
+@@ -459,7 +459,7 @@ fn segment(f: *Forward, ids: []const u32, head: bool) !void {
+         std.mem.swap(?cuda.DeviceBuffer, &f.send, &st.k4ws.send);
+         std.mem.swap(?cuda.DeviceBuffer, &f.gathered, &st.k4ws.gathered);
+     };
+-    try longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
++    try runWindow(f, st, start, cs, true);
+     if (f.runner.prof) |pr| pr.prefillRows(@intCast(n), false);
+     if (big) try commitRoles(f, n, 0, K4.tag, n) else try commit(f, n);
+     // replay.encode: the stash's ids follow its rows (a segment that does not continue it starts it over)
+@@ -469,6 +469,14 @@ fn segment(f: *Forward, ids: []const u32, head: bool) !void {
+     st.taps_rows = if (replay) 0 else n;
+ }
+ 
++/// Runs one prefill program with mailbox copy-engine scope enabled only when eager (`ce` and outside graph capture).
++pub fn runWindow(f: *Forward, st: *State, start: u64, cs: []const calls.Call, ce: bool) !void {
++    const ce_on = ce and f.activeGraph() == null;
++    if (ce_on) f.comm.setCopyEngineScope(true);
++    defer if (ce_on) f.comm.setCopyEngineScope(false);
++    try longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
++}
++
+ /// Pool pages agreed before any device table upload or model launch, on the same stream as the program.
+ pub fn reservePages(f: *Forward, needs: []const @import("pool_growth.zig").Need) !void {
+     const st = state(f);
+@@ -518,3 +526,55 @@ const dim = pf_glue.dim;
+ const ld = pf_glue.ld;
+ const glueFn = pf_glue.glueFn;
+ const glueOne = pf_glue.glueOne;
++
++test "forward_prefill.runWindow: toggles CE scope only when eager and restores false on error" {
++    const t = std.testing;
++    const tp = @import("tp");
++    const Probe = struct {
++        on: bool = false,
++        calls: usize = 0,
++        saw: bool = false,
++        fail: bool = false,
++        fn set(ptr: *anyopaque, on: bool) void {
++            const p: *@This() = @ptrCast(@alignCast(ptr));
++            p.on = on;
++            p.calls += 1;
++        }
++        fn glue(ctx: *anyopaque, _: *run.Runner, _: *const calls.Call) anyerror!void {
++            const p: *@This() = @ptrCast(@alignCast(ctx));
++            p.saw = p.on;
++            if (p.fail) return error.Boom;
++        }
++    };
++    var probe: Probe = .{};
++    var vt: tp.collective.Collective.VTable = undefined;
++    vt.set_copy_engine_scope = Probe.set;
++    var cfg: @import("config.zig").Config = .{};
++    var widths: block.Widths = .{};
++    var triton: cuda.aot.Set = undefined;
++    triton.variants = &.{};
++    var runner: run.Runner = .{ .gpa = t.allocator, .d = undefined, .stream = undefined, .kernels = undefined, .triton = &triton, .weights = undefined, .glue = .{ .ctx = &probe, .run = Probe.glue } };
++    defer runner.verified.deinit(t.allocator);
++    defer if (runner.params) |*ps| ps.deinit(t.allocator);
++    var f = Forward.init(t.allocator, &cfg, &widths, .{}, &runner, .{ .ptr = &probe, .vtable = &vt });
++    defer f.arena.deinit();
++    var st: State = .{};
++    const cs = [_]calls.Call{.{ .triton = false, .glue = true, .name = "glue.probe", .args = &.{} }};
++    try runWindow(&f, &st, 0, &cs, true);
++    try t.expect(probe.saw and !probe.on and probe.calls == 2);
++    probe = .{ .fail = true };
++    try t.expectError(error.Boom, runWindow(&f, &st, 0, &cs, true));
++    try t.expect(probe.saw and !probe.on and probe.calls == 2);
++    probe = .{};
++    try runWindow(&f, &st, 0, &cs, false);
++    try t.expect(!probe.saw and !probe.on and probe.calls == 0);
++    var gr: fwd.Graphed = undefined;
++    gr.active = true;
++    f.graphed = &gr;
++    probe = .{};
++    try runWindow(&f, &st, 0, &cs, true);
++    try t.expect(!probe.saw and !probe.on and probe.calls == 0);
++    gr.active = false;
++    try runWindow(&f, &st, 0, &cs, true);
++    try t.expect(probe.saw and !probe.on and probe.calls == 2);
++}
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_finish.zig b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+index 7649c807a6..55e614d694 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_finish.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+@@ -66,7 +66,7 @@ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
+     st.moe = 0;
+     st.taps_rows = 0;
+     f.runner.glue = .{ .ctx = f, .run = glueFn };
+-    try longpf.window(&st.long, f.gpa, f.runner, f.kv, segs[0].start, cs);
++    try pf.runWindow(f, st, segs[0].start, cs, true);
+     if (f.runner.prof) |pr| pr.prefillRows(@intCast(all.items.len), false);
+     // each slot keeps its segment (carries, Engram tail, position, stash ids)
+     for (segs, row0) |sg, r0| {
+@@ -166,7 +166,7 @@ pub fn finishMulti(f: *Forward, slots: []const u32, out: []Replayed) !void {
+     st.moe = 0;
+     st.taps_rows = 0;
+     f.runner.glue = .{ .ctx = f, .run = glueFn };
+-    try longpf.window(&st.long, f.gpa, f.runner, f.kv, segs[0].start, cs);
++    try pf.runWindow(f, st, segs[0].start, cs, true);
+     if (f.runner.prof) |pr| pr.prefillRows(@intCast(m.ids.len), true);
+     for (segs, row0, out[0..slots.len]) |sg, r0, *o| {
+         try sw.run(sw.ctx, sg.slot);
+@@ -213,7 +213,7 @@ pub fn finish(f: *Forward) !void {
+     st.layers = layers;
+     st.moe = 0;
+     f.runner.glue = .{ .ctx = f, .run = glueFn };
+-    try longpf.window(&st.long, f.gpa, f.runner, f.kv, t.r0, cs);
++    try pf.runWindow(f, st, t.r0, cs, true);
+     if (f.runner.prof) |pr| pr.prefillRows(@intCast(t.m), true);
+     f.last_rows = 0;
+     // TF_DSV41_PF_4K: the prompt is prefilled, its workspace goes back (TF_DSV41_STREAM_LAZY: and its stream scratch)

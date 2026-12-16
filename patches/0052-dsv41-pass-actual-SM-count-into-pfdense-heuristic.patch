@@ -1,0 +1,107 @@
+From 1bec086d51fae5b3194aae0bd91a5854503e5575 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:38:50 +0700
+Subject: [PATCH 52/67] dsv41: pass actual SM count into pfdense heuristic
+
+Add PfDense.pickFor(k, n, k2, m, sms) while keeping PfDense.pick delegating to pfd_sms (48) so existing callers and 48-SM GPUs stay unchanged.
+
+Pass e.sms() from block_prefill.zig when selecting fused dense prefill GEMM configs so wave-efficiency pricing reflects the real device SM count (e.g. 188 SMs on sm_120 rather than hardcoded 48) when no override or JSON table entry matches. Add host unit coverage in sm_plan_test.zig.
+---
+ .../families/deepseek_v41/block_prefill.zig   |  2 +-
+ zig/src/families/deepseek_v41/knob_types.zig  | 11 ++++--
+ .../families/deepseek_v41/sm_plan_test.zig    | 35 +++++++++++++++++++
+ 3 files changed, 44 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index 3e0aa1675b..4830a3364a 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -217,7 +217,7 @@ pub const Seg = struct {
+                 try e.view(.{ .buf = try e.fmt("s.{s}.T", .{w}) }, .i32, &.{ nb, @divExact(k, 16), 8, tw }, &.{ blk_words, 8 * tw, tw, 1 }, 0), st[0], st[1] },
+             .stored => .{ try e.view(.{ .weight = try e.fmt("{s}.trellis", .{w}) }, .i32, &.{ @divExact(k, 16), @divExact(n, 16), tw }, &.{ @divExact(n, 16) * tw, tw, 1 }, 0), @divExact(n, 16) * tw, 8 * tw },
+         };
+-        const c = p.pick(@intCast(k), @intCast(n), k2, @intCast(m));
++        const c = p.pickFor(@intCast(k), @intCast(n), k2, @intCast(m), e.sms());
+         if (fp8) return e.ext("tf_dsv41_pfdense_v1.gemm_fp8", &.{
+             x,                                           try e.weight("{s}.suh", .{w}, .f16, &.{k}),
+             try e.buf("s.pf.xh8", .{}, .u8, &.{ m, k }), try e.buf("s.pf.xhsc", .{}, .f32, &.{m}),
+diff --git a/zig/src/families/deepseek_v41/knob_types.zig b/zig/src/families/deepseek_v41/knob_types.zig
+index b4eb23dbf9..e1cbd9f8d0 100644
+--- a/zig/src/families/deepseek_v41/knob_types.zig
++++ b/zig/src/families/deepseek_v41/knob_types.zig
+@@ -7,7 +7,7 @@ const pfd = dk.ops.pfd;
+ /// TF_DSV41_GM_V2 (gm2pf.zig): prefill's routed experts on x3gm v2; off: v1. The same bits either way.
+ pub const GmMode = enum { off, one, split };
+ 
+-/// The SMs the dense prefill heuristic prices waves on, on every GPU (the pick never changes a bit).
++/// Default SMs for the dense prefill heuristic when a caller omits the GPU SM count (the pick never changes a bit).
+ pub const pfd_sms: usize = 48;
+ 
+ /// The fused dense prefill GEMM's choices (pfdense.pick): an override, the JSON table, else the heuristic.
+@@ -25,8 +25,13 @@ pub const PfDense = struct {
+         return k > 0 and n > 0 and @rem(k, 128) == 0 and @rem(n, 128) == 0;
+     }
+ 
+-    /// (cfg, group) for an [m, k] @ [k, n] call: override, table, else heuristic (also when a stage does not divide K).
++    /// (cfg, group) for an [m, k] @ [k, n] call: override, table, else heuristic at `pfd_sms`.
+     pub fn pick(p: *const PfDense, k: usize, n: usize, k2: u32, m: usize) [2]u32 {
++        return p.pickFor(k, n, k2, m, pfd_sms);
++    }
++
++    /// (cfg, group) for an [m, k] @ [k, n] call: override, table, else heuristic priced on `sms` SMs.
++    pub fn pickFor(p: *const PfDense, k: usize, n: usize, k2: u32, m: usize, sms: usize) [2]u32 {
+         var got: ?[2]u32 = p.override;
+         if (got == null) for (p.entries) |e| {
+             if (e.k != k or e.n != n) continue;
+@@ -35,7 +40,7 @@ pub const PfDense = struct {
+             break;
+         };
+         if (got) |g| if (g[0] < pfd.cfgs.len and k % (16 * pfd.cfgs[g[0]][3]) == 0) return g;
+-        const h = pfd.heuristic(k, n, k2, m, pfd_sms);
++        const h = pfd.heuristic(k, n, k2, m, @max(sms, 1));
+         return .{ @intCast(h[0]), @intCast(h[1]) };
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/sm_plan_test.zig b/zig/src/families/deepseek_v41/sm_plan_test.zig
+index d12484e248..71bc229df5 100644
+--- a/zig/src/families/deepseek_v41/sm_plan_test.zig
++++ b/zig/src/families/deepseek_v41/sm_plan_test.zig
+@@ -221,3 +221,38 @@ test "x3ldDownSk: preserves SK=1 for sms <= 64 or rows > 4, splits on high SM, a
+     }
+     try t.expect(seen_epi_dn);
+ }
++
++test "PfDense.pickFor: 48-SM matches pick(), 188-SM re-prices wave efficiency and emitPrefill threads sms" {
++    const PfDense = @import("knob_types.zig").PfDense;
++    const bp = @import("block_prefill.zig");
++    const p: PfDense = .{};
++    try t.expectEqual(p.pick(4096, 1024, 10, 2048), p.pickFor(4096, 1024, 10, 2048, 48));
++    try t.expectEqual([2]u32{ 0, 8 }, p.pickFor(4096, 1024, 10, 4096, 48));
++    try t.expectEqual([2]u32{ 6, 8 }, p.pickFor(4096, 1024, 10, 4096, 188));
++    try t.expectEqual([2]u32{ 0, 8 }, p.pickFor(4096, 5120, 10, 4096, 48));
++    try t.expectEqual([2]u32{ 3, 8 }, p.pickFor(4096, 5120, 10, 4096, 188));
++    try t.expectEqual([2]u32{ 3, 8 }, p.pickFor(5120, 1280, 10, 4096, 48));
++    try t.expectEqual([2]u32{ 0, 8 }, p.pickFor(5120, 1280, 10, 4096, 188));
++    try t.expectEqual([2]u32{ 0, 8 }, p.pickFor(1280, 4096, 10, 2048, 48));
++    try t.expectEqual([2]u32{ 3, 8 }, p.pickFor(1280, 4096, 10, 2048, 188));
++
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w = try widths(a);
++    try w.gm.put(a, 2, .{ (1 << 4) | (1 << 6) | (1 << 8), (1 << 4) | (1 << 10) });
++    const c: Config = .{};
++    const cs188 = try bp.emitPrefill(a, &c, &w, .{ .pfd = &p, .sms = 188 }, &.{2}, 2048, 0, false);
++    var checked: usize = 0;
++    for (cs188) |call| {
++        if (!std.mem.eql(u8, call.name, "tf_dsv41_pfdense_v1.gemm")) continue;
++        const K: usize = @intCast(call.args[0].arg.t.shape[1]);
++        const N: usize = @intCast(call.args[6].arg.t.shape[1]);
++        const k2: u32 = @intCast(call.args[7].arg.i);
++        const want = p.pickFor(K, N, k2, 2048, 188);
++        try t.expectEqual(@as(i64, want[0]), call.args[9].arg.i);
++        try t.expectEqual(@as(i64, want[1]), call.args[10].arg.i);
++        checked += 1;
++    }
++    try t.expect(checked > 0);
++}

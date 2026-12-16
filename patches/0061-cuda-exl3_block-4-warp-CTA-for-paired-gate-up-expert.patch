@@ -1,0 +1,95 @@
+From 20bbea136fbd57ba6df551f44cdf7b47ab2dd3c9 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:40:59 +0700
+Subject: [PATCH 61/67] cuda(exl3_block): 4-warp CTA for paired gate/up expert
+ rot_in
+
+Pack four 128-column Hadamard blocks per 128-thread CTA
+(__launch_bounds__(128), grid.y = ceil((K/128)/4)) in rot_in_kernel,
+cutting CTA count 4x while keeping the existing paired gate/up
+gridDim.z == 1 fusion, load4_in alignment guard, and bit-exact FWHT128
+math. Update catalog_geometry.zig and clear dsv41_pending_1.zig usage
+to pending re-measurement at 128 threads.
+
+Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+0061-dsv41-0061-paired-gate-up-expert-rot_in-4-warp-CTA-s.patch
+@ b8e638da979d (Apache-2.0).
+---
+ zig/kernels/cuda/exl3_block/exl3_experts.cu      | 16 ++++++++++------
+ zig/src/core/contract/dsv41_pending_1.zig        |  4 ++--
+ zig/src/cuda/exl3_block_exl3.zig                 |  2 +-
+ .../families/deepseek_v41/catalog_geometry.zig   |  2 +-
+ 4 files changed, 14 insertions(+), 10 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/exl3_experts.cu b/zig/kernels/cuda/exl3_block/exl3_experts.cu
+index 7ffc22cd51..8e060f6bde 100644
+--- a/zig/kernels/cuda/exl3_block/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_block/exl3_experts.cu
+@@ -123,16 +123,20 @@ __device__ __forceinline__ void store4_f2h(half* p, const float (&v)[4], float s
+     *reinterpret_cast<uint2*>(p) = *reinterpret_cast<const uint2*>(out_h);
+ }
+ 
+-// Program (member row, 128-block of K, matrix [or fused mat=0,1 when gridDim.z == 1]): Xh = fp16((x * suh) @ H).
++// Program (member row, 4x 128-block of K, matrix [or fused mat=0,1 when gridDim.z == 1]): Xh = fp16((x * suh) @ H).
+ template <typename TIN>
+-__global__ void rot_in_kernel(const TIN* __restrict__ x, int x_stride, const int* __restrict__ pick,
+-                              const half* __restrict__ suh0, const half* __restrict__ suh1, half* __restrict__ out0,
+-                              half* __restrict__ out1, int K, int slots, int E) {
+-    const int p = blockIdx.x, blk = blockIdx.y;
++__global__ void __launch_bounds__(128) rot_in_kernel(const TIN* __restrict__ x, int x_stride, const int* __restrict__ pick,
++                                                     const half* __restrict__ suh0, const half* __restrict__ suh1,
++                                                     half* __restrict__ out0, half* __restrict__ out1, int K,
++                                                     int slots, int E) {
++    const int p = blockIdx.x;
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int blk = blockIdx.y * 4 + warp;
++    if (blk * 128 >= K) return;
+     const int e = pick[p];
+     if (e < 0 || e >= E) return;
+     const int row = p / slots;
+-    const int lane = threadIdx.x;
+     const int off = blk * 128 + 4 * lane;
+     float xv[4];
+     load4_in<TIN>(x + (size_t)row * x_stride + off, (x_stride & 3) == 0, xv);
+diff --git a/zig/src/core/contract/dsv41_pending_1.zig b/zig/src/core/contract/dsv41_pending_1.zig
+index 84f2750856..d69484d010 100644
+--- a/zig/src/core/contract/dsv41_pending_1.zig
++++ b/zig/src/core/contract/dsv41_pending_1.zig
+@@ -66,8 +66,8 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_exl3_experts _ZN8tf_exl3x14dequant_kernelILi2ELi16EEEvPKjP6__halfii", .image = "dsv41_exl3_experts", .symbol = "_ZN8tf_exl3x14dequant_kernelILi2ELi16EEEvPKjP6__halfii", .threads = 32, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_exl3_experts _ZN15tf_exl3_experts12group_kernelEPKiPiS2_S2_iiii", .image = "dsv41_exl3_experts", .symbol = "_ZN15tf_exl3_experts12group_kernelEPKiPiS2_S2_iiii", .threads = 1024, .dynamic = 49152, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 42, .static = 128, .bound = 1024 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_router_glue router_group_rot", .image = "dsv41_router_glue", .symbol = "router_group_rot", .threads = 1024, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 25, .static = 6528, .bound = 1024 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_exl3_experts _ZN15tf_exl3_experts13rot_in_kernelI13__nv_bfloat16EEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .image = "dsv41_exl3_experts", .symbol = "_ZN15tf_exl3_experts13rot_in_kernelI13__nv_bfloat16EEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .threads = 32, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 20, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_exl3_experts _ZN15tf_exl3_experts13rot_in_kernelI6__halfEEvPKT_iPKiPKS1_S8_PS1_S9_iii", .image = "dsv41_exl3_experts", .symbol = "_ZN15tf_exl3_experts13rot_in_kernelI6__halfEEvPKT_iPKiPKS1_S8_PS1_S9_iii", .threads = 32, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 20, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_exl3_experts _ZN15tf_exl3_experts13rot_in_kernelI13__nv_bfloat16EEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .image = "dsv41_exl3_experts", .symbol = "_ZN15tf_exl3_experts13rot_in_kernelI13__nv_bfloat16EEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_exl3_experts _ZN15tf_exl3_experts13rot_in_kernelI6__halfEEvPKT_iPKiPKS1_S8_PS1_S9_iii", .image = "dsv41_exl3_experts", .symbol = "_ZN15tf_exl3_experts13rot_in_kernelI6__halfEEvPKT_iPKiPKS1_S8_PS1_S9_iii", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_exl3_experts _ZN15tf_exl3_experts22gateup_epilogue_kernelEPKfPKiPK6__halfS6_S6_PS4_iiiifi", .image = "dsv41_exl3_experts", .symbol = "_ZN15tf_exl3_experts22gateup_epilogue_kernelEPKfPKiPK6__halfS6_S6_PS4_iiiifi", .threads = 32, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_exl3_experts _ZN15tf_exl3_experts20down_epilogue_kernelEPKfPKiPK6__halfPfiiii", .image = "dsv41_exl3_experts", .symbol = "_ZN15tf_exl3_experts20down_epilogue_kernelEPKfPKiPK6__halfPfiiii", .threads = 32, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 48, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_exl3_experts _ZN15tf_exl3_experts14combine_kernelEPKfS1_Pfii", .image = "dsv41_exl3_experts", .symbol = "_ZN15tf_exl3_experts14combine_kernelEPKfS1_Pfii", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 38, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/cuda/exl3_block_exl3.zig b/zig/src/cuda/exl3_block_exl3.zig
+index c7351325e5..2b742b9d20 100644
+--- a/zig/src/cuda/exl3_block_exl3.zig
++++ b/zig/src/cuda/exl3_block_exl3.zig
+@@ -386,7 +386,7 @@ pub const Ops = struct {
+         a.add(int(x_stride));
+         for ([_]u64{ pick, suh0, suh1, out0, out1 }) |v| a.add(v);
+         for ([_]usize{ K, slots, E }) |v| a.add(int(v));
+-        try go(o.f.rot_in[@backingInt(input)], o.s, .{ rows * slots, K / 128, 1 }, 32, 0, false, &a);
++        try go(o.f.rot_in[@backingInt(input)], o.s, .{ rows * slots, (K / 128 + 3) / 4, 1 }, 128, 0, false, &a);
+     }
+ 
+     /// Independent grouping/rotation CTAs share a launch, with no inter-CTA handoff. Invalid picks leave Xh untouched.
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 195590980b..f4d9229951 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -68,7 +68,7 @@ pub fn experts(f: dk.exl3.Functions) void {
+     for (f.dequant) |fun| note(fun, 32, 0, 1);
+     note(f.group, 1024, 49152, 1);
+     note(f.group_rot, 1024, 0, 1);
+-    for (f.rot_in) |fun| note(fun, 32, 0, 1);
++    for (f.rot_in) |fun| note(fun, 128, 0, 1);
+     note(f.gateup_epilogue, 32, 0, 1);
+     note(f.down_epilogue, 32, 0, 1);
+     note(f.combine, 256, 0, 1);

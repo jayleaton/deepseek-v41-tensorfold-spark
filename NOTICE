@@ -215,6 +215,55 @@ MiaAI-Lab DeepSeek-V4.1-Flash-1214 2x DGX Sparks recipe (patches/0021, patches/0
       Local change: omits the five flashnext/glm caller files to limit cross-family churn
       (Cache.clear stays unchanged; deepseek_v41 does not currently call cuda.keyed_graph).
 
+  Wave 6A–6E stability, SM parameterization, transport/L2PF, micro-kernels & suffix copy (patches/0046..0067):
+    All upstream sources below are Apache License 2.0 (zero AGPL-3.0-only code):
+    - patches/0046: backported verbatim from ashhart/TensorFold PR #9460 (open head commit
+      1703bfc2ba424c812eda2dff8dbd2c0f8be7f1c0, Copyright 2026 TensorFold contributors) — awaits
+      deferred mHC coefficients (moe.awaitCoefs) before glue.ced_stash in Seg.encoderEnd, plus test.
+    - patches/0047: adapted from ashhart/TensorFold PR #8534 (open head commit
+      cdfb9ca2657a9f0ee12483012095bfb0b7ef9306, Copyright 2026 TensorFold contributors) — routes
+      packDigest through core/digest_cache.Cache.get under "TensorFold dsv41 pack v3" framing
+      (prepared image header version remains 2), plus prepared_digest_test.zig. Local change: replaces
+      ShardReader's 64 KiB stack buffer with a heap buffer capped at 4 MiB (@min(size, 4 MiB), skipping
+      allocation on empty files) and adds an empty / multi-4 MiB chunk boundary test.
+    - patches/0048: backported from ashhart/TensorFold PR #8062 (commit
+      5f21d5e2d085e117397645bd5841247723332fde, merged 684cfb7c84dac3e45c4963e9288960a359445526,
+      Copyright 2026 TensorFold contributors; CHANGELOG.md omitted) — batches per-round decoded status
+      delivery and load accounting in core/lane_host{,_end,_status}.zig and updates gradient-serving.tsv.
+    - patches/0049, 0050, 0051, 0052, 0054, 0056: original work (Apache License 2.0) — raises
+      env_validate.engramCache default to 4194304 (0049); SM-parameterized dense.plan, x3ld down
+      split-K, and PfDense.pickFor with actual GPU SM wiring and 48-SM parity (0050..0052); opt-in
+      eager-prefill mailbox copy-engine scope wiring existing upstream commit
+      903251f5915aea67ac041dfe3bed56b66405320c (0054, off in PF_TBO/graphs/RoCE); lifts
+      TF_DSV41_PF_TBO_GM_SMS ceiling to 256 and TF_TP_MAILBOX_MAX_KB to 65536 KiB (0056; RoCE remains
+      1024 KiB).
+    - patches/0053, 0055, 0057..0066: adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+      (commit b8e638da979d767adabb9e89083cbf26eeb20e1f, Copyright 2026 MiaAI-Lab, Apache License 2.0):
+        * 0053: patch 0008 (separate main/SWA attnSplit row thresholds; ticketLen sized for 128 rows).
+        * 0055: patch 0022 (unlocked TF_DSV41_L2PF_MB, _PACE_GBPS, _PACE_CTAS with bounds/alignment and
+          env_lookups.py entries; defaults unchanged at 12 / 150 / 2).
+        * 0057: patch 0016 (x3ld_epi expert-grouped grid permutation).
+        * 0058: patch 0019 (pfdense wave-fill BM and K2=10 NST=2 cfg 5 heuristic, incl. sm_plan_test).
+        * 0059: patch 0020 (80.5 KiB split=2 attention kernel TF_DSV41_ATTN_SPLIT_P2; local changes:
+          default off, split into attn_split2.cuh, ROT_FOLD P=2 support in attn_rot.cuh, combined with
+          0053 attnSplitFor, registry_union branch quota raised to 16M, unmeasured pending usage).
+        * 0060: patch 0051 (zero-tombstone backward-shift Engram RecordMap extracted to engram_map.zig).
+        * 0061: patch 0061 (4-warp CTA paired gate/up expert rot_in preserving load4_in alignment guard).
+        * 0062: patch 0063 + 0068 test hunk (R=9 verify graph bucket only, omitting R=10; consolidates
+          draft/depth.zig and draft/joint.zig onto rowtab.buckets).
+        * 0063: patch 0064 (narrow router_gemv RT=9/10/12 NW=2 preserving TF_DSV41_RG_TC paths).
+        * 0064: patch 0065 (dense3 single-pass epilogue for M=9..12 preserving dsv41_x3seg::store4).
+        * 0065: patch 0038 (SWA need==1 direct SMEM merge TF_DSV41_ATTN_SWA_DIRECT; local changes: omits
+          a.po L2 discard, adds split_rot_kernel support, packs flag in Args.qrope bit 1 for split 1/4).
+        * 0066: patches 0059 + 0067 gating (fused ALL4 mHC boundary + deferred proj_coef_kernel under
+          TF_DSV41_MHC_PROJ_DEFER; local changes: rewritten via block_mhc_defer.zig, kernel split into
+          mhc_tail.cuh, omits 0067 Markov tail scaling).
+    - patches/0067: backported from ashhart/TensorFold PR #8798 (merged commit
+      cf138c0bb3b5412657ca286b981565f6381d2534, Copyright 2026 TensorFold contributors) plus
+      zig/src/core/lanes/land.zig from PR #8088 (commit 744f3a6994d646659bcf44930980c9ab9a5a613e,
+      merged dff7c15719f51184e63b744e124d30e055df0d71) — bounded indexed suffix copy drafting
+      (TF_INDEXED_SUFFIX; CHANGELOG.md and PR #8504 omitted; preserves 0022 make_with_prediction).
+
 MMLU (bench/data/mmlu200.jsonl)
   200 questions of the MMLU test set (Hendrycks et al., https://github.com/hendrycks/test), MIT License.
 

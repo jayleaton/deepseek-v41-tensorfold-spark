@@ -1,0 +1,1049 @@
+From 2ad13deb079d42fc520fe8053c73133e4b562b7a Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:45:02 +0700
+Subject: [PATCH 67/67] core(lanes): bounded indexed suffix copy drafting
+ (TF_INDEXED_SUFFIX)
+
+Port upstream ashhart/TensorFold#8798 (merge cf138c0bb3, Apache-2.0),
+along with the 19-line land.zig helper from PR #8088 (fixes #8073,
+commit 744f3a6994, merge dff7c15719) so forced pipelined draws still
+release their ring slot and non-forced landed draws tick the backoff
+cooldown.
+
+Note: #8504 (copy_index.zig) is not referenced by #8798 and is omitted.
+The CHANGELOG.md entry and the Flash Next cuda_draft_entry_test.zig hunk
+(absent at base 1ce28b9630) are also omitted; lane_stream.zig preserves
+make_with_prediction.
+---
+ docs/environment-names/indexed-suffix.md   |   9 +
+ docs/indexed-suffix-drafts.md              |  13 ++
+ tools/zig/env_names.py                     |  14 +-
+ tools/zig/env_names_test.py                |  20 ++
+ zig/build/lane_halt_host.zig               |   2 +
+ zig/src/core/lane_root_copy_test.zig       |  20 +-
+ zig/src/core/lane_stream.zig               |   2 +-
+ zig/src/core/lanes/adaptive_flags_test.zig |   6 +-
+ zig/src/core/lanes/config.zig              |   7 +-
+ zig/src/core/lanes/engine.zig              |  18 +-
+ zig/src/core/lanes/indexed_copy_test.zig   | 224 +++++++++++++++++++++
+ zig/src/core/lanes/land.zig                |  19 ++
+ zig/src/core/lanes/lanes.zig               |   2 +
+ zig/src/core/lanes/proposer.zig            |  40 +++-
+ zig/src/core/lanes/root_copy.zig           |  12 +-
+ zig/src/core/lanes/suffix_index.zig        | 166 +++++++++++++++
+ zig/src/core/lanes/suffix_index_test.zig   | 118 +++++++++++
+ zig/src/platform/environment_adaptive.zig  |   3 +
+ zig/src/server/cli.zig                     |   2 +-
+ 19 files changed, 670 insertions(+), 27 deletions(-)
+ create mode 100644 docs/environment-names/indexed-suffix.md
+ create mode 100644 docs/indexed-suffix-drafts.md
+ create mode 100644 zig/src/core/lanes/indexed_copy_test.zig
+ create mode 100644 zig/src/core/lanes/land.zig
+ create mode 100644 zig/src/core/lanes/suffix_index.zig
+ create mode 100644 zig/src/core/lanes/suffix_index_test.zig
+
+diff --git a/docs/environment-names/indexed-suffix.md b/docs/environment-names/indexed-suffix.md
+new file mode 100644
+index 0000000000..528fba70cc
+--- /dev/null
++++ b/docs/environment-names/indexed-suffix.md
+@@ -0,0 +1,9 @@
++# Indexed suffix draft environment name
++
++`TF_INDEXED_SUFFIX` defaults to `0`. See [indexed suffix drafts](../indexed-suffix-drafts.md) for behavior and checks.
++
++## Variables
++
++| Name | Scope | Tags |
++| --- | --- | --- |
++| `TF_INDEXED_SUFFIX` | release, tool, test | other |
+diff --git a/docs/indexed-suffix-drafts.md b/docs/indexed-suffix-drafts.md
+new file mode 100644
+index 0000000000..9eab7c0892
+--- /dev/null
++++ b/docs/indexed-suffix-drafts.md
+@@ -0,0 +1,13 @@
++# Indexed verbatim suffix drafts
++
++`TF_INDEXED_SUFFIX=1` selects a host copy proposer in the shared lane worker. The default is `0`, which retains the existing proposer and scheduling. The setting accepts only `0` and `1`; an empty or malformed value fails startup by name. Turning drafts off for a request still disables every copy proposal.
++
++The index stores the most recent 8,192 committed tokens for each request. Keys contain 3, 4, 5 or 10 complete token IDs. A linked occurrence ring and a hash table retain at most four nodes per token; overwriting a ring slot unlinks its old nodes and removes unused keys. Table capacity is reserved once. Queries inspect at most 64 occurrences per key, longest key first, and return at most 64 continuation tokens. Short or crowded histories may conservatively yield no proposal.
++
++Two earlier occurrences must agree on the offered continuation. The pending token and speculative tails can complete a query key but never enter the index as evidence. Only committed history advances it. Truncation or a changed append seam rebuilds the retained history; each new request owns a separate index.
++
++A 10-token suffix with at least six agreed continuation tokens can select a copy window before neural chain encoding. The six-token minimum also respects request room and the configured copy cap. Shorter matches can supply ordinary verified copy windows while retaining neural drafting. The existing target verifier, sampler and accepted-state commit remain authoritative. Copy-only calls still absorb accepted target rows into the neural head's cache so a later miss can resume its ordinary chain.
++
++A partially or fully rejected proposal starts exponential backoff: 2, 4, 8 and up to 256 completed non-forced target rounds, including landed pipelined draws. Queued work, forced replacements and repeated lookups do not consume backoff. Fully accepted proposals clear the failure count. Forced output and requests with drafts disabled retain their existing paths.
++
++`zig build -j2 test-indexed-suffix-host` checks bounded storage, incremental/rebuilt equivalence, corroboration, query isolation, failure cleanup, strict setting parsing, chain admission and exact target output through the real lane core and worker. Device checkpoint equality, memory and throughput measurements are separate qualification work. This host implementation carries no measured inference speedup claim.
+diff --git a/tools/zig/env_names.py b/tools/zig/env_names.py
+index ea78315d2e..ccc9d1578e 100644
+--- a/tools/zig/env_names.py
++++ b/tools/zig/env_names.py
+@@ -274,11 +274,21 @@ def collect(root: Path, graph: str | None = None) -> tuple[dict[str, set[str]],
+ 
+ def main(argv: list[str], root: Path = ROOT, graph: str | None = None) -> int:
+     doc = root / DOC
++    parts = sorted((root / "docs/environment-names").glob("*.md"))
++    owned = {p: listed(p.read_text(encoding="utf-8")) for p in parts}
++    rows = listed(doc.read_text(encoding="utf-8"))
+     names, shaped, issues = collect(root, graph)
++    for p, entries in owned.items():
++        issues += [f"{p.relative_to(root)}: {n} is listed in more than one document" for n in entries if n in rows]
++        rows.update(entries)
+     # a scan with errors has missed reads, so writing it would drop rows that are still read
+     if argv == ["--write"] and not any(not f.startswith("warning: ") for f in issues):
+-        doc.write_text(written(doc.read_text(encoding="utf-8"), names), encoding="utf-8")
+-    found = issues + problems(names, listed(doc.read_text(encoding="utf-8")), shaped)
++        extra = {n for entries in owned.values() for n in entries}
++        for p in [doc, *parts]:
++            selected = {n: where for n, where in names.items() if (n not in extra if p == doc else n in owned[p])}
++            p.write_text(written(p.read_text(encoding="utf-8"), selected), encoding="utf-8")
++        rows = {n: row for p in [doc, *parts] for n, row in listed(p.read_text(encoding="utf-8")).items()}
++    found = issues + problems(names, rows, shaped)
+     for f in found:
+         print(f)
+     # an entry nothing matches only warns, so a branch and main a change apart both pass until the branch is rebased
+diff --git a/tools/zig/env_names_test.py b/tools/zig/env_names_test.py
+index 4b728600a6..37789ff44b 100644
+--- a/tools/zig/env_names_test.py
++++ b/tools/zig/env_names_test.py
+@@ -358,6 +358,26 @@ class Rows(unittest.TestCase):
+             env_names.main(["--write"], Path(d), GRAPH)
+             self.assertNotIn("TF_LISTED_A", (Path(d) / env_names.DOC).read_text(encoding="utf-8"))
+ 
++    def test_supplement_rows_are_validated_and_keep_their_document_on_write(self):
++        header = "# Names\n\n## Variables\n\n| Name | Scope | Tags |\n| --- | --- | --- |\n"
++        row = "| `TF_EXTRA` | release | other |\n"
++        part = "docs/environment-names/extra.md"
++        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
++            root = Path(d)
++            tree(root, {env_names.DOC: header, part: header + row})
++            with mock.patch.object(env_names, "collect", return_value=({"TF_EXTRA": {"release"}}, {}, [])):
++                self.assertEqual(env_names.main([], root, GRAPH), 0)
++                self.assertEqual(env_names.main(["--write"], root, GRAPH), 0)
++                self.assertEqual((root / part).read_text(), header + row)
++                self.assertEqual((root / env_names.DOC).read_text(), header)
++                tree(root, {env_names.DOC: header + row})
++                self.assertEqual(env_names.main(["--write"], root, GRAPH), 1)
++                self.assertEqual((root / env_names.DOC).read_text(), header + row)
++                tree(root, {env_names.DOC: header, part: header + row.replace("other", "untagged")})
++                self.assertEqual(env_names.main([], root, GRAPH), 1)
++                tree(root, {part: header + row.replace("TF_EXTRA", "TF_GONE")})
++                self.assertEqual(env_names.main([], root, GRAPH), 1)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/zig/build/lane_halt_host.zig b/zig/build/lane_halt_host.zig
+index 9ec8e88eff..efbc3ae1ea 100644
+--- a/zig/build/lane_halt_host.zig
++++ b/zig/build/lane_halt_host.zig
+@@ -16,6 +16,7 @@ pub fn steps(b: *std.Build) void {
+     const lone_copy = b.step("test-lone-copy-host", "Lone-copy pricing and all existing lane depth/verification regressions without devices");
+     b.step("test-lanes-host", "All core lane regressions without devices").dependOn(lone_copy);
+     b.step("test-suffix-vote-host", "Suffix agreement, inactive callback and verifier regressions").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{"suffix vote:"} })).step);
++    b.step("test-indexed-suffix-host", "Bounded suffix index, copy-first MTP bypass and exact target verification").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{"indexed suffix:"} })).step);
+     _ = @import("shard_helper.zig").attach(b, lone_copy, b.addTest(.{ .root_module = lanes }), 4);
+     b.step("test-draft-replay-host", "MTP and DFlash2-style drafting replayed from kept states mid-reply, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{"draft replay:"} })).step);
+     b.step("test-draft-hint-host", "Non-binding grammar draft hint exactness, zero-masking and miss-bypass checks without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{"draft hint:"} })).step);
+@@ -68,6 +69,7 @@ pub fn steps(b: *std.Build) void {
+     b.step("test-rows-prefetch-host", "Disk states read ahead for queued requests: equality, cancellation, fallbacks").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = api, .filters = &.{"prefetch:"} })).step);
+     b.step("test-embedding-lane-host", "Prompt-only embedding jobs on the actual lane worker without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = api, .filters = &.{"embedding lane:"} })).step);
+     b.step("test-prefill-service-host", "The opt-in prompt-row budget beside decoding streams on the lane host with a fake backend").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = api, .filters = &.{"prefill service:"} })).step);
++    b.top_level_steps.get("test-indexed-suffix-host").?.step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = api, .filters = &.{"indexed suffix:"} })).step);
+     const copies = b.step("test-root-copy-host", "Root copy precedence, drafter absorption and real worker checks without GPU");
+     copies.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{ "root copy:", "earlier answer realigns" } })).step);
+     copies.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = api, .filters = &.{"root copy:"} })).step);
+diff --git a/zig/src/core/lane_root_copy_test.zig b/zig/src/core/lane_root_copy_test.zig
+index 440b660ae3..2f2bf41b59 100644
+--- a/zig/src/core/lane_root_copy_test.zig
++++ b/zig/src/core/lane_root_copy_test.zig
+@@ -8,6 +8,7 @@ const Target = struct {
+     fake: lanes.fake.Fake = .{ .gpa = a, .probe_prompt = 120, .cycle_after = 0 },
+     table: lanes.backend.Backend.VTable = undefined,
+     positive: usize = 0,
++    absorbs: usize = 0,
+ 
+     fn backend(t: *Target) lanes.backend.Backend {
+         t.table = t.fake.backend().vtable.*;
+@@ -18,7 +19,10 @@ const Target = struct {
+     fn draft(ptr: *anyopaque, requests: []const lanes.backend.DraftRequest) !void {
+         const inner: *lanes.fake.Fake = @ptrCast(@alignCast(ptr));
+         const t: *Target = @fieldParentPtr("fake", inner);
+-        for (requests) |r| t.positive += @intFromBool(r.depth > 0);
++        for (requests) |r| {
++            t.positive += @intFromBool(r.depth > 0);
++            t.absorbs += @intFromBool(r.depth == 0);
++        }
+         try inner.backend().draft(requests);
+     }
+ };
+@@ -62,9 +66,18 @@ const Box = struct {
+ };
+ 
+ test "root copy: the production lane host serves copied requests without positive head depths" {
++    try workerCopies(false);
++}
++
++test "indexed suffix: the production lane host constructs indexed proposers and skips positive MTP depths" {
++    try workerCopies(true);
++}
++
++fn workerCopies(indexed: bool) !void {
+     var m: lanes.Model = .{ .exact_width = 16, .batch_rows = 32, .hidden_rows = true, .context_copies = true, .copy_match = 3, .mtp = true, .shared_costs = &.{ .{ .width = 1, .ms = 1 }, .{ .width = 32, .ms = 32 } }, .speculate = true, .speculate_early = true, .drafts = 6, .draft_streams = true };
+     m.root_copies = true;
+     var cfg = try lanes.Config.init(a, m, 16, 15);
++    cfg.indexed_suffix = indexed;
+     defer cfg.deinit(a);
+     var target: Target = .{};
+     defer target.fake.deinit();
+@@ -88,7 +101,10 @@ test "root copy: the production lane host serves copied requests without positiv
+         try std.testing.expectEqual(@as(usize, 80), b.used);
+         for (b.ids, 0..) |token, i| try std.testing.expectEqual(@as(u32, @intCast(11 + i % 3)), token);
+     }
+-    try std.testing.expectEqual(@as(usize, 0), target.positive);
++    if (indexed) {
++        try std.testing.expect(target.positive <= boxes.len);
++        try std.testing.expect(target.absorbs > boxes.len);
++    } else try std.testing.expectEqual(@as(usize, 0), target.positive);
+ }
+ 
+ test "root copy: edit-cache policy is frozen at startup before checkpoint planning" {
+diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
+index 4a37686d09..c6fbc7fb54 100644
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -90,7 +90,7 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+             ps.make_with_prediction.?(ps.ctx, h.gpa, r.prompt, r.prediction, r.eos)
+         else
+             ps.make(ps.ctx, h.gpa, r.prompt, r.eos)) catch return !h.drop(job, "the drafter could not start");
+-    } else job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match, .vote_below = if (h.core.cfg.suffix_vote) h.core.cfg.enter_match else 0, .prior_reply = if (r.drafts) r.draft_token_ids else &.{}, .codec = r.copy_codec, .prompt_len = effective_prompt.len }) catch return !h.drop(job, "the drafter could not start");
++    } else job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match, .indexed_suffix = h.core.cfg.indexed_suffix and r.drafts, .vote_below = if (h.core.cfg.suffix_vote) h.core.cfg.enter_match else 0, .prior_reply = if (r.drafts) r.draft_token_ids else &.{}, .codec = r.copy_codec, .prompt_len = effective_prompt.len }) catch return !h.drop(job, "the drafter could not start");
+     const recall = if (memory_active) null else recalls.reader(h, job);
+     // Ours until Stream.init succeeds: the stream only borrows it, and a stream that never starts never frees it.
+     const reply_grammar = if (r.structure) |st| h.constraint(st) catch |e| {
+diff --git a/zig/src/core/lanes/adaptive_flags_test.zig b/zig/src/core/lanes/adaptive_flags_test.zig
+index e39f455ac8..4a6233709e 100644
+--- a/zig/src/core/lanes/adaptive_flags_test.zig
++++ b/zig/src/core/lanes/adaptive_flags_test.zig
+@@ -17,7 +17,7 @@ fn reader(comptime name: [:0]const u8) !void {
+         } else _ = sys.env.unsetenv(name.ptr);
+         var cfg = try Config.init(a, .{}, 8, 7);
+         defer cfg.deinit(a);
+-        const enabled = if (comptime std.mem.eql(u8, name, "TF_EDIT_CACHE")) cfg.edit_cache else if (comptime std.mem.eql(u8, name, "TF_SUFFIX_VOTE")) cfg.suffix_vote else cfg.k.adaptive_depth;
++        const enabled = if (comptime std.mem.eql(u8, name, "TF_EDIT_CACHE")) cfg.edit_cache else if (comptime std.mem.eql(u8, name, "TF_SUFFIX_VOTE")) cfg.suffix_vote else if (comptime std.mem.eql(u8, name, "TF_INDEXED_SUFFIX")) cfg.indexed_suffix else cfg.k.adaptive_depth;
+         try std.testing.expectEqual(raw != null and std.mem.eql(u8, raw.?, "1"), enabled);
+     }
+     for ([_][:0]const u8{ "", " ", "\t", "\n", "2", "true", " 1" }) |raw| {
+@@ -67,3 +67,7 @@ test "adaptive flags: TF_Q27_PATH_BOUND and TF_Q27_PATH_ROWS accept their values
+         try std.testing.expect(std.mem.indexOf(u8, message, "TF_Q27_PATH_ROWS") != null);
+     }
+ }
++
++test "indexed suffix: default-off strict production setting" {
++    try reader("TF_INDEXED_SUFFIX");
++}
+diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
+index 41c60b747a..28ee9672ce 100644
+--- a/zig/src/core/lanes/config.zig
++++ b/zig/src/core/lanes/config.zig
+@@ -87,6 +87,7 @@ pub const Config = struct {
+     root_copies: bool = false,
+     edit_cache: bool = false,
+     suffix_vote: bool = false,
++    indexed_suffix: bool = false,
+     copy_cap: ?usize = null, // TF_X3_COPY_CAP: unset keeps the complete copied continuation
+     shared_grammar: bool = false,
+     grammar_history: bool = false,
+@@ -148,6 +149,7 @@ pub const Config = struct {
+         const adaptive_depth = try @import("sys").environment.read(bool, "TF_ADAPTIVE_DEPTH", false);
+         const edit_cache = try @import("sys").environment.read(bool, "TF_EDIT_CACHE", false);
+         const suffix_vote = try @import("sys").environment.read(bool, "TF_SUFFIX_VOTE", false);
++        const indexed_suffix = try @import("sys").environment.read(bool, "TF_INDEXED_SUFFIX", false);
+         const copy_cap = try @import("sys").environment.read(?usize, "TF_X3_COPY_CAP", null);
+         const width: u32 = @max(1, @min(@max(m.exact_width, 1), max_rows));
+         if (m.draft_confidence) |floor| if (!(floor >= 0 and floor <= 1)) return error.InvalidDraftConfidence;
+@@ -185,7 +187,8 @@ pub const Config = struct {
+             .allocate_shared_drafts = m.allocate_shared_drafts,
+             .limit_shared_drafts = m.limit_shared_drafts,
+             .shared_heads = m.shared_heads,
+-            .root_copies = m.root_copies and m.copy_drafts,
++            .root_copies = (m.root_copies or indexed_suffix) and m.copy_drafts,
++            .indexed_suffix = indexed_suffix and m.copy_drafts,
+             .edit_cache = edit_cache,
+             .copy_cap = copy_cap,
+             .suffix_vote = suffix_vote,
+@@ -200,7 +203,7 @@ pub const Config = struct {
+             .shared_copy_ramp = m.shared_copy_ramp and streams,
+             .base_width = @min(width, first_copy + 1),
+             .family_mtp = m.mtp and width >= 2 and m.speculate,
+-            .speculate_early = m.speculate_early and !(m.root_copies and m.copy_drafts),
++            .speculate_early = m.speculate_early and !((m.root_copies or indexed_suffix) and m.copy_drafts),
+             .pipelined = m.gpu_tokens,
+             .plain_guard = m.plain_guard,
+             .copy_guard = m.copy_guard,
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 5aa31fd7e8..d335c87383 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -501,17 +501,8 @@ pub const Engine = struct {
+             try trail.pipe(e, s, before, result.got);
+             return result;
+         }
+-        var current: Feed = .{ .handle = s.inflight.? };
+-        s.inflight = null;
+-        if (try e.forcedNext(s)) |t| current = .{ .value = t };
+-        var token: u32 = undefined;
+-        if (mode == .drain) {
+-            token = try e.readFeed(current); // the last queued step: no new one
+-            s.mode = .verify;
+-        } else {
+-            try e.queueNext(s, current); // the GPU starts the next step first
+-            token = try e.readFeed(current);
+-        }
++        const token = try @import("land.zig").land(e, s, mode != .drain);
++        if (mode == .drain) s.mode = .verify;
+         s.rounds += 1;
+         const landed = try s.commit(e.gpa, &.{token}, &.{});
+         s.pending = token;
+@@ -527,10 +518,7 @@ pub const Engine = struct {
+ 
+     /// Land the queued token without queuing another (a shared round is synchronous).
+     pub fn landInflight(e: *Engine, s: *Stream) !void {
+-        var current: Feed = .{ .handle = s.inflight.? };
+-        s.inflight = null;
+-        if (try e.forcedNext(s)) |t| current = .{ .value = t };
+-        const token = try e.readFeed(current);
++        const token = try @import("land.zig").land(e, s, false);
+         s.rounds += 1;
+         const landed = try s.commit(e.gpa, &.{token}, &.{});
+         s.pending = token;
+diff --git a/zig/src/core/lanes/indexed_copy_test.zig b/zig/src/core/lanes/indexed_copy_test.zig
+new file mode 100644
+index 0000000000..a1100512fb
+--- /dev/null
++++ b/zig/src/core/lanes/indexed_copy_test.zig
+@@ -0,0 +1,224 @@
++const std = @import("std");
++const cfg = @import("config.zig");
++const Engine = @import("engine.zig").Engine;
++const Stream = @import("stream.zig").Stream;
++const Suffix = @import("proposer.zig").SuffixLookup;
++const fake = @import("fake.zig");
++const be = @import("backend.zig");
++const prepare = @import("root_copy.zig").prepare;
++const a = std.testing.allocator;
++const t = std.testing;
++const key = [_]u32{ 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
++const cont = [_]u32{ 31, 32, 33, 34, 35, 36, 37, 38 };
++
++test "indexed suffix: only a corroborated ten-token hit with six available rows bypasses the chain" {
++    const Case = struct { n: usize = 10, continuation: usize = 8, twice: bool = true, cap: ?u32 = null, fast: bool };
++    for ([_]Case{
++        .{ .fast = true },
++        .{ .continuation = 6, .fast = true },
++        .{ .continuation = 5, .fast = false },
++        .{ .n = 5, .fast = false },
++        .{ .n = 4, .fast = false },
++        .{ .n = 3, .fast = false },
++        .{ .twice = false, .fast = false },
++        .{ .cap = 5, .fast = false },
++    }) |c| {
++        const one = try std.mem.concat(a, u32, &.{ key[0..c.n], cont[0..c.continuation], &.{99} });
++        defer a.free(one);
++        const two = try std.mem.concat(a, u32, &.{ key[0..c.n], cont[0..c.continuation], &.{98} });
++        defer a.free(two);
++        const prompt = try std.mem.concat(a, u32, &.{ one, if (c.twice) two else &.{}, key[0 .. c.n - 1] });
++        defer a.free(prompt);
++        var conf = try cfg.Config.init(a, .{ .exact_width = 16, .root_copies = true }, 16, 15);
++        defer conf.deinit(a);
++        conf.copy_cap = if (c.cap) |cap| cap else null;
++        var target: fake.Fake = .{ .gpa = a };
++        defer target.deinit();
++        var clock: fake.FixedClock = .{};
++        var core = Engine.init(a, &conf, target.backend(), clock.clock());
++        defer core.deinit();
++        var suffix = try Suffix.init(a, .{ .indexed_suffix = true });
++        defer suffix.deinit();
++        var stream = try Stream.init(a, .{ .id = "copy", .prompt = prompt, .max_new = 64, .proposer = suffix.proposer() });
++        defer stream.deinit(a);
++        const request = [_]be.DraftRequest{.{ .stream = &stream, .follow = &.{}, .first = .{ .value = key[c.n - 1] }, .rows = null, .start = prompt.len, .position = prompt.len, .depth = 6 }};
++        const got = try prepare(&core, &request);
++        try t.expectEqual(@as(u32, if (c.fast) 0 else 6), got[0].depth);
++        try t.expectEqual(prompt.len, suffix.suffix.?.indexed);
++        if (c.fast) {
++            try t.expect(got[0].lanes == null and !got[0].ranks);
++            try t.expectEqualSlices(u32, cont[0..c.continuation], try suffix.proposeAfter(prompt, &.{key[c.n - 1]}, 8));
++            stream.force.append(a, 91) catch unreachable;
++            try t.expectEqual(@as(u32, 6), (try prepare(&core, &request))[0].depth);
++        }
++    }
++}
++
++const Target = struct {
++    inner: fake.Fake = .{ .gpa = a, .probe_prompt = 120, .cycle_after = 0 },
++    table: be.Backend.VTable = undefined,
++    positive: usize = 0,
++    absorbs: usize = 0,
++
++    fn backend(x: *Target) be.Backend {
++        x.table = x.inner.backend().vtable.*;
++        x.table.draft = draft;
++        return .{ .ptr = &x.inner, .vtable = &x.table, .first_before_draft = true };
++    }
++
++    fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) !void {
++        const inner: *fake.Fake = @ptrCast(@alignCast(ptr));
++        const x: *Target = @fieldParentPtr("inner", inner);
++        for (requests) |r| {
++            x.positive += @intFromBool(r.depth > 0);
++            x.absorbs += @intFromBool(r.depth == 0);
++        }
++        try inner.backend().draft(requests);
++    }
++};
++
++test "indexed suffix: real target verification keeps plain tokens across solo shared and sampled execution" {
++    var prompt: [120]u32 = undefined;
++    for (&prompt, 0..) |*v, i| v.* = @intCast(11 + i % 3);
++    for ([_]bool{ false, true }) |sampled| for ([_]usize{ 1, 2 }) |count| {
++        var oracle: [2][64]u32 = undefined;
++        for ([_]bool{ false, true }) |drafts| {
++            var conf = try cfg.Config.init(a, .{ .exact_width = 16, .batch_rows = 32, .root_copies = true, .hidden_rows = true, .mtp = true, .speculate = true, .drafts = 6, .draft_streams = true, .shared_costs = &.{ .{ .width = 1, .ms = 1 }, .{ .width = 32, .ms = 32 } } }, 16, 15);
++            defer conf.deinit(a);
++            var target: Target = .{};
++            defer target.inner.deinit();
++            var clock: fake.FixedClock = .{};
++            var core = Engine.init(a, &conf, target.backend(), clock.clock());
++            defer core.deinit();
++            var streams: [2]Stream = undefined;
++            var suffixes: [2]Suffix = undefined;
++            var made: usize = 0;
++            defer for (streams[0..made], suffixes[0..made]) |*s, *p| {
++                s.deinit(a);
++                p.deinit();
++            };
++            for (streams[0..count], suffixes[0..count], 0..) |*s, *p, i| {
++                p.* = try Suffix.init(a, .{ .indexed_suffix = true });
++                s.* = try Stream.init(a, .{ .id = "copy", .prompt = &prompt, .max_new = 64, .drafts = drafts, .sampling = if (sampled) .{ .seed = 19 + i, .temperature = 0.7 } else null, .proposer = p.proposer() });
++                made += 1;
++                try core.addStream(s);
++            }
++            var rounds: usize = 0;
++            while (core.live.items.len > 0) : (rounds += 1) {
++                try t.expect(rounds < 200);
++                try core.step();
++            }
++            for (streams[0..count], 0..) |*s, i| {
++                if (!drafts) @memcpy(&oracle[i], s.emitted()) else try t.expectEqualSlices(u32, &oracle[i], s.emitted());
++            }
++            if (drafts and !sampled) {
++                try t.expect(core.accepted > 0);
++                try t.expect(target.absorbs > 0);
++                try t.expect(rounds < 64);
++            }
++        }
++    };
++}
++
++test "indexed suffix: a rejected copy resumes positive neural depths with exact target output" {
++    var prompt: [120]u32 = undefined;
++    for (&prompt, 0..) |*v, i| v.* = @intCast(11 + i % 3);
++    var conf = try cfg.Config.init(a, .{ .exact_width = 16, .root_copies = true, .hidden_rows = true, .mtp = true, .speculate = true, .drafts = 6 }, 16, 15);
++    defer conf.deinit(a);
++    var target: Target = .{};
++    defer target.inner.deinit();
++    var clock: fake.FixedClock = .{};
++    var core = Engine.init(a, &conf, target.backend(), clock.clock());
++    defer core.deinit();
++    var suffix = try Suffix.init(a, .{ .indexed_suffix = true });
++    defer suffix.deinit();
++    var stream = try Stream.init(a, .{ .id = "copy", .prompt = &prompt, .max_new = 80, .proposer = suffix.proposer() });
++    defer stream.deinit(a);
++    try core.addStream(&stream);
++    try t.expectEqual(@as(usize, 0), target.positive);
++    try core.step();
++    try t.expect(core.accepted > 0);
++    const before = stream.emitted().len;
++    target.inner.pattern = &.{ 14, 15, 16 };
++    try core.step();
++    try t.expectEqual(before + 1, stream.emitted().len);
++    try t.expect(suffix.suffix.?.cooldown > 0);
++    try t.expect(target.positive > 0);
++    while (!stream.finished) try core.step();
++    for (stream.emitted()[before..], before..) |v, i| try t.expectEqual(@as(u32, @intCast(14 + i % 3)), v);
++}
++
++fn pipelineReply(drafts: bool, forced: bool) ![64]u32 {
++    var prompt: [120]u32 = undefined;
++    for (&prompt, 0..) |*v, i| v.* = @intCast(11 + i % 3);
++    var response: [80]u32 = undefined;
++    for (&response, 0..) |*v, i| v.* = @intCast(11 + i % 3);
++    response[3] = 14;
++    var conf = try cfg.Config.init(a, .{ .exact_width = 16, .gpu_tokens = true, .mtp = false, .root_copies = true }, 16, 15);
++    defer conf.deinit(a);
++    try t.expect(conf.pipelined and !conf.family_mtp);
++    var target: fake.Fake = .{ .gpa = a, .probe_prompt = prompt.len, .cycle_after = 0, .ring_len = 64, .pattern = &response };
++    defer target.deinit();
++    var clock: fake.FixedClock = .{};
++    var core = Engine.init(a, &conf, target.backend(), clock.clock());
++    defer core.deinit();
++    var suffix = try Suffix.init(a, .{ .indexed_suffix = true });
++    defer suffix.deinit();
++    var stream = try Stream.init(a, .{ .id = "pipeline", .prompt = &prompt, .max_new = 64, .drafts = drafts, .proposer = suffix.proposer() });
++    defer stream.deinit(a);
++    try core.addStream(&stream);
++    if (drafts) {
++        var opening_steps: usize = 0;
++        while (core.drafted == 0) : (opening_steps += 1) {
++            try t.expect(opening_steps < 8);
++            try core.step();
++        }
++        try t.expect(core.drafted > 0 and core.accepted == 0);
++        try t.expectEqual(@as(u32, 2), suffix.suffix.?.cooldown);
++        try t.expectEqual(@as(usize, 4), stream.emitted().len);
++        for (0..8) |_| {
++            try t.expectEqual(@as(usize, 0), (try suffix.proposeAfter(stream.context.items, &.{}, 8)).len);
++            try t.expectEqual(@as(u32, 2), suffix.suffix.?.cooldown);
++        }
++        if (forced) try stream.force.appendSlice(a, &.{ 42, 43 });
++        const emitted = stream.emitted().len;
++        try core.step();
++        try t.expectEqual(emitted, stream.emitted().len);
++        try t.expectEqual(@as(u32, 2), suffix.suffix.?.cooldown);
++        if (forced) for ([_]u32{ 42, 43 }) |token| {
++            try core.step();
++            try t.expectEqual(token, stream.emitted()[stream.emitted().len - 1]);
++            try t.expectEqual(@as(u32, 2), suffix.suffix.?.cooldown);
++        };
++        for ([_]u32{ 1, 0 }) |cooldown| {
++            const before = stream.emitted().len;
++            try core.step();
++            try t.expectEqual(before + 1, stream.emitted().len);
++            try t.expectEqual(cooldown, suffix.suffix.?.cooldown);
++        }
++        var steps: usize = 0;
++        while (core.accepted == 0 and steps < 12) : (steps += 1) try core.step();
++        try t.expect(core.accepted > 0);
++        try t.expectEqual(@as(u8, 0), suffix.suffix.?.failures);
++    } else {
++        while (stream.emitted().len < 4) try core.step();
++        if (forced) try stream.force.appendSlice(a, &.{ 42, 43 });
++    }
++    var steps: usize = 0;
++    while (!stream.finished) : (steps += 1) {
++        try t.expect(steps < 150);
++        try core.step();
++    }
++    try t.expectEqual(@as(usize, 0), target.ringHeld());
++    var reply: [64]u32 = undefined;
++    @memcpy(&reply, stream.emitted());
++    return reply;
++}
++
++test "indexed suffix: pipelined no-MTP rejection expires after two completed non-forced draws" {
++    for ([_]bool{ false, true }) |forced| {
++        const plain = try pipelineReply(false, forced);
++        const copied = try pipelineReply(true, forced);
++        try t.expectEqualSlices(u32, &plain, &copied);
++    }
++}
+diff --git a/zig/src/core/lanes/land.zig b/zig/src/core/lanes/land.zig
+new file mode 100644
+index 0000000000..7549d53561
+--- /dev/null
++++ b/zig/src/core/lanes/land.zig
+@@ -0,0 +1,19 @@
++//! Landing a stream's queued one-token draw: a forced token takes its place, and the draw is still read (#8073).
++const Engine = @import("engine.zig").Engine;
++const be = @import("backend.zig");
++const Stream = @import("stream.zig").Stream;
++
++/// The token in place of `s`'s queued draw; with `next`, the step after it is queued before the draw is read.
++pub fn land(e: *Engine, s: *Stream, next: bool) !u32 {
++    const queued = s.inflight.?;
++    const forced = try e.forcedNext(s); // a failure leaves the draw queued: the stream's release reads it
++    s.inflight = null;
++    const feed: be.Feed = if (forced) |t| .{ .value = t } else .{ .handle = queued };
++    if (next) e.queueNext(s, feed) catch |err| {
++        _ = e.backend.read(queued) catch 0; // an unwinding round still gives the draw's ring slot back
++        return err;
++    };
++    const drawn = try e.backend.read(queued); // a ring holds an unread draw's slot until the ring wraps onto it
++    if (forced == null) if (s.proposer) |pr| pr.round(1, 0);
++    return forced orelse drawn;
++}
+diff --git a/zig/src/core/lanes/lanes.zig b/zig/src/core/lanes/lanes.zig
+index 6187f24a10..8199fffb4b 100644
+--- a/zig/src/core/lanes/lanes.zig
++++ b/zig/src/core/lanes/lanes.zig
+@@ -111,6 +111,8 @@ test {
+     _ = @import("drafted_chances_test.zig");
+     _ = @import("drafted_copy_test.zig");
+     _ = @import("root_copy_test.zig");
++    _ = @import("suffix_index_test.zig");
++    _ = @import("indexed_copy_test.zig");
+     _ = @import("suffix_vote_test.zig");
+     _ = @import("adaptive_depth_test.zig");
+     _ = @import("json_copy_test.zig");
+diff --git a/zig/src/core/lanes/proposer.zig b/zig/src/core/lanes/proposer.zig
+index cd9e3c87e1..e46aa0062c 100644
+--- a/zig/src/core/lanes/proposer.zig
++++ b/zig/src/core/lanes/proposer.zig
+@@ -33,6 +33,8 @@ pub const Proposer = struct {
+         priced: bool = false,
+         /// Every non-forced round of the stream, whatever drafted it: the window's rows and its drafts kept.
+         round: ?*const fn (ptr: *anyopaque, rows: u32, kept: u32) void = null,
++        /// Whether the current copy can bypass neural chain generation; null retains the ordinary copy policy.
++        skip_chain: ?*const fn (ptr: *anyopaque, count: usize) bool = null,
+     };
+ 
+     /// Tokens valid until the next `propose`.
+@@ -79,6 +81,7 @@ pub const max_ngram = 8;
+ const Key = [max_ngram]u32;
+ 
+ pub const Params = struct {
++    indexed_suffix: bool = false,
+     ngram: usize = 3,
+     min_match: i64 = 6,
+     vote_below: i64 = 0,
+@@ -100,6 +103,7 @@ pub const Params = struct {
+ pub const SuffixLookup = struct {
+     gpa: Allocator,
+     params: Params,
++    suffix: ?@import("suffix_index.zig").Index = null,
+     index: std.AutoHashMapUnmanaged(Key, std.ArrayList(u32)) = .empty,
+     head: std.AutoHashMapUnmanaged(Key, u32) = .empty, // chain: each n-gram's newest position
+     prev: std.ArrayList(u32) = .empty, // chain: a position's previous position of the same n-gram (none: maxInt)
+@@ -127,10 +131,11 @@ pub const SuffixLookup = struct {
+         if (params.min_match < @as(i64, @intCast(params.ngram))) return error.MinMatchBelowNgram;
+         var p = params;
+         p.window = @max(1, p.window);
+-        return .{ .gpa = gpa, .params = p, .json = .init(gpa) };
++        return .{ .gpa = gpa, .params = p, .json = .init(gpa), .suffix = if (p.indexed_suffix) try .init(gpa, 8192) else null };
+     }
+ 
+     pub fn deinit(s: *SuffixLookup) void {
++        if (s.suffix) |*x| x.deinit();
+         s.json.deinit();
+         s.clearIndex();
+         s.index.deinit(s.gpa);
+@@ -141,6 +146,7 @@ pub const SuffixLookup = struct {
+     }
+ 
+     pub fn proposer(s: *SuffixLookup) Proposer {
++        if (s.suffix != null) return .{ .ptr = s, .vtable = &indexed_vtable };
+         return .{ .ptr = s, .vtable = if (s.params.vote_below > 0) &vtable else &inactive_vtable };
+     }
+ 
+@@ -150,6 +156,28 @@ pub const SuffixLookup = struct {
+         result.voted = null;
+         break :blk result;
+     };
++    const indexed_vtable: Proposer.VTable = blk: {
++        var result = inactive_vtable;
++        result.skip_chain = skipChain;
++        result.round = indexedRound;
++        result.voted = corroborated;
++        break :blk result;
++    };
++
++    fn skipChain(ptr: *anyopaque, count: usize) bool {
++        const s: *SuffixLookup = @ptrCast(@alignCast(ptr));
++        return s.last_match == 10 and count >= 6;
++    }
++
++    fn corroborated(ptr: *anyopaque) bool {
++        const s: *SuffixLookup = @ptrCast(@alignCast(ptr));
++        return s.last_match >= 3;
++    }
++
++    fn indexedRound(ptr: *anyopaque, _: u32, _: u32) void {
++        const s: *SuffixLookup = @ptrCast(@alignCast(ptr));
++        s.suffix.?.round();
++    }
+ 
+     fn proposeFn(ptr: *anyopaque, context: []const u32, max_draft: i64) anyerror![]const u32 {
+         const s: *SuffixLookup = @ptrCast(@alignCast(ptr));
+@@ -279,6 +307,12 @@ pub const SuffixLookup = struct {
+ 
+     /// Match history followed by a drafted tail; only history supplies candidates and copied tokens.
+     pub fn proposeAfter(s: *SuffixLookup, history: []const u32, tail: []const u32, max_draft: i64) ![]const u32 {
++        if (s.suffix) |*x| {
++            const got = x.propose(history, tail, @intCast(@max(0, max_draft)));
++            s.last_match = @intCast(x.matched);
++            s.last_end = x.at;
++            return got;
++        }
+         const n = s.params.ngram;
+         s.out.clearRetainingCapacity();
+         s.last_match = 0;
+@@ -376,6 +410,10 @@ pub const SuffixLookup = struct {
+         s.judged_tokens += proposed;
+         s.accepted_tokens += accepted;
+         if (proposed <= 0) return;
++        if (s.suffix) |*x| {
++            x.observe(@intCast(proposed), @intCast(@max(0, accepted)));
++            return;
++        }
+         if (s.last_source == .vote) {
+             s.voted_tokens +|= @intCast(proposed);
+             s.voted_accepted +|= @intCast(accepted);
+diff --git a/zig/src/core/lanes/root_copy.zig b/zig/src/core/lanes/root_copy.zig
+index 9bd8a59504..9657435e77 100644
+--- a/zig/src/core/lanes/root_copy.zig
++++ b/zig/src/core/lanes/root_copy.zig
+@@ -16,8 +16,11 @@ pub fn prepare(e: *Engine, requests: []const be.DraftRequest) ![]const be.DraftR
+             const most = @min(@as(i64, e.cfg.max_copy), s.draftRoom() - 1);
+             const got = p.proposeAfter(s.context.items, &.{pending}, most) catch continue;
+             const least: usize = if (e.alone and e.cfg.context_copies) 1 else 2;
+-            break :blk got.len >= least and p.eligible(e.cfg.enter_match);
+-        } else (try win.copyProposal(e, s)).tokens.len > 0;
++            break :blk got.len >= least and p.eligible(e.cfg.enter_match) and skip(e, p, got.len);
++        } else blk: {
++            const got = (try win.copyProposal(e, s)).tokens;
++            break :blk got.len > 0 and if (s.proposer) |p| skip(e, p, got.len) else true;
++        };
+         if (!copies) continue;
+         if (out == null) out = e.arena.allocator().dupe(be.DraftRequest, requests) catch return requests;
+         out.?[i].depth = 0;
+@@ -26,3 +29,8 @@ pub fn prepare(e: *Engine, requests: []const be.DraftRequest) ![]const be.DraftR
+     }
+     return out orelse requests;
+ }
++
++fn skip(e: *const Engine, p: @import("proposer.zig").Proposer, count: usize) bool {
++    const check = p.vtable.skip_chain orelse return true;
++    return check(p.ptr, @min(count, e.cfg.copy_cap orelse count));
++}
+diff --git a/zig/src/core/lanes/suffix_index.zig b/zig/src/core/lanes/suffix_index.zig
+new file mode 100644
+index 0000000000..6e6994c660
+--- /dev/null
++++ b/zig/src/core/lanes/suffix_index.zig
+@@ -0,0 +1,166 @@
++//! Bounded committed-token index; query tails never become evidence until the verifier commits them.
++const std = @import("std");
++const grams = [_]usize{ 10, 5, 4, 3 };
++const none = std.math.maxInt(usize);
++const Key = [11]u32;
++const Node = struct { key: Key = @splat(0), end: usize = none, older: usize = none, newer: usize = none };
++
++pub const Index = struct {
++    gpa: std.mem.Allocator,
++    tokens: []u32,
++    nodes: []Node,
++    heads: std.AutoHashMapUnmanaged(Key, usize) = .empty,
++    indexed: usize = 0,
++    start: usize = 0,
++    out: [64]u32 = undefined,
++    matched: usize = 0,
++    at: usize = 0,
++    failures: u8 = 0,
++    cooldown: u32 = 0,
++
++    pub fn init(gpa: std.mem.Allocator, capacity: usize) !Index {
++        if (capacity < 32 or capacity > 32768) return error.BadSuffixCapacity;
++        const tokens = try gpa.alloc(u32, capacity);
++        errdefer gpa.free(tokens);
++        const nodes = try gpa.alloc(Node, capacity * grams.len);
++        errdefer gpa.free(nodes);
++        @memset(nodes, .{});
++        var heads: std.AutoHashMapUnmanaged(Key, usize) = .empty;
++        try heads.ensureTotalCapacity(gpa, @intCast(nodes.len));
++        return .{ .gpa = gpa, .tokens = tokens, .nodes = nodes, .heads = heads };
++    }
++
++    pub fn deinit(x: *Index) void {
++        x.heads.deinit(x.gpa);
++        x.gpa.free(x.nodes);
++        x.gpa.free(x.tokens);
++    }
++
++    pub fn reset(x: *Index) void {
++        x.heads.clearRetainingCapacity();
++        @memset(x.nodes, .{});
++        x.indexed = 0;
++        x.start = 0;
++        x.matched = 0;
++        x.at = 0;
++        x.cooldown = 0;
++        x.failures = 0;
++    }
++
++    fn token(x: *const Index, pos: usize) u32 {
++        return x.tokens[pos % x.tokens.len];
++    }
++
++    fn evict(x: *Index, slot: usize) void {
++        const n = x.nodes[slot];
++        if (n.end == none) return;
++        if (n.older != none) x.nodes[n.older].newer = n.newer;
++        if (n.newer != none) {
++            x.nodes[n.newer].older = n.older;
++        } else if (n.older != none) {
++            x.heads.getPtr(n.key).?.* = n.older;
++        } else {
++            _ = x.heads.remove(n.key);
++        }
++        x.nodes[slot] = .{};
++    }
++
++    fn append(x: *Index, t: u32) void {
++        const pos = x.indexed;
++        const base = (pos % x.tokens.len) * grams.len;
++        for (0..grams.len) |k| x.evict(base + k);
++        x.tokens[pos % x.tokens.len] = t;
++        x.indexed += 1;
++        x.start = @max(x.start, x.indexed -| x.tokens.len);
++        for (grams, 0..) |n, k| {
++            if (x.indexed - x.start < n) continue;
++            var key: Key = @splat(0);
++            key[10] = @intCast(n);
++            for (0..n) |j| key[j] = x.token(x.indexed - n + j);
++            const older = x.heads.get(key) orelse none;
++            const slot = base + k;
++            x.nodes[slot] = .{ .key = key, .end = x.indexed, .older = older };
++            if (older != none) x.nodes[older].newer = slot;
++            x.heads.putAssumeCapacity(key, slot);
++        }
++    }
++
++    /// A stream owns append-only committed history; truncation or a changed seam rebuilds its recent ring.
++    pub fn sync(x: *Index, history: []const u32) void {
++        var changed = history.len < x.indexed;
++        if (!changed) for (x.indexed - @min(10, x.indexed - x.start)..x.indexed) |i| {
++            if (history[i] != x.token(i)) changed = true;
++        };
++        if (changed) x.reset();
++        if (history.len - x.indexed > x.tokens.len) {
++            x.reset();
++            x.indexed = history.len - x.tokens.len;
++            x.start = x.indexed;
++        }
++        for (history[x.indexed..]) |t| x.append(t);
++    }
++
++    /// Only the prefix common to two earlier continuations can be offered, longest key first.
++    pub fn propose(x: *Index, history: []const u32, tail: []const u32, limit: usize) []const u32 {
++        x.sync(history);
++        x.matched = 0;
++        x.at = 0;
++        if (limit == 0 or x.cooldown != 0) return &.{};
++        const total = std.math.add(usize, history.len, tail.len) catch return &.{};
++        const cap = @min(limit, x.out.len);
++        for (grams) |n| {
++            if (total < n) continue;
++            var key: Key = @splat(0);
++            key[10] = @intCast(n);
++            for (0..n) |j| {
++                const i = total - n + j;
++                key[j] = if (i < history.len) history[i] else tail[i - history.len];
++            }
++            var slot = x.heads.get(key) orelse continue;
++            var first: usize = 0;
++            var best: usize = 0;
++            var best_at: usize = 0;
++            var walked: usize = 0;
++            while (slot != none and walked < 64) : (walked += 1) {
++                const node = x.nodes[slot];
++                slot = node.older;
++                if (node.end - n < x.start or node.end >= history.len) continue;
++                const room = @min(cap, history.len - node.end);
++                if (first == 0) {
++                    first = node.end;
++                    continue;
++                }
++                var common: usize = 0;
++                const most = @min(room, history.len - first);
++                while (common < most and x.token(first + common) == x.token(node.end + common)) common += 1;
++                if (common > best) {
++                    best = common;
++                    best_at = first;
++                }
++                if (room > @min(cap, history.len - first)) first = node.end;
++                if (best == cap) break;
++            }
++            if (best == 0) continue;
++            for (x.out[0..best], 0..) |*t, j| t.* = x.token(best_at + j);
++            x.matched = n;
++            x.at = best_at;
++            return x.out[0..best];
++        }
++        return &.{};
++    }
++
++    pub fn observe(x: *Index, proposed: usize, accepted: usize) void {
++        if (proposed == 0) return;
++        if (accepted < proposed) {
++            x.failures = @min(8, x.failures + 1);
++            x.cooldown = @as(u32, 1) << @intCast(x.failures);
++        } else {
++            x.failures = 0;
++            x.cooldown = 0;
++        }
++    }
++
++    pub fn round(x: *Index) void {
++        x.cooldown -|= 1;
++    }
++};
+diff --git a/zig/src/core/lanes/suffix_index_test.zig b/zig/src/core/lanes/suffix_index_test.zig
+new file mode 100644
+index 0000000000..302d0f1912
+--- /dev/null
++++ b/zig/src/core/lanes/suffix_index_test.zig
+@@ -0,0 +1,118 @@
++const std = @import("std");
++const Index = @import("suffix_index.zig").Index;
++const a = std.testing.allocator;
++const t = std.testing;
++const key = [_]u32{ 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
++const cont = [_]u32{ 31, 32, 33, 34, 35, 36, 37, 38 };
++
++test "indexed suffix: all four n-grams require two agreeing historical continuations" {
++    for ([_]usize{ 3, 4, 5, 10 }) |n| {
++        const history = try std.mem.concat(a, u32, &.{ key[0..n], &cont, &.{99}, key[0..n], &cont, &.{98}, key[0..n] });
++        defer a.free(history);
++        var x = try Index.init(a, 128);
++        defer x.deinit();
++        try t.expectEqual(@as(usize, 0), x.propose(history[0 .. n + cont.len], key[0..n], 8).len);
++        try t.expectEqualSlices(u32, &cont, x.propose(history, &.{}, 8));
++        try t.expectEqual(n, x.matched);
++        try t.expectEqual(@as(usize, 3), x.propose(history, &.{}, 3).len);
++        try t.expectEqual(@as(usize, 0), x.propose(history, &.{}, 0).len);
++    }
++}
++
++test "indexed suffix: divergent continuations offer only their exact common prefix" {
++    const history = try std.mem.concat(a, u32, &.{ &key, &cont, &.{99}, &key, cont[0..3], &.{88}, &key });
++    defer a.free(history);
++    var x = try Index.init(a, 128);
++    defer x.deinit();
++    try t.expectEqualSlices(u32, cont[0..3], x.propose(history, &.{}, 8));
++    const divergent = try std.mem.concat(a, u32, &.{ &key, &cont, &.{99}, &key, &.{88}, &key });
++    defer a.free(divergent);
++    x.reset();
++    try t.expectEqual(@as(usize, 0), x.propose(divergent, &.{}, 8).len);
++}
++
++test "indexed suffix: repeated speculative tails are queries and never corroborating evidence" {
++    const history = key ++ cont;
++    var x = try Index.init(a, 128);
++    defer x.deinit();
++    for (0..20) |_| try t.expectEqual(@as(usize, 0), x.propose(&history, &key, 8).len);
++    try t.expectEqual(history.len, x.indexed);
++    const twice = history ++ .{99} ++ history;
++    try t.expectEqualSlices(u32, &cont, x.propose(&twice, &key, 8));
++    try t.expectEqual(twice.len, x.indexed);
++    try t.expectEqualSlices(u32, cont[0..7], x.propose(twice[0 .. twice.len - 1], &(.{38} ++ key), 8));
++}
++
++test "indexed suffix: rejection backoff grows exponentially once per verified round and resets on success" {
++    const history = key ++ cont ++ .{99} ++ key ++ cont ++ .{98} ++ key;
++    var x = try Index.init(a, 128);
++    defer x.deinit();
++    for (1..10) |failure| {
++        try t.expect(x.propose(&history, &.{}, 8).len > 0);
++        x.observe(8, if (failure == 1) 3 else 0);
++        const delay = @as(u32, 1) << @intCast(@min(8, failure));
++        for (0..delay) |_| {
++            for (0..3) |_| try t.expectEqual(@as(usize, 0), x.propose(&history, &.{}, 8).len);
++            x.round();
++        }
++    }
++    x.observe(8, 8);
++    try t.expectEqual(@as(u8, 0), x.failures);
++    try t.expect(x.propose(&history, &.{}, 8).len > 0);
++    x.observe(0, 0);
++    try t.expectEqual(@as(u32, 0), x.cooldown);
++}
++
++test "indexed suffix: incremental ring eviction bounds memory and cannot reuse stale occurrences" {
++    var x = try Index.init(a, 64);
++    defer x.deinit();
++    const storage = x.heads.capacity();
++    var history: std.ArrayList(u32) = .empty;
++    defer history.deinit(a);
++    for (0..4096) |i| {
++        try history.append(a, @intCast(i));
++        x.sync(history.items);
++        try t.expect(x.heads.count() <= x.nodes.len);
++        try t.expectEqual(storage, x.heads.capacity());
++        if (i % 17 == 0) try t.expectEqual(@as(usize, 0), x.propose(history.items, &key, 8).len);
++    }
++    const old = key ++ cont ++ .{99} ++ key ++ cont ++ .{98};
++    x.reset();
++    x.sync(&old);
++    try t.expectEqualSlices(u32, &cont, x.propose(&old, &key, 8));
++    try history.appendSlice(a, &key);
++    try t.expectEqual(@as(usize, 0), x.propose(history.items, &.{}, 8).len);
++    try t.expectEqual(history.items.len - 64, x.start);
++    x.reset();
++    for (0..100) |_| x.sync(&old);
++    try t.expectEqualSlices(u32, &cont, x.propose(&old, &key, 8));
++}
++
++test "indexed suffix: incremental queries equal rebuilding the retained history" {
++    var rng = std.Random.DefaultPrng.init(8045);
++    var history: [800]u32 = undefined;
++    var incremental = try Index.init(a, 64);
++    defer incremental.deinit();
++    var rebuilt = try Index.init(a, 64);
++    defer rebuilt.deinit();
++    for (&history, 0..) |*v, i| {
++        v.* = rng.random().uintLessThan(u32, 4);
++        rebuilt.reset();
++        const got = incremental.propose(history[0 .. i + 1], &.{}, 16);
++        try t.expectEqualSlices(u32, rebuilt.propose(history[0 .. i + 1], &.{}, 16), got);
++        try t.expectEqual(rebuilt.matched, incremental.matched);
++    }
++}
++
++fn allocations(allocator: std.mem.Allocator) !void {
++    var x = try Index.init(allocator, 64);
++    defer x.deinit();
++    const history = key ++ cont ++ .{99} ++ key ++ cont ++ .{98} ++ key;
++    try t.expectEqualSlices(u32, &cont, x.propose(&history, &.{}, 8));
++}
++
++test "indexed suffix: allocation failures free every partially initialized buffer" {
++    try std.testing.checkAllAllocationFailures(a, allocations, .{});
++    try t.expectError(error.BadSuffixCapacity, Index.init(a, 31));
++    try t.expectError(error.BadSuffixCapacity, Index.init(a, 32769));
++}
+diff --git a/zig/src/platform/environment_adaptive.zig b/zig/src/platform/environment_adaptive.zig
+index 90cb98834c..02d7731aac 100644
+--- a/zig/src/platform/environment_adaptive.zig
++++ b/zig/src/platform/environment_adaptive.zig
+@@ -1,6 +1,7 @@
+ const Rule = @import("environment.zig").Rule;
+ 
+ pub const rules = [_]Rule{
++    .{ .name = "TF_INDEXED_SUFFIX", .scope = .common, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_ADAPTIVE_DEPTH", .scope = .common, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_EDIT_CACHE", .scope = .common, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_SUFFIX_VOTE", .scope = .common, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0)" },
+@@ -8,6 +9,8 @@ pub const rules = [_]Rule{
+ 
+ pub fn cases(comptime Case: type) []const Case {
+     return &.{
++        .{ .name = "TF_INDEXED_SUFFIX", .raw = "0", .n = 0 },
++        .{ .name = "TF_INDEXED_SUFFIX", .raw = "1", .n = 1 },
+         .{ .name = "TF_ADAPTIVE_DEPTH", .raw = "0", .n = 0 },
+         .{ .name = "TF_ADAPTIVE_DEPTH", .raw = "1", .n = 1 },
+         .{ .name = "TF_EDIT_CACHE", .raw = "0", .n = 0 },
+diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
+index 17abab97a3..ac991ab993 100644
+--- a/zig/src/server/cli.zig
++++ b/zig/src/server/cli.zig
+@@ -190,7 +190,7 @@ pub const flags = [_]Flag{
+ } ++ @import("cli_gpu_flags.zig").flags ++ @import("cli_remote.zig").flags(Flag, served("--mcdma-produce"));
+ 
+ /// The variables this binary honours as the Python engine does, then the CUDA build's or the Metal build's.
+-pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_REQUEST_LOG_REPLIES", "TENSORFOLD_REQUEST_JOURNAL", "TENSORFOLD_TOOL_ID_KEY_FILE", "TENSORFOLD_PHASE_METRICS", "TENSORFOLD_LIBPDFIUM", "TENSORFOLD_MAX_PDF_PAGES", "TENSORFOLD_DEVICE_CHECK", @import("resource_limits").switch_name, "HF_HOME", "HF_HUB_CACHE", "BRAVE_SEARCH_API_KEY", "TENSORFOLD_PARALLEL", "TENSORFOLD_VIDEO_TOKENS", "TF_QWEN_MLP_SEG", "TF_QWEN_PROMPT_SPLITK", "TF_QWEN_MERGE_WIDE", "TF_QWEN_PROMPT_SPLITK_VERIFY", "TF_QWEN_PROMPT_COOP", "TF_QWEN_INT8_TILES", "TF_QWEN_LAZY_SAVE", "TF_QWEN_LAZY_SAVE_VERIFY", "TF_QWEN_STARTS_MERGE", "TF_LOAD_PREFETCH", "TENSORFOLD_PREFILL_SHARE", "TENSORFOLD_PREFILL_BUDGET", "TENSORFOLD_PREFILL_BETWEEN", "TENSORFOLD_PREFILL_POLICY", "TENSORFOLD_PREFILL_TOKENS", "TENSORFOLD_PREFIX_WAIT_MS", "TENSORFOLD_PRIORITY_AGE_MS", "TENSORFOLD_PRESSURE_CACHE_PERCENT", "TENSORFOLD_RESTORE_PREFETCH", "TENSORFOLD_RESTORE_PREFETCH_GIB", "TENSORFOLD_RESTORE_PREFETCH_MS", "TENSORFOLD_PULL_CONNECT_SECONDS", "TENSORFOLD_PULL_STALL_SECONDS", "TENSORFOLD_ROWS_SECOND_SIGHT", "TENSORFOLD_LEARN_RECLAIM_OTHERS", "TENSORFOLD_ROWS_RAM_CACHE_FLOOR_MIB", "TF_IMPRINT_MIN_TOKENS", "TF_IMPRINT_MIN_NEW_TOKENS", "TF_IMPRINT_MIN_TURNS", "TF_CACHE_EVICT", "TF_CACHE_WHY", "TF_CONTEXT_LENGTH_HTTP", "TF_SHARED_PRICE_LOG", "TF_STARTUP_RECEIPT", "TF_QWEN_PDL", "TF_QWEN_DECODE_W2", "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_SLIDE_TAKE_OUT_CHECK", "TF_RANK_SECRET_FILE", "TF_LOOP_ADAPTER", "TF_HC_CASCADE_ADAPTER", "TF_HC_CASCADE_PHASE_GATED", "TF_EXPLAIN", "TF_CANONICAL_ROPE", "TF_EDIT_CACHE", "TF_SUFFIX_VOTE", "TF_ADAPTIVE_DEPTH", "TF_X3_COPY_CAP", "TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S", "TF_VULKAN_BF16_ADD_FIX", "TF_VULKAN_FINITE_LOGITS_SG", "TF_VULKAN_PLE_SHUFFLE", "TF_QWEN4_DFLASH_SHARED_2", "TF_QWEN4_PREFILL_INVARIANT", "TF_QWEN4_FAST_PROJ", "TF_QWEN4_FUSED_ARGMAX", "TF_QWEN4_LAZY_MAPS", "TF_RECALL_MIN_MATCH", "TF_RECALL_SHORT_MAX" } ++
++pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_REQUEST_LOG_REPLIES", "TENSORFOLD_REQUEST_JOURNAL", "TENSORFOLD_TOOL_ID_KEY_FILE", "TENSORFOLD_PHASE_METRICS", "TENSORFOLD_LIBPDFIUM", "TENSORFOLD_MAX_PDF_PAGES", "TENSORFOLD_DEVICE_CHECK", @import("resource_limits").switch_name, "HF_HOME", "HF_HUB_CACHE", "BRAVE_SEARCH_API_KEY", "TENSORFOLD_PARALLEL", "TENSORFOLD_VIDEO_TOKENS", "TF_QWEN_MLP_SEG", "TF_QWEN_PROMPT_SPLITK", "TF_QWEN_MERGE_WIDE", "TF_QWEN_PROMPT_SPLITK_VERIFY", "TF_QWEN_PROMPT_COOP", "TF_QWEN_INT8_TILES", "TF_QWEN_LAZY_SAVE", "TF_QWEN_LAZY_SAVE_VERIFY", "TF_QWEN_STARTS_MERGE", "TF_LOAD_PREFETCH", "TENSORFOLD_PREFILL_SHARE", "TENSORFOLD_PREFILL_BUDGET", "TENSORFOLD_PREFILL_BETWEEN", "TENSORFOLD_PREFILL_POLICY", "TENSORFOLD_PREFILL_TOKENS", "TENSORFOLD_PREFIX_WAIT_MS", "TENSORFOLD_PRIORITY_AGE_MS", "TENSORFOLD_PRESSURE_CACHE_PERCENT", "TENSORFOLD_RESTORE_PREFETCH", "TENSORFOLD_RESTORE_PREFETCH_GIB", "TENSORFOLD_RESTORE_PREFETCH_MS", "TENSORFOLD_PULL_CONNECT_SECONDS", "TENSORFOLD_PULL_STALL_SECONDS", "TENSORFOLD_ROWS_SECOND_SIGHT", "TENSORFOLD_LEARN_RECLAIM_OTHERS", "TENSORFOLD_ROWS_RAM_CACHE_FLOOR_MIB", "TF_IMPRINT_MIN_TOKENS", "TF_IMPRINT_MIN_NEW_TOKENS", "TF_IMPRINT_MIN_TURNS", "TF_CACHE_EVICT", "TF_CACHE_WHY", "TF_CONTEXT_LENGTH_HTTP", "TF_SHARED_PRICE_LOG", "TF_STARTUP_RECEIPT", "TF_QWEN_PDL", "TF_QWEN_DECODE_W2", "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_SLIDE_TAKE_OUT_CHECK", "TF_RANK_SECRET_FILE", "TF_LOOP_ADAPTER", "TF_HC_CASCADE_ADAPTER", "TF_HC_CASCADE_PHASE_GATED", "TF_EXPLAIN", "TF_CANONICAL_ROPE", "TF_EDIT_CACHE", "TF_SUFFIX_VOTE", "TF_INDEXED_SUFFIX", "TF_ADAPTIVE_DEPTH", "TF_X3_COPY_CAP", "TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S", "TF_VULKAN_BF16_ADD_FIX", "TF_VULKAN_FINITE_LOGITS_SG", "TF_VULKAN_PLE_SHUFFLE", "TF_QWEN4_DFLASH_SHARED_2", "TF_QWEN4_PREFILL_INVARIANT", "TF_QWEN4_FAST_PROJ", "TF_QWEN4_FUSED_ARGMAX", "TF_QWEN4_LAZY_MAPS", "TF_RECALL_MIN_MATCH", "TF_RECALL_SHORT_MAX" } ++
+     (if (cuda_build) [_][]const u8{ "TF_CUDA_DEVICE", "TF_CUDA_SEGMENTS", "TENSORFOLD_CUDA_KERNELS", "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_CUDA_MEMORY_LIMIT_GB", "TENSORFOLD_P2P_DIAGNOSTICS", "TENSORFOLD_P2P_PROBE", "TF_QWEN4_PROFILE" } else [_][]const u8{}) ++
+     (if (builtin.os.tag == .macos) [_][]const u8{ "TF_Q27_PROFILE", "TF_QWEN4_PROFILE", "TF_QWEN4_METAL_PROJECTION" } else [_][]const u8{});
+ pub const Args = @import("cli_args.zig").Args;
