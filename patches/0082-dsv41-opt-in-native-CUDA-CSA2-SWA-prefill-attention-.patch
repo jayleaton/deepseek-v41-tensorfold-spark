@@ -1,0 +1,949 @@
+From 5569a66c8130cc1d83680b7e373a043629a6b0d6 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 00:01:57 +0700
+Subject: [PATCH 82/82] dsv41: opt-in native CUDA CSA2/SWA prefill attention
+ (TF_DSV41_ATTN_PF_CUDA)
+
+Add an opt-in BF16 tensor-core CSA2/SWA prefill attention kernel in
+dsv41_attn (attn_pf.cuh: tf_dsv41_attn_pf_swa and tf_dsv41_attn_pf_comp)
+gated behind TF_DSV41_ATTN_PF_CUDA=1 (default 0, no new Triton AOT cubins
+or fatbin units).
+
+Key changes:
+- One 256-thread CTA (WM=2 x WN=4, __launch_bounds__(256, 1)) per (row,
+  32-head tile) with 88,832 B dynamic SMEM (0 B static, <= 101,376 B).
+- Overlaps predicated 8B cp.async.ca fetches of raw fp8_ds_mla rows and
+  UE8M0 scales behind QK^T, online FP32 softmax, and PV; skips empty
+  tiles and cooperatively dequantizes each tile once into swizzled BF16
+  (bank-conflict-free pf_swz512 and 2-row-per-128B pf_swz32).
+- Matches attn_cuda.cu softmax, sink merge, and inverse GPT-J RoPE; uses
+  L2 evict-first policy on streaming Q reads and coalesced OUT writes.
+- Adds kernels_attn_pf.zig (176 B ABI mirror and validation), lazy symbol
+  resolution in Kernels.load only when TF_DSV41_ATTN_PF_CUDA=1 (older
+  fatbins keep loading when off), replay hook tf_dsv41_attn_cuda_v1.pf,
+  and prefill emission in block_prefill_attn.zig (falling back to Triton
+  _fused for KV_SPLIT=1 or unsupported shapes).
+- Registers both symbols in catalog/catalog_geometry and pending contract
+  records (dsv41_pending_2.zig, compiled usage pending ptxas -v), and
+  documents TF_DSV41_ATTN_PF_CUDA (+1 switch in env_validate_test.zig).
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/kernels/cuda/deepseek_v41/attn_cuda.cu    |   4 +
+ zig/kernels/cuda/deepseek_v41/attn_pf.cuh     | 361 ++++++++++++++++++
+ zig/src/core/contract/dsv41_pending_2.zig     |   2 +
+ zig/src/families/deepseek_v41/aot_needs.zig   |   1 +
+ zig/src/families/deepseek_v41/block.zig       |   2 +
+ .../deepseek_v41/block_prefill_attn.zig       |  55 ++-
+ zig/src/families/deepseek_v41/catalog.zig     |   1 +
+ .../deepseek_v41/catalog_geometry.zig         |   4 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ zig/src/families/deepseek_v41/kernels.zig     |   8 +
+ .../families/deepseek_v41/kernels_attn_pf.zig | 156 ++++++++
+ .../families/deepseek_v41/kernels_replay.zig  |   1 +
+ .../deepseek_v41/kernels_replay_ops.zig       |  53 +++
+ zig/src/families/deepseek_v41/serve_knobs.zig |   5 +
+ .../deepseek_v41/serve_knobs_apply.zig        |   2 +
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 18 files changed, 657 insertions(+), 3 deletions(-)
+ create mode 100644 zig/kernels/cuda/deepseek_v41/attn_pf.cuh
+ create mode 100644 zig/src/families/deepseek_v41/kernels_attn_pf.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 09eed22aa6..b65b5fd230 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -357,6 +357,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_AOT_TRACE` | tool, test | writes |
+ | `TF_DSV41_ARENA` | tool, test | other |
+ | `TF_DSV41_ASSETS` | tool, test | loads |
++| `TF_DSV41_ATTN_PF_CUDA` | tool, test | other |
+ | `TF_DSV41_ATTN_ROPE` | tool, test | other |
+ | `TF_DSV41_ATTN_SPLIT` | tool, test | other |
+ | `TF_DSV41_ATTN_SPLIT_P2` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 13847c6d73..c9bf7df99e 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -711,6 +711,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ATTN_SPLIT_P2` | 0 or 1 (1 enables the 80.5 KiB 2-CTA-per-chunk split attention kernel at 2 rows; default 0) |
+ | `TF_DSV41_ATTN_ROPE` | 0 or 1 |
+ | `TF_DSV41_ATTN_SWA_DIRECT` | 0 or 1 |
++| `TF_DSV41_ATTN_PF_CUDA` | 0 or 1 |
+ | `TF_DSV41_MHC_TAIL` | 0 or 1 |
+ | `TF_DSV41_MOE_BF16` | 0 or 1 |
+ | `TF_DSV41_PRUNE_KIT` | 0 or 1 |
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+index 7c53e0cf8f..23c588a6d5 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+@@ -9,6 +9,7 @@
+ #include <cuda_bf16.h>
+ #include <cuda_fp16.h>
+ #include "common/qmm_frag.cuh"
++#include "common/l2_policy.cuh"
+ 
+ namespace dsv41_attn {
+ 
+@@ -421,6 +422,7 @@ cudaError_t launch_one(const Args& a, cudaStream_t stream) {
+ 
+ #include "attn_split.cuh"
+ #include "attn_rot.cuh"
++#include "attn_pf.cuh"
+ 
+ template <int KW, bool ROWS, bool HAS_HI, int P>
+ cudaError_t launch_split(const Args& a, cudaStream_t stream) {
+@@ -572,3 +574,5 @@ template __global__ void dsv41_attn::split_rot_kernel<4, false, false, 2>(dsv41_
+ template __global__ void dsv41_attn::split_rot_kernel<4, true, false, 2>(dsv41_attn::Args, const dsv41_attn::RotIn);
+ template __global__ void dsv41_attn::split_rot_kernel<4, false, false, 4>(dsv41_attn::Args, const dsv41_attn::RotIn);
+ template __global__ void dsv41_attn::split_rot_kernel<4, true, false, 4>(dsv41_attn::Args, const dsv41_attn::RotIn);
++extern "C" __global__ void __launch_bounds__(dsv41_attn::PF_NT, 1) tf_dsv41_attn_pf_swa(dsv41_attn::PfArgs a) { dsv41_attn::pf_body<false>(a); }
++extern "C" __global__ void __launch_bounds__(dsv41_attn::PF_NT, 1) tf_dsv41_attn_pf_comp(dsv41_attn::PfArgs a) { dsv41_attn::pf_body<true>(a); }
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_pf.cuh b/zig/kernels/cuda/deepseek_v41/attn_pf.cuh
+new file mode 100644
+index 0000000000..b21ff1e056
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/attn_pf.cuh
+@@ -0,0 +1,361 @@
++// Opt-in native CUDA CSA2/SWA prefill attention (TF_DSV41_ATTN_PF_CUDA=1, inside namespace dsv41_attn; 88,832 B SMEM).
++#pragma once
++
++constexpr int PF_BMQ = 32;
++constexpr int PF_KT = 32;
++constexpr int PF_NT = 256;
++
++constexpr int PF_SM_Q = 0;                        // [32, 512] bf16, swizzled 16B chunks (reused for OUT)   32,768
++constexpr int PF_SM_KVBF = PF_SM_Q + 32768;       // [32, 512] bf16 dequantized tile, swizzled 16B chunks   32,768
++constexpr int PF_SM_KVRAW = PF_SM_KVBF + 32768;   // [32, 576] u8 raw fp8_ds_mla rows (cp.async target)     18,432
++constexpr int PF_SM_SC = PF_SM_KVRAW + 18432;     // [32, 8] u8 ue8m0 scale bytes                              256
++constexpr int PF_SM_P = PF_SM_SC + 256;           // [32, 32] bf16 softmax weights, swizzled 16B chunks      2,048
++constexpr int PF_SM_TMAX = PF_SM_P + 2048;        // [2 wm][4 wn][16] fp32 tile maxima                         512
++constexpr int PF_SM_WSUM = PF_SM_TMAX + 512;      // [2 wm][4 wn][16] fp32 warp row sums                       512
++constexpr int PF_SM_ROW = PF_SM_WSUM + 512;       // [3][32] fp32: nm, alpha, active                           384
++constexpr int PF_SM_PHYS = PF_SM_ROW + 384;       // [2][32] int32 ping-pong physical rows (-1: masked)        256
++constexpr int PF_SM_HAS = PF_SM_PHYS + 256;       // [2] int32 non-empty tile flags + pad                      128
++constexpr int PF_SM_ML = PF_SM_HAS + 128;         // [4][32] fp32: m, l, af, den                               512
++constexpr int PF_SM_CS = PF_SM_ML + 512;          // [64] fp32 cos/sin pairs at pos[0] + r                     256
++constexpr int PF_SMEM = PF_SM_CS + 256;           // 88,832 B (<= 101,376 B on sm_120/sm_121)
++static_assert(PF_SMEM == 88832 && PF_SMEM <= 101376, "attn_pf shared memory exceeds sm_120/sm_121 limit");
++static_assert((PF_SMEM & 127) == 0, "attn_pf shared memory alignment");
++
++struct PfArgs {
++    const uint16_t* q;
++    const uint8_t* cv;
++    const uint8_t* csc;
++    long long cvs;
++    long long css;
++    const int* tok;
++    long long ts;
++    const int* cnt;
++    const uint8_t* sv;
++    const uint8_t* ssc;
++    long long svs;
++    long long sss;
++    const int* lo;
++    const int* pos;
++    const int* pt;
++    const float* sink;
++    const float* cs;
++    long long csst;
++    uint16_t* out;
++    int R;
++    int H;
++    int ring;
++    int psh;
++    int hg;
++    int or_rows;
++};
++static_assert(sizeof(PfArgs) == 176, "PfArgs ABI size");
++
++__device__ __forceinline__ int pf_swz512(int r, int c) { return (r * 64 + (c ^ (r & 7))) << 4; }
++__device__ __forceinline__ int pf_swz32(int r, int c) { return (r * 4 + (c ^ ((r >> 1) & 3))) << 4; }
++
++template <bool COMP>
++__device__ __forceinline__ void pf_resolve(const PfArgs& a, int* sm_phys, int* sm_has, int tid, int r, int qpos,
++                                           int lo, int ring_mask, int n_comp, int n_comp_tiles, int total_tiles,
++                                           int tile, int slot) {
++    if (tid < PF_KT) {
++        int row = -1;
++        if (tile < total_tiles) {
++            if constexpr (COMP) {
++                if (tile < n_comp_tiles) {
++                    const int idx = tile * PF_KT + tid;
++                    if (idx < n_comp) {
++                        const int tk = a.tok[static_cast<long long>(r) * a.ts + idx];
++                        if (tk >= 0) {
++                            row = tk;
++                            if (a.psh > 0) row = (a.pt[tk >> a.psh] << a.psh) + (tk & ((1 << a.psh) - 1));
++                        }
++                    }
++                } else {
++                    const int st = tile - n_comp_tiles;
++                    const int p = qpos - (WINDOW - 1) + st * PF_KT + tid;
++                    if (p >= lo && p >= 0) row = p & ring_mask;
++                }
++            } else {
++                const int p = qpos - (WINDOW - 1) + tile * PF_KT + tid;
++                if (p >= lo && p >= 0) row = p & ring_mask;
++            }
++        }
++        sm_phys[slot * PF_KT + tid] = row;
++        const int any = __any_sync(FULL, row >= 0) ? 1 : 0;
++        if (tid == 0) sm_has[slot] = any;
++    }
++}
++
++template <bool COMP>
++__device__ __forceinline__ void pf_issue_cp(const PfArgs& a, uint32_t sm_base, const int* sm_phys, int tid,
++                                            int n_comp_tiles, int tile, int slot) {
++    const bool comp = COMP && (tile < n_comp_tiles);
++    const uint8_t* V = comp ? a.cv : a.sv;
++    const uint8_t* S = comp ? a.csc : a.ssc;
++    const long long vs = comp ? a.cvs : a.svs;
++    const long long ss = comp ? a.css : a.sss;
++    const int key = tid >> 3, lane8 = tid & 7;
++    const int row = sm_phys[slot * PF_KT + key];
++    const bool ok = row >= 0;
++    const long long rr = ok ? static_cast<long long>(row) : 0;
++#pragma unroll
++    for (int blk = 0; blk < 9; ++blk) {
++        const int off = blk * 64 + lane8 * 8;
++        cp8(sm_base + PF_SM_KVRAW + key * VB + off, V + rr * vs + off, ok);
++    }
++    if (lane8 == 0) cp8(sm_base + PF_SM_SC + key * SB, S + rr * ss, ok);
++    tf_common::cp_commit();
++}
++
++__device__ __forceinline__ void pf_dequant_tile(uint8_t* sm, int tid) {
++    const int key = tid >> 3, lane8 = tid & 7;
++    const uint32_t sc0 = *reinterpret_cast<const uint32_t*>(sm + PF_SM_SC + key * SB);
++    const uint32_t sc1 = *reinterpret_cast<const uint32_t*>(sm + PF_SM_SC + key * SB + 4);
++#pragma unroll
++    for (int blk = 0; blk < 7; ++blk) {
++        const uint32_t sb = ((blk < 4 ? sc0 : sc1) >> ((blk & 3) * 8)) & 0xffu;
++        const float s = pow2b(sb);
++        const uint2 raw = *reinterpret_cast<const uint2*>(sm + PF_SM_KVRAW + key * VB + blk * 64 + lane8 * 8);
++        uint4 out8;
++        out8.x = deq2(raw.x & 0xffffu, s, s);
++        out8.y = deq2(raw.x >> 16, s, s);
++        out8.z = deq2(raw.y & 0xffffu, s, s);
++        out8.w = deq2(raw.y >> 16, s, s);
++        *reinterpret_cast<uint4*>(sm + PF_SM_KVBF + pf_swz512(key, blk * 8 + lane8)) = out8;
++    }
++    const uint4 rope8 = *reinterpret_cast<const uint4*>(sm + PF_SM_KVRAW + key * VB + NOPE + lane8 * 16);
++    *reinterpret_cast<uint4*>(sm + PF_SM_KVBF + pf_swz512(key, 56 + lane8)) = rope8;
++}
++
++template <bool COMP>
++__device__ __forceinline__ void pf_body(PfArgs a) {
++    extern __shared__ __align__(16) uint8_t sm[];
++    const int r = blockIdx.x, hb = blockIdx.y;
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const int wm = warp >> 2, wn = warp & 3, g = lane >> 2, tq = lane & 3;
++    const uint32_t sm_base = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
++    const uint64_t evict_pol = tf_common::l2_evict_first_policy();
++
++    const int qpos = a.pos[0] + r;
++    const int lo = max(a.lo[r], qpos - (WINDOW - 1));
++    const int ring_mask = a.ring - 1;
++    const int n_comp = COMP ? max(a.cnt[r], 0) : 0;
++    const int n_comp_tiles = COMP ? ((n_comp + PF_KT - 1) >> 5) : 0;
++    const int total_tiles = n_comp_tiles + (WINDOW / PF_KT);
++
++    float* sm_tmax = reinterpret_cast<float*>(sm + PF_SM_TMAX);
++    float* sm_wsum = reinterpret_cast<float*>(sm + PF_SM_WSUM);
++    float* sm_nm = reinterpret_cast<float*>(sm + PF_SM_ROW);
++    float* sm_al = sm_nm + PF_BMQ;
++    float* sm_act = sm_al + PF_BMQ;
++    int* sm_phys = reinterpret_cast<int*>(sm + PF_SM_PHYS);
++    int* sm_has = reinterpret_cast<int*>(sm + PF_SM_HAS);
++    float* sm_m = reinterpret_cast<float*>(sm + PF_SM_ML);
++    float* sm_l = sm_m + PF_BMQ;
++    float* sm_af = sm_l + PF_BMQ;
++    float* sm_den = sm_af + PF_BMQ;
++    float* sm_cs = reinterpret_cast<float*>(sm + PF_SM_CS);
++    const float NINF = -INFINITY;
++
++    {
++        const int hl = tid >> 3, lane8 = tid & 7;
++        const uint4* q4 = reinterpret_cast<const uint4*>(
++            a.q + (static_cast<long long>(r) * a.H + hb * PF_BMQ + hl) * D);
++#pragma unroll
++        for (int blk = 0; blk < 8; ++blk) {
++            const int c = blk * 8 + lane8;
++            *reinterpret_cast<uint4*>(sm + PF_SM_Q + pf_swz512(hl, c)) = tf_common::ld_global_l2(q4 + c, evict_pol);
++        }
++    }
++    if (tid < PF_BMQ) {
++        sm_m[tid] = NINF;
++        sm_l[tid] = 0.0f;
++    }
++    if (tid < 64) sm_cs[tid] = a.cs[static_cast<long long>(qpos) * a.csst + tid];
++    pf_resolve<COMP>(a, sm_phys, sm_has, tid, r, qpos, lo, ring_mask, n_comp, n_comp_tiles, total_tiles, 0, 0);
++    __syncthreads();
++
++    if (sm_has[0]) {
++        pf_issue_cp<COMP>(a, sm_base, sm_phys, tid, n_comp_tiles, 0, 0);
++        tf_common::cp_wait<0>();
++        __syncthreads();
++        pf_dequant_tile(sm, tid);
++    }
++    pf_resolve<COMP>(a, sm_phys, sm_has, tid, r, qpos, lo, ring_mask, n_comp, n_comp_tiles, total_tiles, 1, 1);
++    __syncthreads();
++
++    float acc[16][4];
++#pragma unroll
++    for (int j = 0; j < 16; ++j)
++        for (int e = 0; e < 4; ++e) acc[j][e] = 0.0f;
++
++    const int qr = 16 * wm + ((lane >> 3) & 1) * 8 + (lane & 7);
++    const int kr = 8 * wn + (lane & 7);
++    const int vr_off = ((lane >> 3) & 1) * 8 + (lane & 7);
++    const int q_sub = lane >> 4;
++    const int k_sub = (lane >> 3) & 1;
++
++    for (int tile = 0; tile < total_tiles; ++tile) {
++        const int cur = tile & 1, nxt = cur ^ 1;
++        const bool fetch_nxt = (tile + 1 < total_tiles) && (sm_has[nxt] != 0);
++        if (fetch_nxt) pf_issue_cp<COMP>(a, sm_base, sm_phys, tid, n_comp_tiles, tile + 1, nxt);
++
++        if (sm_has[cur]) {
++            float sv[4] = {};
++            uint32_t qa[4], kb[2];
++#pragma unroll 4
++            for (int s = 0; s < 32; ++s) {
++                const int c0 = s * 2;
++                qmm_frag::ldmatrix4(qa, sm_base + PF_SM_Q + pf_swz512(qr, c0 + q_sub));
++                qmm_frag::ldmatrix2(kb, sm_base + PF_SM_KVBF + pf_swz512(kr, c0 + k_sub));
++                if (s == 0) qmm_frag::mma0(sv, qa, kb[0], kb[1]);
++                else qmm_frag::mma(sv, qa, kb[0], kb[1]);
++            }
++            const int kc = 8 * wn + 2 * tq;
++            const bool v0 = sm_phys[cur * PF_KT + kc] >= 0;
++            const bool v1 = sm_phys[cur * PF_KT + kc + 1] >= 0;
++            const float sc = __int_as_float(0x3D3504F3);
++            sv[0] = v0 ? __fmul_rn(sv[0], sc) : NINF;
++            sv[1] = v1 ? __fmul_rn(sv[1], sc) : NINF;
++            sv[2] = v0 ? __fmul_rn(sv[2], sc) : NINF;
++            sv[3] = v1 ? __fmul_rn(sv[3], sc) : NINF;
++            float m0 = fmaxf(sv[0], sv[1]), m1 = fmaxf(sv[2], sv[3]);
++            m0 = fmaxf(m0, __shfl_xor_sync(FULL, m0, 2));
++            m0 = fmaxf(m0, __shfl_xor_sync(FULL, m0, 1));
++            m1 = fmaxf(m1, __shfl_xor_sync(FULL, m1, 2));
++            m1 = fmaxf(m1, __shfl_xor_sync(FULL, m1, 1));
++            if (tq == 0) {
++                sm_tmax[(wm * 4 + wn) * 16 + g] = m0;
++                sm_tmax[(wm * 4 + wn) * 16 + g + 8] = m1;
++            }
++            __syncthreads();
++
++            if (tid < PF_BMQ) {
++                const float* tm4 = sm_tmax + (tid >> 4) * 64 + (tid & 15);
++                const float tm = fmaxf(fmaxf(tm4[0], tm4[16]), fmaxf(tm4[32], tm4[48]));
++                const bool act = tm != NINF;
++                const float om = sm_m[tid];
++                const float nm = act ? fmaxf(om, tm) : om;
++                sm_nm[tid] = nm;
++                sm_al[tid] = act ? (om == NINF ? 0.0f : texp(__fsub_rn(om, nm))) : 1.0f;
++                sm_act[tid] = act ? 1.0f : 0.0f;
++                sm_m[tid] = nm;
++            }
++            __syncthreads();
++
++            const int h0 = 16 * wm + g, h1 = h0 + 8;
++            const bool act0 = sm_act[h0] != 0.0f, act1 = sm_act[h1] != 0.0f;
++            const float nm0 = sm_nm[h0], nm1 = sm_nm[h1];
++            const float p0 = (v0 && act0) ? texp(__fsub_rn(sv[0], nm0)) : 0.0f;
++            const float p1 = (v1 && act0) ? texp(__fsub_rn(sv[1], nm0)) : 0.0f;
++            const float p2 = (v0 && act1) ? texp(__fsub_rn(sv[2], nm1)) : 0.0f;
++            const float p3 = (v1 && act1) ? texp(__fsub_rn(sv[3], nm1)) : 0.0f;
++            float a0 = __fadd_rn(p0, p1), a1 = __fadd_rn(p2, p3);
++            a0 = __fadd_rn(a0, __shfl_xor_sync(FULL, a0, 2));
++            a0 = __fadd_rn(a0, __shfl_xor_sync(FULL, a0, 1));
++            a1 = __fadd_rn(a1, __shfl_xor_sync(FULL, a1, 2));
++            a1 = __fadd_rn(a1, __shfl_xor_sync(FULL, a1, 1));
++            if (tq == 0) {
++                sm_wsum[(wm * 4 + wn) * 16 + g] = a0;
++                sm_wsum[(wm * 4 + wn) * 16 + g + 8] = a1;
++            }
++            const __nv_bfloat162 lo2 = __floats2bfloat162_rn(p0, p1);
++            const __nv_bfloat162 hi2 = __floats2bfloat162_rn(p2, p3);
++            reinterpret_cast<uint32_t*>(sm + PF_SM_P + pf_swz32(h0, wn))[tq] =
++                *reinterpret_cast<const uint32_t*>(&lo2);
++            reinterpret_cast<uint32_t*>(sm + PF_SM_P + pf_swz32(h1, wn))[tq] =
++                *reinterpret_cast<const uint32_t*>(&hi2);
++            __syncthreads();
++
++            if (tid < PF_BMQ) {
++                const float* w4 = sm_wsum + (tid >> 4) * 64 + (tid & 15);
++                const float sum = __fadd_rn(__fadd_rn(w4[0], w4[32]), __fadd_rn(w4[16], w4[48]));
++                sm_l[tid] = __fmaf_rn(sm_l[tid], sm_al[tid], sum);
++            }
++            const float al0 = sm_al[h0], al1 = sm_al[h1];
++#pragma unroll
++            for (int j = 0; j < 16; ++j) {
++                acc[j][0] = __fmul_rn(acc[j][0], al0);
++                acc[j][1] = __fmul_rn(acc[j][1], al0);
++                acc[j][2] = __fmul_rn(acc[j][2], al1);
++                acc[j][3] = __fmul_rn(acc[j][3], al1);
++            }
++            uint32_t pa[4], vb[4];
++#pragma unroll
++            for (int step = 0; step < 2; ++step) {
++                qmm_frag::ldmatrix4(pa, sm_base + PF_SM_P + pf_swz32(qr, 2 * step + q_sub));
++                const int vr = 16 * step + vr_off;
++#pragma unroll
++                for (int jj = 0; jj < 8; ++jj) {
++                    const int vc0 = wn * 16 + jj * 2;
++                    qmm_frag::ldmatrix4t(vb, sm_base + PF_SM_KVBF + pf_swz512(vr, vc0 + q_sub));
++                    qmm_frag::mma(acc[2 * jj], pa, vb[0], vb[1]);
++                    qmm_frag::mma(acc[2 * jj + 1], pa, vb[2], vb[3]);
++                }
++            }
++        }
++
++        if (fetch_nxt) tf_common::cp_wait<0>();
++        __syncthreads();
++        if (tile + 1 < total_tiles) {
++            if (fetch_nxt) pf_dequant_tile(sm, tid);
++            pf_resolve<COMP>(a, sm_phys, sm_has, tid, r, qpos, lo, ring_mask, n_comp, n_comp_tiles, total_tiles,
++                             tile + 2, cur);
++            __syncthreads();
++        }
++    }
++
++    if (tid < PF_BMQ) {
++        const float m = sm_m[tid], l = sm_l[tid];
++        const float sink = a.sink[hb * PF_BMQ + tid];
++        const float top = fmaxf(m, sink);
++        const float af = (m == NINF) ? 0.0f : texp(__fsub_rn(m, top));
++        const float ev = (sink == NINF) ? 0.0f : texp(__fsub_rn(sink, top));
++        sm_af[tid] = af;
++        sm_den[tid] = __fmaf_rn(l, af, ev);
++    }
++    __syncthreads();
++
++    {
++        const int h0 = 16 * wm + g, h1 = h0 + 8;
++        const float af0 = sm_af[h0], den0 = sm_den[h0];
++        const float af1 = sm_af[h1], den1 = sm_den[h1];
++        uint32_t* so = reinterpret_cast<uint32_t*>(sm + PF_SM_Q);
++#pragma unroll
++        for (int j = 0; j < 16; ++j) {
++            const int d0 = 128 * wn + 8 * j + 2 * tq;
++            float x0 = div_full(__fmul_rn(acc[j][0], af0), den0);
++            float x1 = div_full(__fmul_rn(acc[j][1], af0), den0);
++            float y0 = div_full(__fmul_rn(acc[j][2], af1), den1);
++            float y1 = div_full(__fmul_rn(acc[j][3], af1), den1);
++            if (d0 >= NOPE) {
++                const int p = (d0 - NOPE) >> 1;
++                const float cv_r = sm_cs[p], sv_r = sm_cs[32 + p];
++                const float nx0 = __fmaf_rn(x0, cv_r, __fmul_rn(x1, sv_r));
++                const float nx1 = __fmaf_rn(x1, cv_r, -__fmul_rn(x0, sv_r));
++                const float ny0 = __fmaf_rn(y0, cv_r, __fmul_rn(y1, sv_r));
++                const float ny1 = __fmaf_rn(y1, cv_r, -__fmul_rn(y0, sv_r));
++                x0 = nx0; x1 = nx1; y0 = ny0; y1 = ny1;
++            }
++            const __nv_bfloat162 b0 = __floats2bfloat162_rn(x0, x1);
++            const __nv_bfloat162 b1 = __floats2bfloat162_rn(y0, y1);
++            so[h0 * 256 + (d0 >> 1)] = *reinterpret_cast<const uint32_t*>(&b0);
++            so[h1 * 256 + (d0 >> 1)] = *reinterpret_cast<const uint32_t*>(&b1);
++        }
++    }
++    __syncthreads();
++
++    {
++        const uint4* so4 = reinterpret_cast<const uint4*>(sm + PF_SM_Q);
++        const int hl = tid >> 3, lane8 = tid & 7;
++        const int h = hb * PF_BMQ + hl;
++        const long long dst = a.hg > 0 ? (static_cast<long long>(h / a.hg) * a.or_rows + r) * a.hg + (h % a.hg)
++                                       : static_cast<long long>(r) * a.H + h;
++        uint4* out4 = reinterpret_cast<uint4*>(a.out + dst * D);
++#pragma unroll
++        for (int blk = 0; blk < 8; ++blk) {
++            const int c = blk * 8 + lane8;
++            tf_common::st_global_l2(out4 + c, so4[hl * 64 + c], evict_pol);
++        }
++    }
++}
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index a98183113e..7fd54ff93b 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -128,6 +128,8 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn16split_rot_kernelILi4ELb1ELb0ELi2EEEvNS_4ArgsENS_5RotInE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn16split_rot_kernelILi4ELb1ELb0ELi2EEEvNS_4ArgsENS_5RotInE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn16split_rot_kernelILi4ELb0ELb0ELi4EEEvNS_4ArgsENS_5RotInE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn16split_rot_kernelILi4ELb0ELb0ELi4EEEvNS_4ArgsENS_5RotInE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn16split_rot_kernelILi4ELb1ELb0ELi4EEEvNS_4ArgsENS_5RotInE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn16split_rot_kernelILi4ELb1ELb0ELi4EEEvNS_4ArgsENS_5RotInE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_pf_swa", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_pf_swa", .threads = 256, .dynamic = 88832, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_pf_comp", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_pf_comp", .threads = 256, .dynamic = 88832, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_topk _ZN10dsv41_topk11topk_kernelENS_4ArgsE", .image = "dsv41_topk", .symbol = "_ZN10dsv41_topk11topk_kernelENS_4ArgsE", .threads = 512, .dynamic = 63488, .cluster = 8, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 64, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_topk_b _ZN10dsv41_topk13topk_b_kernelENS_4ArgsE", .image = "dsv41_topk_b", .symbol = "_ZN10dsv41_topk13topk_b_kernelENS_4ArgsE", .threads = 512, .dynamic = 63488, .cluster = 8, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 72, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_topk_b _ZN10dsv41_topk20topk_b_stream_kernelENS_4ArgsE", .image = "dsv41_topk_b", .symbol = "_ZN10dsv41_topk20topk_b_stream_kernelENS_4ArgsE", .threads = 512, .dynamic = 0, .cluster = 8, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 72, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/aot_needs.zig b/zig/src/families/deepseek_v41/aot_needs.zig
+index dd972d8ae9..2cf0e0288a 100644
+--- a/zig/src/families/deepseek_v41/aot_needs.zig
++++ b/zig/src/families/deepseek_v41/aot_needs.zig
+@@ -199,6 +199,7 @@ pub const Served = struct {
+         o.mhc_site_rows = try knobs.mhcSiteRows(&knobs.env); // the site pieces' `_finish_k` rows
+         o.mhc_pf_fused = try knobs.mhcPfFused(&knobs.env);
+         o.mhc_pf_split = try knobs.mhcPfSplit(&knobs.env);
++        o.attn_pf_cuda = try knobs.attnPfCuda(&knobs.env);
+         if (o.pf_overlap > 0) o.branches = (try @import("branches.zig").settings()).on;
+         if (try knobs.indexBudget(&knobs.env)) |b| o.index_budget = b;
+         // TF_DSV41_MHC_PFDEC: its norm is `_finish_k` without COEF at the windows it covers
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index e5992e4ab9..e56d634f65 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -101,6 +101,8 @@ pub const Options = struct {
+     mhc_pf_fused: bool = false,
+     /// TF_DSV41_MHC_PF_SPLIT (0 / 1, default 0): row-sharded TP=2 prefill mHC state (mhc_split.zig)
+     mhc_pf_split: bool = false,
++    /// TF_DSV41_ATTN_PF_CUDA (0 / 1, default 0): native CUDA CSA2/SWA prefill attention (attn_pf.cuh)
++    attn_pf_cuda: bool = false,
+     /// TF_DSV41_PF_TBO: CED encoder segments two at a time, the second a layer behind on the side stream (`branches`)
+     pf_tbo: bool = false,
+     /// TF_DSV41_STREAM_RB (0 off; 1 / 2 / 4): the long-context stream top-k as the row-blocked twin `_stream_rb<N>`
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index 2d226f8d07..b3caefc433 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -334,8 +334,31 @@ pub fn core(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer:
+     // a padded rank's 32 heads are whole groups of its width (attention() refuses others): its own lead, zeros follow
+     const output = if (pad) try e.buf("L.pf.o32", .{}, .bf16, &.{ @divExact(H, hg), total, hg * hd }) else o;
+     const out_view = try e.view(output.t.role, .bf16, &.{ @divExact(H, hg), n, hg * hd }, &.{ total * hg * hd, hg * hd, 1 }, e.row0 * hg * hd * 2);
+-    try e.triton("_fused", .{ n, @divExact(H, bmq), 1 }, &.{
+-        .{ .name = "Q", .arg = try e.view(q.t.role, .bf16, &.{ n, H, hd }, &.{ H * hd, hd, 1 }, e.row0 * H * hd * 2) },
++    const q_view = try e.view(q.t.role, .bf16, &.{ n, H, hd }, &.{ H * hd, hd, 1 }, e.row0 * H * hd * 2);
++    const use_cuda_pf = e.o.attn_pf_cuda and hd == 512 and W == 128 and s.ring >= W and (s.ring & (s.ring - 1)) == 0 and
++        @mod(H, 32) == 0 and (e.o.pool == null or !e.o.pool.?.split);
++    if (use_cuda_pf) {
++        try e.ext("tf_dsv41_attn_cuda_v1.pf", &.{
++            q_view,
++            if (ratio > 0) cv else .none,
++            if (ratio > 0) cs else .none,
++            if (ratio > 0) tok else .none,
++            if (ratio > 0) cnt else .none,
++            rows[0],
++            rows[1],
++            lo,
++            try pos(e),
++            if (ratio > 0) fpg.pt else .none,
++            sink,
++            try e.ropeTable(),
++            out_view,
++            .{ .i = s.ring },
++            .{ .i = if (ratio > 0) fpg.psh else 0 },
++            .{ .i = hg },
++            .{ .i = total },
++        });
++    } else try e.triton("_fused", .{ n, @divExact(H, bmq), 1 }, &.{
++        .{ .name = "Q", .arg = q_view },
+         .{ .name = "CV", .arg = cv },
+         .{ .name = "CSC", .arg = cs },
+         .{ .name = "cvs", .arg = .{ .i = cv.t.stride[0] } },
+@@ -390,3 +413,31 @@ test "prefill attention Triton kernels propagate opt-in PDL flag" {
+         try std.testing.expect(saw);
+     }
+ }
++
++test "prefill attention emits tf_dsv41_attn_cuda_v1.pf when TF_DSV41_ATTN_PF_CUDA is enabled and KV is not split" {
++    const std = @import("std");
++    const cfg: @import("config.zig").Config = .{};
++    var w: @import("block.zig").Widths = .{};
++    for ([_]struct { on: bool, split: bool, layer: u32, want: []const u8 }{
++        .{ .on = false, .split = false, .layer = 2, .want = "_fused" },
++        .{ .on = true, .split = false, .layer = 0, .want = "tf_dsv41_attn_cuda_v1.pf" },
++        .{ .on = true, .split = false, .layer = 2, .want = "tf_dsv41_attn_cuda_v1.pf" },
++        .{ .on = true, .split = true, .layer = 2, .want = "_fused" },
++    }) |tc| {
++        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++        defer arena.deinit();
++        var o: @import("block.zig").Options = .{ .attn_pf_cuda = tc.on };
++        if (tc.split) o.pool = .{ .comp_pages = 16, .ik_pages = 16, .pts = 16, .split = true };
++        var e: E = .{ .a = arena.allocator(), .cfg = &cfg, .w = &w, .o = o, .n = 32, .start = 0 };
++        var seg: Seg = .{ .e = &e, .staged = false, .ring = 256 };
++        const q = try e.buf("L.q", .{}, .bf16, &.{ 32, 32 * 512 });
++        const kv = try e.buf("L.kv", .{}, .bf16, &.{ 32, 512 });
++        const out = try e.buf("L.o", .{}, .bf16, &.{ 4, 32, 8 * 512 });
++        try seg.core(tc.layer, q, kv, .none, false, false, out, 32);
++        var found: ?[]const u8 = null;
++        for (e.out.items) |c| if (std.mem.eql(u8, c.name, "_fused") or std.mem.eql(u8, c.name, "tf_dsv41_attn_cuda_v1.pf")) {
++            found = c.name;
++        };
++        try std.testing.expectEqualStrings(tc.want, found.?);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/catalog.zig b/zig/src/families/deepseek_v41/catalog.zig
+index 7ad41a87b4..6fabb38ddc 100644
+--- a/zig/src/families/deepseek_v41/catalog.zig
++++ b/zig/src/families/deepseek_v41/catalog.zig
+@@ -106,6 +106,7 @@ pub fn collectWithLimit(optin: u32) !void {
+     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true }));
+     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true, .pf = false }));
+     @import("catalog_geometry.zig").attnRot(try dk.attn_rot.Rot.resolve(m[7], 262144));
++    @import("catalog_geometry.zig").attnPf(try dk.attn_pf.Set.resolve(m[7], 262144));
+     @import("catalog_geometry.zig").pfdFp8(try dk.pfd_fp8.Set.resolve(.{ m[12], m[13], m[14], m[15] }, 262144));
+     @import("catalog_geometry.zig").gmFp8(try dk.gm_fp8.Set.resolve(m[24], 262144, true));
+     @import("catalog_geometry.zig").operators(try dk.ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], 262144));
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 9e788854bb..7bc6916d30 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -125,6 +125,10 @@ pub fn attnRot(f: dk.attn_rot.Rot) void {
+     const split_ps = [_]u32{ 1, 2, 4 };
+     for (f.split, 0..) |row, pi| for (row) |fun| note(fun, dk.ops.attn.NT, dk.ops.attn.splitSmem(split_ps[pi]), split_ps[pi]);
+ }
++pub fn attnPf(f: dk.attn_pf.Set) void {
++    note(f.swa, dk.attn_pf.NT, dk.attn_pf.smem, 1);
++    note(f.comp, dk.attn_pf.NT, dk.attn_pf.smem, 1);
++}
+ pub fn pfdFp8(f: dk.pfd_fp8.Set) void {
+     const p = dk.ops.pfd;
+     note(f.rot_quant, p.rot_threads, p.rotSmem(p.rot_max_k), 1);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index b063b96c3b..2e78649694 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 114, 62, 34, 55 }, counts);
++    try t.expectEqual([4]usize{ 115, 62, 34, 55 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index ae7351671a..dc9582e0c7 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -12,6 +12,8 @@ pub const ops = @import("kernels_ops.zig");
+ pub const release = @import("kernels_release.zig");
+ /// TF_DSV41_ROT_FOLD bit 1: the R1 attention whose merge writes wo_a's rot_in rows (attn_rot.cuh)
+ pub const attn_rot = @import("kernels_attn_rot.zig");
++/// TF_DSV41_ATTN_PF_CUDA: native CUDA CSA2/SWA prefill attention (attn_pf.cuh in dsv41_attn)
++pub const attn_pf = @import("kernels_attn_pf.zig");
+ pub const pfd_fp8 = @import("kernels_pfd_fp8.zig");
+ /// TF_DSV41_GM_FP8: E4M3 tensor-core routed-MoE prefill (x3gm_fp8.cuh in dsv41_x3gm3)
+ pub const gm_fp8 = @import("kernels_gm_fp8.zig");
+@@ -106,6 +108,8 @@ pub const Kernels = struct {
+     gm_fp8: ?gm_fp8.Set = null,
+     /// TF_DSV41_ROUTER_SK, read once here: opt-in WK=4 intra-CTA split-K router GEMV for R <= 64 (reorders K FMA)
+     router_sk: bool = false,
++    /// TF_DSV41_ATTN_PF_CUDA, resolved only when set (an older image still loads)
++    attn_pf: ?attn_pf.Set = null,
+ 
+     /// Loads every module and resolves every instance the launches can use.
+     pub fn load(ctx: *const cuda.Context) !Kernels {
+@@ -115,6 +119,7 @@ pub const Kernels = struct {
+         var k: Kernels = undefined;
+         k.rel = null;
+         k.gm_fp8 = null;
++        k.attn_pf = null;
+         const list = [_][]const u8{ images.exl3_experts, images.x3ld, images.x3pf, images.x3gm, images.linear, images.x3seg, images.dense3, images.attn, images.topk, images.mhc, images.mhc_pf, images.router_gemv, images.pfdense_k8, images.pfdense_k10, images.pfdense_k12, images.pfdense_k16, images.engram_gate, images.l2pace, images.l2pf, images.x3gm_plan, images.topk_keys, images.pointwise, images.kvsplit, images.glue, images.x3gm3, images.pfglue, images.router_glue, images.kv_glue, images.x3ld_epi, images.topk_b };
+         comptime std.debug.assert(list.len == @typeInfo(@FieldType(Kernels, "mods")).array.len);
+         var loaded: usize = 0;
+@@ -150,6 +155,8 @@ pub const Kernels = struct {
+         if (try pfd_fp8.knob(env(pfd_fp8.name))) k.ops.pfd_fp8 = try pfd_fp8.Set.resolve(.{ m[12], m[13], m[14], m[15] }, optin);
+         // TF_DSV41_GM_FP8[_V2]: E4M3 routed-MoE instances resolved only when set (an older image still loads)
+         if (try gm_fp8.knob(env(gm_fp8.name))) k.gm_fp8 = try gm_fp8.Set.resolve(m[24], optin, try gm_fp8.v2Knob(env(gm_fp8.v2_name)));
++        // TF_DSV41_ATTN_PF_CUDA: native CUDA prefill attention resolved only when set (an older image still loads)
++        if (try attn_pf.knob(env(attn_pf.name))) k.attn_pf = try attn_pf.Set.resolve(m[7], optin);
+         return k;
+     }
+ 
+@@ -253,6 +260,7 @@ test {
+     _ = @import("kernels_shapes.zig");
+     _ = @import("router_gemv_ops.zig");
+     _ = attn_rot;
++    _ = attn_pf;
+     _ = pfd_fp8;
+     _ = gm_fp8;
+ }
+diff --git a/zig/src/families/deepseek_v41/kernels_attn_pf.zig b/zig/src/families/deepseek_v41/kernels_attn_pf.zig
+new file mode 100644
+index 0000000000..809e50fd79
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kernels_attn_pf.zig
+@@ -0,0 +1,156 @@
++//! Opt-in native CUDA CSA2/SWA prefill attention (attn_pf.cuh in dsv41_attn, TF_DSV41_ATTN_PF_CUDA).
++
++const std = @import("std");
++const cuda = @import("cuda");
++const ops = @import("kernels_ops.zig");
++const fitShared = cuda.qlinear.block.experts.fitShared;
++
++pub const name: [:0]const u8 = "TF_DSV41_ATTN_PF_CUDA";
++pub const swa_symbol: [:0]const u8 = "tf_dsv41_attn_pf_swa";
++pub const comp_symbol: [:0]const u8 = "tf_dsv41_attn_pf_comp";
++
++pub const D: u32 = 512;
++pub const WINDOW: u32 = 128;
++pub const BMQ: u32 = 32;
++pub const NT: u32 = 256;
++pub const smem: u32 = 88832; // Q 32768 + KVBF 32768 + KVRAW 18432 + SC 256 + P 2048 + scratch 2560 (<= 101376)
++
++pub const Error = error{ Shape, Unsupported, AttnPfNotLoaded, SharedMemoryTooSmall };
++
++/// ABI mirror of dsv41_attn::PfArgs in attn_pf.cuh.
++pub const Args = extern struct {
++    q: u64 = 0,
++    cv: u64 = 0,
++    csc: u64 = 0,
++    cvs: i64 = 0,
++    css: i64 = 0,
++    tok: u64 = 0,
++    ts: i64 = 0,
++    cnt: u64 = 0,
++    sv: u64 = 0,
++    ssc: u64 = 0,
++    svs: i64 = 0,
++    sss: i64 = 0,
++    lo: u64 = 0,
++    pos: u64 = 0,
++    pt: u64 = 0,
++    sink: u64 = 0,
++    cs: u64 = 0,
++    csst: i64 = 0,
++    out: u64 = 0,
++    R: c_int = 0,
++    H: c_int = 0,
++    ring: c_int = 0,
++    psh: c_int = 0,
++    hg: c_int = 0,
++    or_rows: c_int = 0,
++};
++
++comptime {
++    std.debug.assert(@sizeOf(Args) == 176);
++    std.debug.assert(@offsetOf(Args, "R") == 152 and @offsetOf(Args, "or_rows") == 172);
++    std.debug.assert(smem <= 101376 and smem % 128 == 0);
++}
++
++pub fn knob(raw: ?[]const u8) !bool {
++    return @import("sys").environment.value(bool, name, raw, false);
++}
++
++pub const Set = struct {
++    swa: cuda.Function,
++    comp: cuda.Function,
++
++    pub fn resolve(m_attn: cuda.Module, optin: u32) !Set {
++        const swa = try m_attn.function(swa_symbol);
++        if (!try fitShared(swa, swa_symbol, smem, optin)) return error.SharedMemoryTooSmall;
++        const comp = try m_attn.function(comp_symbol);
++        if (!try fitShared(comp, comp_symbol, smem, optin)) return error.SharedMemoryTooSmall;
++        return .{ .swa = swa, .comp = comp };
++    }
++};
++
++pub fn validate(a: Args, comp: bool) Error!void {
++    if (a.R < 1 or a.H < @as(c_int, @intCast(BMQ)) or @rem(a.H, @as(c_int, @intCast(BMQ))) != 0) return error.Shape;
++    if (a.ring < @as(c_int, @intCast(WINDOW)) or (a.ring & (a.ring - 1)) != 0) return error.Shape;
++    if (a.hg < 0 or (a.hg > 0 and (@rem(a.H, a.hg) != 0 or a.or_rows < a.R))) return error.Shape;
++    if (a.q == 0 or a.sv == 0 or a.ssc == 0 or a.lo == 0 or a.pos == 0 or a.sink == 0 or a.cs == 0 or a.out == 0) return error.Shape;
++    if ((a.q & 15) != 0 or (a.out & 15) != 0) return error.Shape;
++    if ((a.sv & 7) != 0 or (a.ssc & 7) != 0 or (a.svs & 7) != 0 or (a.sss & 7) != 0) return error.Shape;
++    if (comp) {
++        if (a.cv == 0 or a.csc == 0 or a.tok == 0 or a.cnt == 0) return error.Shape;
++        if ((a.cv & 7) != 0 or (a.csc & 7) != 0 or (a.cvs & 7) != 0 or (a.css & 7) != 0 or a.ts < 0) return error.Shape;
++        if (a.psh < 0 or a.psh >= 31 or (a.psh > 0 and a.pt == 0)) return error.Shape;
++    }
++}
++
++pub fn launch(o: ops.Ops, set: ?Set, a: Args, comp: bool) !void {
++    const s = set orelse return error.AttnPfNotLoaded;
++    try validate(a, comp);
++    var args: cuda.Args = .{};
++    args.add(a);
++    const R: usize = @intCast(a.R);
++    const hb: usize = @intCast(@divTrunc(a.H, @as(c_int, @intCast(BMQ))));
++    try o.go(if (comp) s.comp else s.swa, .{ R, hb, 1 }, NT, smem, null, &args);
++}
++
++test "attn_pf: ABI layout, SMEM bound, symbols, knob and argument validation" {
++    const t = std.testing;
++    try t.expectEqual(@as(usize, 176), @sizeOf(Args));
++    try t.expectEqual(@as(u32, 88832), smem);
++    try t.expectEqualStrings("tf_dsv41_attn_pf_swa", swa_symbol);
++    try t.expectEqualStrings("tf_dsv41_attn_pf_comp", comp_symbol);
++    try t.expect(!try knob(null));
++    try t.expect(!try knob("0"));
++    try t.expect(try knob("1"));
++    const base: Args = .{
++        .q = 0x100,
++        .cv = 0x200,
++        .csc = 0x300,
++        .cvs = 584,
++        .css = 584,
++        .tok = 0x400,
++        .ts = 512,
++        .cnt = 0x500,
++        .sv = 0x600,
++        .ssc = 0x700,
++        .svs = 576,
++        .sss = 8,
++        .lo = 0x800,
++        .pos = 0x900,
++        .pt = 0xa00,
++        .sink = 0xb00,
++        .cs = 0xc00,
++        .csst = 64,
++        .out = 0xd00,
++        .R = 8064,
++        .H = 32,
++        .ring = 8192,
++        .psh = 8,
++        .hg = 8,
++        .or_rows = 8064,
++    };
++    try validate(base, true);
++    var swa_ok = base;
++    swa_ok.cv = 0;
++    swa_ok.csc = 0;
++    swa_ok.tok = 0;
++    swa_ok.cnt = 0;
++    swa_ok.pt = 0;
++    swa_ok.psh = 0;
++    try validate(swa_ok, false);
++    var bad = base;
++    bad.H = 24;
++    try t.expectError(error.Shape, validate(bad, true));
++    bad = base;
++    bad.ring = 300;
++    try t.expectError(error.Shape, validate(bad, false));
++    bad = base;
++    bad.cvs = 580;
++    try t.expectError(error.Shape, validate(bad, true));
++    bad = base;
++    bad.pt = 0;
++    try t.expectError(error.Shape, validate(bad, true));
++    bad = base;
++    bad.or_rows = 8000;
++    try t.expectError(error.Shape, validate(bad, true));
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index 1c61a8deff..591148a12a 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -196,6 +196,7 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
+     if (is(ext, "tf_dsv41_x3ld_v1") or is(ext, "tf_dsv41_x3pf_v1")) return groupedExt(k.experts(s), ext, func, args, kwargs);
+     if (is(ext, "tf_dsv41_x3gm_v1")) return x3gmExt(k.experts(s), func, args, kwargs, k.gm_v3, k.gm_fp8);
+     if (is(ext, "tf_dsv41_x3ld_epi_v1")) return x3ldEpiExt(k.experts(s), func, args, kwargs);
++    if (is(ext, "tf_dsv41_attn_cuda_v1") and is(func, "pf")) return replay_ops.attnPfExt(k.others(s), k.attn_pf, args, kwargs);
+     if (is(ext, "tf_dsv41_attn_cuda_v1")) return attnExt(k.others(s), func, args, kwargs, k.attn_swa_direct);
+     if (is(ext, "tf_dsv41_topk_b_v1") and is(func, "topk")) return topkCall(k.others(s), args, kwargs, true);
+     if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "run")) return mhcRun(k.others(s), args, kwargs);
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index 1080dce292..20f4269e01 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -3,6 +3,7 @@
+ const cuda = @import("cuda");
+ const ops = @import("kernels_ops.zig");
+ const attn_rot = @import("kernels_attn_rot.zig");
++const attn_pf = @import("kernels_attn_pf.zig");
+ const replay = @import("kernels_replay.zig");
+ 
+ const Call = replay.Call;
+@@ -98,6 +99,58 @@ pub fn attnExt(o: ops.Ops, func: []const u8, args: []const Arg, kwargs: []const
+     return false;
+ }
+ 
++/// tf_dsv41_attn_cuda_v1.pf (attn_pf.cuh, TF_DSV41_ATTN_PF_CUDA): fused native CUDA CSA2/SWA prefill attention.
++pub fn attnPfExt(o: ops.Ops, set: ?attn_pf.Set, args: []const Arg, kwargs: []const Kw) !bool {
++    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "q", "cv", "csc", "tok", "cnt", "sv", "ssc", "lo", "pos", "pt", "sink", "cs", "out", "ring", "psh", "hg", "or_rows" } };
++    const q = try c.tensor(0);
++    if (q.dtype != .bf16 or try dim(q, 2) != attn_pf.D) return error.WrongArgument;
++    const out = try c.tensor(12);
++    if (out.dtype != .bf16) return error.WrongArgument;
++    const cv_opt = try c.opt(1);
++    const has_comp = if (cv_opt) |v| switch (v) {
++        .tensor => |t| numel(t) != 0,
++        else => return error.WrongArgument,
++    } else false;
++    const sv = try c.tensor(5);
++    const ssc = try c.tensor(6);
++    const cs = try c.tensor(11);
++    var a: attn_pf.Args = .{
++        .q = tp(q),
++        .sv = tp(sv),
++        .ssc = tp(ssc),
++        .svs = stride0(sv),
++        .sss = stride0(ssc),
++        .lo = try c.ptr(7),
++        .pos = try c.ptr(8),
++        .pt = try c.ptrOrNull(9),
++        .sink = try c.ptr(10),
++        .cs = tp(cs),
++        .csst = stride0(cs),
++        .out = tp(out),
++        .R = @intCast(try dim(q, 0)),
++        .H = @intCast(try dim(q, 1)),
++        .ring = @intCast(try c.int(13)),
++        .psh = @intCast(try c.int(14)),
++        .hg = @intCast(try c.int(15)),
++        .or_rows = @intCast(try c.int(16)),
++    };
++    if (has_comp) {
++        const cv = cv_opt.?.tensor;
++        const csc = try c.tensor(2);
++        const tok = try c.tensor(3);
++        const cnt = try c.tensor(4);
++        a.cv = tp(cv);
++        a.csc = tp(csc);
++        a.cvs = stride0(cv);
++        a.css = stride0(csc);
++        a.tok = tp(tok);
++        a.ts = stride0(tok);
++        a.cnt = tp(cnt);
++    }
++    try attn_pf.launch(o, set, a, has_comp);
++    return true;
++}
++
+ /// The attention call's rsuh (each wo_a group's suh), rxh (fp16) and rxh_off: rot_in's arguments for the same rows.
+ fn rotIn(c: Call, a: ops.attn.Args) !attn_rot.RotIn {
+     const suh = try c.list(25);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index 682cb49a4a..8131f05d96 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -101,6 +101,11 @@ pub fn mhcPfFused(get: Get) !bool {
+ /// TF_DSV41_MHC_PF_SPLIT (0 / 1, default 0): row-shard TP=2 prefill mHC state (mhc_split.zig).
+ pub const mhcPfSplit = @import("mhc_split.zig").enabled;
+ 
++/// TF_DSV41_ATTN_PF_CUDA (0 / 1, default 0): native CUDA CSA2/SWA prefill attention (attn_pf.cuh).
++pub fn attnPfCuda(get: Get) !bool {
++    return dk.attn_pf.knob(get(dk.attn_pf.name));
++}
++
+ /// TF_DSV41_GM_GU2 (0 / 1, with TF_DSV41_GM_V2=1): a 4,096-row segment's routed gate / up at x3gm's 128-member tile.
+ pub fn gmGu2(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_GM_GU2", get("TF_DSV41_GM_GU2"), false);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index c25fccfef0..8860b6da7a 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -83,6 +83,8 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     if (f.opts.mhc_pf_fused) std.log.scoped(.dsv41).info("mhc: fused single-pass prefill site+finish and CUDA post-only (TF_DSV41_MHC_PF_FUSED)", .{});
+     f.opts.mhc_pf_split = try mhcPfSplit(&env);
+     if (f.opts.mhc_pf_split) std.log.scoped(.dsv41).info("mhc: row-sharded TP=2 prefill state (TF_DSV41_MHC_PF_SPLIT)", .{});
++    f.opts.attn_pf_cuda = try pk.attnPfCuda(&env);
++    if (f.opts.attn_pf_cuda) std.log.scoped(.dsv41).info("attn: native CUDA CSA2/SWA prefill core (TF_DSV41_ATTN_PF_CUDA)", .{});
+     if (f.opts.mhc_site_rows > 0) std.log.scoped(.dsv41).info("mhc: prefill boundary sites in pieces of about {d} rows", .{f.opts.mhc_site_rows});
+     if (f.opts.gm_gu2 and f.opts.gm_v2 != .one) {
+         std.log.scoped(.dsv41).err("TF_DSV41_GM_GU2=1 needs TF_DSV41_GM_V2=1 (x3gm v2's one plan a block)", .{});
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 9e51b93ff9..e5004f5688 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -21,6 +21,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_GM_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GM_FP8_V2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ATTN_SWA_DIRECT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ATTN_PF_CUDA", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MHC_PF_FUSED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MHC_PF_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MHC_PROJ_DEFER", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15 }, .forms = "0, 1..5 (all), or 11..15 (backbone-only)" },

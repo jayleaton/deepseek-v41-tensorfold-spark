@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Generic RTX TP=X profiling and env matrix (arms A0..A7; default A0..A5).
+# Generic RTX TP=X profiling and env matrix (arms A0..A8, B1..B6, C1; default A0..A5).
 #
 # Runs each arm with:
 #   - calib-zig-*.json snapshot before the run (and optional backup/clear between arms)
@@ -21,6 +21,14 @@
 #   A5  A0 + GRAPHS=0 + rank-0 TF_DSV41_PROFILE (eager per-kernel GPU waterfall; run without nsys first)
 #   A6  Clean 4K + FP8/TC + Engram dedup/cache + promoted Wave 6 defaults (A6-best; LL_KB=0, X3LD_EPI=0)
 #   A7  A6 + Wave 7 opt-ins (GM_FP8_V2=1, MHC_PF_FUSED=1, MHC_PF_SPLIT=1 on TP=2 with PF_OVERLAP=0, PF_KEEP_WS)
+#   A8  A7 + Wave 8A opt-in (ROUTER_SK=1; WK=4 intra-CTA split-K router GEMV for R <= 64)
+#   B1  A7 with LIN2_CLUSTER=0 (Wave 8B default-ON reference: x3ld grouped grid + SM-aware dspark_emit)
+#   B2  B1 + X3LD_GU_SK (default 8; set X3LD_GU_SK=10 to sweep non-fused gate/up split-K)
+#   B3  B1 + X3LD_DOWN_SK (default 3, keeps PD=2 on TP=2; set X3LD_DOWN_SK=2 to sweep down split-K)
+#   B4  B1 + DENSE_NON_POW2_SK (default 1) + DENSE_MIN_TILES (default 0; set 4 for B4b/B4c sweeps)
+#   B5  B1 + LIN2_CLUSTER=1 (+ DENSE_NON_POW2_SK=1 when B5_NON_POW2_SK=1; clean LIN2_CLUSTER A/B, X3LD_EPI=0)
+#   B6  A7 + combined Wave 8A/8B (ROUTER_SK, X3LD_GU_SK, DENSE_NON_POW2_SK, DENSE_MIN_TILES, optional B6_DOWN_SK)
+#   C1  A7 + Wave 8C opt-in (ATTN_PF_CUDA=1; native CUDA BF16 CSA2/SWA prefill attention)
 # Note: TF_DSV41_PF_DENSE_TABLE is unset on every arm so Wave 6B's SM-aware heuristic runs on sm_120.
 # Note: For TF_DSV41_STREAM_RB=4, set it in CONFIG and run --check-aot to compile the _stream_rb4 cubin.
 #
@@ -45,8 +53,15 @@
 #   ENGRAM_CACHE       TF_DSV41_ENGRAM_CACHE for A2..A4 (default: 33554432; use 4194304 on <128 GiB RAM)
 #   LL_KB              TF_TP_MAILBOX_LL_KB for A3..A4 (default: 0; 128 regressed multi-stream ~15-20% on PCIe NODE)
 #   X3LD_EPI           TF_DSV41_X3LD_EPI for A4 (default: 0; 1 regressed calib v16 and prefill on sm_120)
-#   PF_OVERLAP         TF_DSV41_PF_OVERLAP for A3..A4 and A6 on TP=2 (default: 4; A7 forces 0 for MHC_PF_SPLIT)
-#   PF_KEEP_WS         TF_DSV41_PF_KEEP_WS for A7 (default: 0; set 1 to A/B retained workspace, see ds-perf #106)
+#   PF_OVERLAP         TF_DSV41_PF_OVERLAP for A3..A4 and A6 on TP=2 (default: 4; A7+ forces 0 for MHC_PF_SPLIT)
+#   PF_KEEP_WS         TF_DSV41_PF_KEEP_WS for A7+ (default: 0; set 1 to A/B retained workspace, see ds-perf #106)
+#   ROUTER_SK          TF_DSV41_ROUTER_SK for B6 (default: 1; A8 always forces 1)
+#   X3LD_GU_SK         TF_DSV41_X3LD_GU_SK for B2/B6 (default: 8; 0..32, 0=4)
+#   X3LD_DOWN_SK       TF_DSV41_X3LD_DOWN_SK for B3 (default: 3; 1..32, unset on other arms)
+#   DENSE_NON_POW2_SK  TF_DSV41_DENSE_NON_POW2_SK for B4/B6 (default: 1; ignored on sms <= 48)
+#   DENSE_MIN_TILES    TF_DSV41_DENSE_MIN_TILES for B4/B6 (default: 0; 0..64, 0=8, ignored on sms <= 48)
+#   B5_NON_POW2_SK     Set 1 to enable TF_DSV41_DENSE_NON_POW2_SK=1 alongside LIN2_CLUSTER=1 in B5 (default: 0)
+#   B6_DOWN_SK         Optional TF_DSV41_X3LD_DOWN_SK for B6 (1..32; unset by default)
 #   DMON_INTERVAL      Telemetry sampling interval in seconds (default: 1)
 #   TELEMETRY          1 to run nvidia-smi dmon + iostat, 0 to skip (default: 1)
 #   READY_TIMEOUT      Seconds to wait for /health per arm (default: 1800)
@@ -93,6 +108,13 @@ LL_KB=${LL_KB:-0}
 X3LD_EPI=${X3LD_EPI:-0}
 PF_OVERLAP=${PF_OVERLAP:-4}
 PF_KEEP_WS=${PF_KEEP_WS:-0}
+ROUTER_SK=${ROUTER_SK:-1}
+X3LD_GU_SK=${X3LD_GU_SK:-8}
+X3LD_DOWN_SK=${X3LD_DOWN_SK:-3}
+DENSE_NON_POW2_SK=${DENSE_NON_POW2_SK:-1}
+DENSE_MIN_TILES=${DENSE_MIN_TILES:-0}
+B5_NON_POW2_SK=${B5_NON_POW2_SK:-0}
+B6_DOWN_SK=${B6_DOWN_SK:-}
 DMON_INTERVAL=${DMON_INTERVAL:-1}
 TELEMETRY=${TELEMETRY:-1}
 READY_TIMEOUT=${READY_TIMEOUT:-1800}
@@ -102,7 +124,7 @@ CLEAR_CALIB=${CLEAR_CALIB:-0}
 DRY_RUN=${DRY_RUN:-0}
 
 die() { echo "rtx-matrix: $*" >&2; exit 2; }
-usage() { sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,71p' "$0" | sed 's/^# \{0,1\}//'; }
 
 redact_stream() {
     python3 -u "$ROOT/scripts/redact.py" text
@@ -117,16 +139,16 @@ while (($# > 0)); do
         --list) list_only=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         --env)
-            (($# >= 2)) || die "--env requires an arm name (A0..A7)"
+            (($# >= 2)) || die "--env requires an arm name (A0..A8, B1..B6, C1)"
             print_env_arm=$2
             shift 2
             ;;
-        A0|A1|A2|A3|A4|A5|A6|A7) arms+=("$1"); shift ;;
-        *) die "unknown argument or arm: $1 (expected A0..A7 or --help)" ;;
+        A0|A1|A2|A3|A4|A5|A6|A7|A8|B1|B2|B3|B4|B5|B6|C1) arms+=("$1"); shift ;;
+        *) die "unknown argument or arm: $1 (expected A0..A8, B1..B6, C1, or --help)" ;;
     esac
 done
 if [[ "$list_only" == 1 ]]; then
-    sed -n '16,23p' "$0" | sed 's/^# \{0,2\}//'
+    sed -n '16,31p' "$0" | sed 's/^# \{0,2\}//'
     exit 0
 fi
 if ((${#arms[@]} == 0)); then
@@ -218,11 +240,17 @@ emit_arm_env() {
         "TF_DSV41_MHC_PF_FUSED=0"
         "TF_DSV41_MHC_PF_SPLIT=0"
         "TF_DSV41_PF_KEEP_WS=0"
+        "TF_DSV41_ROUTER_SK=0"
+        "TF_DSV41_X3LD_GU_SK=0"
+        "TF_DSV41_DENSE_NON_POW2_SK=0"
+        "TF_DSV41_DENSE_MIN_TILES=0"
+        "TF_DSV41_ATTN_PF_CUDA=0"
         "TF_DSV41_GRAPHS=1"
     )
+    local set_down_sk=0
     case "$arm" in
         A0) ;;
-        A1|A2|A3|A4|A6|A7)
+        A1|A2|A3|A4|A6|A7|A8|B1|B2|B3|B4|B5|B6|C1)
             raw+=(
                 "TF_DSV41_PF_DENSE_FP8=1"
                 "TF_DSV41_RG_TC=1"
@@ -264,42 +292,96 @@ emit_arm_env() {
             "TF_DSV41_LIN2_CLUSTER=1"
         )
     fi
-    if [[ "$arm" == A6 || "$arm" == A7 ]]; then
-        raw+=(
-            "TF_DSV41_ENGRAM_DEDUP=1"
-            "TF_DSV41_ENGRAM_CACHE=$ENGRAM_CACHE"
-            "TF_DSV41_BRANCHES=1"
-            "TF_TP_MAILBOX_MAX_KB=40960"
-            "TF_TP_MAILBOX_LL_KB=0"
-            "TF_TP_MAILBOX_CE_KB=1024"
-            "TF_DSV41_PF_OVERLAP=$ov"
-            "TF_DSV41_X3LD_EPI=0"
-            "TF_DSV41_LIN2_CLUSTER=1"
-            "TF_DSV41_L2PF=1"
-            "TF_DSV41_L2PF_MB=64"
-            "TF_DSV41_L2PF_PACE_GBPS=1200"
-            "TF_DSV41_L2PF_PACE_CTAS=12"
-            "TF_DSV41_ATTN_SPLIT_ROWS=8"
-            "TF_DSV41_ATTN_SPLIT_SWA_ROWS=8"
-            "TF_DSV41_ATTN_SPLIT_P2=1"
-            "TF_DSV41_ATTN_SWA_DIRECT=1"
-            "TF_DSV41_MHC_PROJ_DEFER=11"
-            "TF_DSV41_PF_TBO_GM_SMS=148"
-        )
-    fi
-    if [[ "$arm" == A7 ]]; then
-        local split=0
-        if ((WORLD == 2)); then
-            split=1
-        fi
-        raw+=(
-            "TF_DSV41_PF_OVERLAP=0"
-            "TF_DSV41_GM_FP8_V2=1"
-            "TF_DSV41_MHC_PF_FUSED=1"
-            "TF_DSV41_MHC_PF_SPLIT=$split"
-            "TF_DSV41_PF_KEEP_WS=$PF_KEEP_WS"
-        )
-    fi
+    case "$arm" in
+        A6|A7|A8|B1|B2|B3|B4|B5|B6|C1)
+            raw+=(
+                "TF_DSV41_ENGRAM_DEDUP=1"
+                "TF_DSV41_ENGRAM_CACHE=$ENGRAM_CACHE"
+                "TF_DSV41_BRANCHES=1"
+                "TF_TP_MAILBOX_MAX_KB=40960"
+                "TF_TP_MAILBOX_LL_KB=0"
+                "TF_TP_MAILBOX_CE_KB=1024"
+                "TF_DSV41_PF_OVERLAP=$ov"
+                "TF_DSV41_X3LD_EPI=0"
+                "TF_DSV41_LIN2_CLUSTER=1"
+                "TF_DSV41_L2PF=1"
+                "TF_DSV41_L2PF_MB=64"
+                "TF_DSV41_L2PF_PACE_GBPS=1200"
+                "TF_DSV41_L2PF_PACE_CTAS=12"
+                "TF_DSV41_ATTN_SPLIT_ROWS=8"
+                "TF_DSV41_ATTN_SPLIT_SWA_ROWS=8"
+                "TF_DSV41_ATTN_SPLIT_P2=1"
+                "TF_DSV41_ATTN_SWA_DIRECT=1"
+                "TF_DSV41_MHC_PROJ_DEFER=11"
+                "TF_DSV41_PF_TBO_GM_SMS=148"
+            )
+            ;;
+    esac
+    case "$arm" in
+        A7|A8|B1|B2|B3|B4|B5|B6|C1)
+            local split=0
+            if ((WORLD == 2)); then
+                split=1
+            fi
+            raw+=(
+                "TF_DSV41_PF_OVERLAP=0"
+                "TF_DSV41_GM_FP8_V2=1"
+                "TF_DSV41_MHC_PF_FUSED=1"
+                "TF_DSV41_MHC_PF_SPLIT=$split"
+                "TF_DSV41_PF_KEEP_WS=$PF_KEEP_WS"
+            )
+            ;;
+    esac
+    case "$arm" in
+        A8)
+            raw+=("TF_DSV41_ROUTER_SK=1")
+            ;;
+        B1)
+            raw+=("TF_DSV41_LIN2_CLUSTER=0")
+            ;;
+        B2)
+            raw+=(
+                "TF_DSV41_LIN2_CLUSTER=0"
+                "TF_DSV41_X3LD_GU_SK=$X3LD_GU_SK"
+            )
+            ;;
+        B3)
+            raw+=(
+                "TF_DSV41_LIN2_CLUSTER=0"
+                "TF_DSV41_X3LD_DOWN_SK=$X3LD_DOWN_SK"
+            )
+            set_down_sk=1
+            ;;
+        B4)
+            raw+=(
+                "TF_DSV41_LIN2_CLUSTER=0"
+                "TF_DSV41_DENSE_NON_POW2_SK=$DENSE_NON_POW2_SK"
+                "TF_DSV41_DENSE_MIN_TILES=$DENSE_MIN_TILES"
+            )
+            ;;
+        B5)
+            raw+=(
+                "TF_DSV41_LIN2_CLUSTER=1"
+                "TF_DSV41_DENSE_NON_POW2_SK=$B5_NON_POW2_SK"
+            )
+            ;;
+        B6)
+            raw+=(
+                "TF_DSV41_LIN2_CLUSTER=1"
+                "TF_DSV41_ROUTER_SK=$ROUTER_SK"
+                "TF_DSV41_X3LD_GU_SK=$X3LD_GU_SK"
+                "TF_DSV41_DENSE_NON_POW2_SK=$DENSE_NON_POW2_SK"
+                "TF_DSV41_DENSE_MIN_TILES=$DENSE_MIN_TILES"
+            )
+            if [[ -n "$B6_DOWN_SK" ]]; then
+                raw+=("TF_DSV41_X3LD_DOWN_SK=$B6_DOWN_SK")
+                set_down_sk=1
+            fi
+            ;;
+        C1)
+            raw+=("TF_DSV41_ATTN_PF_CUDA=1")
+            ;;
+    esac
     local -a keys=()
     local -A vals=()
     local entry k v
@@ -315,6 +397,9 @@ emit_arm_env() {
         printf '%s=%s\n' "$k" "${vals[$k]}"
     done
     printf 'unset TF_DSV41_PF_DENSE_TABLE\n'
+    if [[ "$set_down_sk" != 1 ]]; then
+        printf 'unset TF_DSV41_X3LD_DOWN_SK\n'
+    fi
     if [[ "$KEEP_SESSION_DISK" != 1 ]]; then
         printf 'unset TF_DSV41_SESSION_DISK\n'
     fi
@@ -382,7 +467,7 @@ if [[ "$RUNNER" == external && ${#arms[@]} -gt 1 ]]; then
     die "RUNNER=external runs one arm at a time (pass a single arm, e.g. RUNNER=external bench/rtx-matrix.sh A0)"
 fi
 if ((WORLD != 2)); then
-    echo "rtx-matrix: note: WORLD=$WORLD != 2, so TF_DSV41_PF_OVERLAP is forced to 0 on A3/A4/A6 (and MHC_PF_SPLIT on A7)" >&2
+    echo "rtx-matrix: note: WORLD=$WORLD != 2, so TF_DSV41_PF_OVERLAP is forced to 0 on A3/A4/A6 (and MHC_PF_SPLIT on A7/A8/B1..B6/C1)" >&2
 fi
 
 mkdir -p "$OUT_DIR"

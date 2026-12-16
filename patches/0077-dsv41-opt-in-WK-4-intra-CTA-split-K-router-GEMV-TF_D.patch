@@ -1,0 +1,422 @@
+From 1a1e473fb526d0470d746859223b27ea25eb14ad Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 23:37:57 +0700
+Subject: [PATCH 77/82] dsv41: opt-in WK=4 intra-CTA split-K router GEMV
+ (TF_DSV41_ROUTER_SK)
+
+Add an opt-in, default-off WK=4 intra-CTA split-K router GEMV for R <= 64 behind TF_DSV41_ROUTER_SK=1. Splitting the 20-vector (5,120-bf16) K loop into 4 contiguous 5-vector (1,280-bf16) warps keeps reduction deterministic (fixed warp order w=0..3) while doubling active warps per CTA (64 -> 128) and launching E * ceil(R/RT) CTAs (384 for R <= 16, 1,536 for R = 64) across 188-SM sm_120 without shared-memory cp.async staging.
+
+- router_gemv_splitk.cuh / router_gemv.cu: add splitk_kernel<RT> (RT in {1,2,4,8,9,10,12,16}, WK=4, JW=5, CH=4, __launch_bounds__(128), 16..256 B static smem). Prefetches 5 uint4 gate vectors via ldg_stream (L1::no_allocate), loads x via ldg_keep in 4-row chunks, reduces per warp via shfl_xor, and sums red[0..3] on warp 0 into a.lg.
+- router_gemv_ops.zig / kernels_shapes.zig / kernels_ops.zig / kernels.zig: optionally resolve SplitKSet, read TF_DSV41_ROUTER_SK once in Kernels.load (default false; fail fast with RouterSplitKNotLoaded when requested without rg_sk/rg_sel), and dispatch splitk_kernel when router_sk && R <= 64 && (select == 0 || rg_sel != null) && rt != tc_rows. Add fake-driver dispatch and 4-way split-K accuracy unit tests.
+- catalog_geometry.zig / dsv41_pending_2.zig / environment_dsv41_rules.zig / env_validate_test.zig / docs/environment*.md: register the 8 splitk_kernel symbols (128 threads, pending compiled usage) and document/validate TF_DSV41_ROUTER_SK (flag count 112 -> 113).
+---
+ docs/environment-names.md                     |  1 +
+ docs/environment.md                           |  1 +
+ zig/kernels/cuda/deepseek_v41/router_gemv.cu  | 10 ++
+ .../cuda/deepseek_v41/router_gemv_splitk.cuh  | 71 +++++++++++++++
+ zig/src/core/contract/dsv41_pending_2.zig     |  8 ++
+ .../deepseek_v41/catalog_geometry.zig         |  1 +
+ .../deepseek_v41/env_validate_test.zig        |  2 +-
+ zig/src/families/deepseek_v41/kernels.zig     |  6 +-
+ zig/src/families/deepseek_v41/kernels_ops.zig |  3 +
+ .../families/deepseek_v41/kernels_shapes.zig  | 13 +++
+ .../families/deepseek_v41/router_gemv_ops.zig | 91 +++++++++++++++++++
+ zig/src/platform/environment_dsv41_rules.zig  |  1 +
+ 12 files changed, 206 insertions(+), 2 deletions(-)
+ create mode 100644 zig/kernels/cuda/deepseek_v41/router_gemv_splitk.cuh
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 92daef25ad..1e685326b7 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -569,6 +569,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_ROUND_GRAPH_HEAD` | tool, test | other |
+ | `TF_DSV41_ROUND_PROF` | tool, test | logs |
+ | `TF_DSV41_ROUTER_GROUP_ROT` | tool, test | other |
++| `TF_DSV41_ROUTER_SK` | tool, test | other |
+ | `TF_DSV41_ROWS_CAP` | tool, test | other |
+ | `TF_DSV41_SAMPLED_CAL` | tool, test | other |
+ | `TF_DSV41_SAMPLING` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 8500706db8..014dc6ae9a 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -678,6 +678,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_TBO` | 0 or 1 |
+ | `TF_DSV41_INDEX_BOUND` | 0 or 1 |
+ | `TF_DSV41_RG_TC` | 0 or 1 |
++| `TF_DSV41_ROUTER_SK` | 0 or 1 (1 enables opt-in WK=4 intra-CTA split-K router GEMV for R <= 64; reorders K reduction; default 0) |
+ | `TF_DSV41_X3LD_DOWN_SK` | a whole K-split count from 1 to 32 (unset: auto; non-fused x3ld down only) |
+ | `TF_DSV41_X3LD_EPI` | 0 or 1 |
+ | `TF_DSV41_PF_DENSE` | off or 0 or no or false or fused (case-insensitive) |
+diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv.cu b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+index dd6a6cc1c0..6b8bfedc26 100644
+--- a/zig/kernels/cuda/deepseek_v41/router_gemv.cu
++++ b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+@@ -361,6 +361,7 @@ __global__ void __launch_bounds__(NW * 32) gemv_kernel(const Args a) {
+ #include "router_narrow.cuh"
+ #include "router_tc.cuh"
+ #include "router_gemv_select.cuh"
++#include "router_gemv_splitk.cuh"
+ 
+ template <int RT, int NW>
+ cudaError_t launch_narrow(const Args& a, cudaStream_t stream) {
+@@ -535,3 +536,12 @@ template __global__ void dsv41_rg::select_group_kernel<2>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::select_group_kernel<4>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::select_group_kernel<8>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::select_group_kernel<16>(const dsv41_rg::Args);
++// Opt-in WK=4 intra-CTA split-K GEMV kernels (TF_DSV41_ROUTER_SK; deterministic 4-way K reduction).
++template __global__ void dsv41_rg::splitk_kernel<1>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::splitk_kernel<2>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::splitk_kernel<4>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::splitk_kernel<8>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::splitk_kernel<9>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::splitk_kernel<10>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::splitk_kernel<12>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::splitk_kernel<16>(const dsv41_rg::Args);
+diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv_splitk.cuh b/zig/kernels/cuda/deepseek_v41/router_gemv_splitk.cuh
+new file mode 100644
+index 0000000000..b8ab9c7d65
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/router_gemv_splitk.cuh
+@@ -0,0 +1,71 @@
++// Opt-in WK=4 intra-CTA split-K router GEMV (TF_DSV41_ROUTER_SK), inside namespace dsv41_rg.
++#pragma once
++
++// Four warps (128 threads) per (expert, RT-row tile); each warp sums 5 contiguous 256-bf16 K chunks, reduced in order.
++template <int RT>
++__global__ void __launch_bounds__(128) splitk_kernel(const Args a) {
++    constexpr int WK = 4;
++    constexpr int JW = NV / WK;
++    constexpr int CH = 4;
++    static_assert(NV % WK == 0 && RT >= 1 && RT <= 16, "whole split-K chunks and RT <= 16");
++    __shared__ float red[WK][RT];
++
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
++    const int e = blockIdx.x;
++    const int r0 = blockIdx.y * RT;
++    const int nr = min(RT, a.R - r0);
++    if (e >= a.E || nr <= 0) return;
++
++    const int j0 = warp * JW;
++    const uint16_t* wrow = a.w + (size_t)e * D + (size_t)lane * 8;
++    uint4 wr[JW];
++#pragma unroll
++    for (int s = 0; s < JW; ++s) wr[s] = ldg_stream(wrow + (size_t)(j0 + s) * 256);
++
++    float acc[RT];
++#pragma unroll
++    for (int r = 0; r < RT; ++r) acc[r] = 0.0f;
++
++#pragma unroll
++    for (int s = 0; s < JW; ++s) {
++        float wf[8];
++        widen8(wr[s], wf);
++        const size_t xoff = (size_t)((j0 + s) * 32 + lane) * 8;
++#pragma unroll
++        for (int rb = 0; rb < RT; rb += CH) {
++            uint4 xc[CH];
++#pragma unroll
++            for (int q = 0; q < CH; ++q) {
++                const int r = rb + q;
++                xc[q] = (r < RT && r < nr)
++                    ? ldg_keep(a.x + (size_t)(r0 + r) * a.xs + xoff)
++                    : make_uint4(0u, 0u, 0u, 0u);
++            }
++#pragma unroll
++            for (int q = 0; q < CH; ++q) {
++                if (rb + q < RT) {
++                    const int idx = rb + q < RT ? rb + q : 0;
++                    float xf[8];
++                    widen8(xc[q], xf);
++#pragma unroll
++                    for (int i = 0; i < 8; ++i) acc[idx] = __fmaf_rn(xf[i], wf[i], acc[idx]);
++                }
++            }
++        }
++    }
++
++#pragma unroll
++    for (int r = 0; r < RT; ++r) {
++        float v = acc[r];
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
++        if (lane == r && r < nr) red[warp][r] = v;
++    }
++    __syncthreads();
++    if (warp == 0 && lane < nr) {
++        float sum = red[0][lane];
++#pragma unroll
++        for (int w = 1; w < WK; ++w) sum = __fadd_rn(sum, red[w][lane]);
++        a.lg[(size_t)(r0 + lane) * a.E + e] = sum;
++    }
++}
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index 572c2d2bba..a98183113e 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -211,6 +211,14 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg19select_group_kernelILi8EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg19select_group_kernelILi8EEEvNS_4ArgsE", .threads = 512, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg19select_group_kernelILi16EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg19select_group_kernelILi16EEEvNS_4ArgsE", .threads = 512, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg17select_row_kernelENS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg17select_row_kernelENS_4ArgsE", .threads = 512, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13splitk_kernelILi1EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13splitk_kernelILi1EEEvNS_4ArgsE", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13splitk_kernelILi2EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13splitk_kernelILi2EEEvNS_4ArgsE", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13splitk_kernelILi4EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13splitk_kernelILi4EEEvNS_4ArgsE", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13splitk_kernelILi8EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13splitk_kernelILi8EEEvNS_4ArgsE", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13splitk_kernelILi9EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13splitk_kernelILi9EEEvNS_4ArgsE", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13splitk_kernelILi10EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13splitk_kernelILi10EEEvNS_4ArgsE", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13splitk_kernelILi12EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13splitk_kernelILi12EEEvNS_4ArgsE", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13splitk_kernelILi16EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13splitk_kernelILi16EEEvNS_4ArgsE", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k8 _ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi3EEEEEvNS_4ArgsE", .image = "dsv41_pfdense_k8", .symbol = "_ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi3EEEEEvNS_4ArgsE", .threads = 256, .dynamic = 47104, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 126, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k8 _ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi4EEEEEvNS_4ArgsE", .image = "dsv41_pfdense_k8", .symbol = "_ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi4EEEEEvNS_4ArgsE", .threads = 256, .dynamic = 57344, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 130, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k8 _ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi3EEEEEvNS_4ArgsE", .image = "dsv41_pfdense_k8", .symbol = "_ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi3EEEEEvNS_4ArgsE", .threads = 256, .dynamic = 47104, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 002a1c5665..9e788854bb 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -34,6 +34,7 @@ pub fn operators(f: dk.ops.Functions) void {
+         for (s.group) |fun| note(fun, o.rg.select_threads, 0, 1);
+         note(s.row, o.rg.select_threads, 0, 1);
+     }
++    if (f.rg_sk) |s| for (s.kernels) |fun| note(fun, o.rg.sk_threads, 0, 1);
+     for (f.pfd, 0..) |width, ki| for (width) |row| for (row, 0..) |fun, i| if (fun) |value| {
+         note(value, o.pfd.threads(i), o.pfd.smem(i, o.pfd.k2s[ki]), 1);
+     };
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 8e9af8cfaa..238b90d1c9 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 112, 60, 34, 55 }, counts);
++    try t.expectEqual([4]usize{ 113, 60, 34, 55 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 3ec7914246..ae7351671a 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -104,6 +104,8 @@ pub const Kernels = struct {
+     attn_swa_direct: bool = false,
+     /// TF_DSV41_GM_FP8, resolved only when set (an older image still loads)
+     gm_fp8: ?gm_fp8.Set = null,
++    /// TF_DSV41_ROUTER_SK, read once here: opt-in WK=4 intra-CTA split-K router GEMV for R <= 64 (reorders K FMA)
++    router_sk: bool = false,
+ 
+     /// Loads every module and resolves every instance the launches can use.
+     pub fn load(ctx: *const cuda.Context) !Kernels {
+@@ -138,6 +140,8 @@ pub const Kernels = struct {
+             lm.cluster = try dense.lin2Cluster(env("TF_DSV41_LIN2_CLUSTER"));
+             break :blk lm;
+         });
++        k.router_sk = try @import("sys").environment.value(bool, "TF_DSV41_ROUTER_SK", env("TF_DSV41_ROUTER_SK"), false);
++        if (k.router_sk and (k.ops.rg_sk == null or k.ops.rg_sel == null)) return error.RouterSplitKNotLoaded;
+         // TF_DSV41_ROT_FOLD: each bit's instances resolved only when set (an older image still loads)
+         const fold = try dense.rotFoldMask(env("TF_DSV41_ROT_FOLD"));
+         if (fold & 1 != 0) k.dense.rot = try dense.Rot.resolve(k.mods[6]); // bit 0: dense3's rotated-output linears
+@@ -205,7 +209,7 @@ pub const Kernels = struct {
+ 
+     /// Attention, top-k, mHC, router, pfdense, Engram gate and L2 launches on one stream.
+     pub fn others(k: *const Kernels, s: cuda.Stream) ops.Ops {
+-        return .{ .f = &k.ops, .s = s, .sms = k.sms };
++        return .{ .f = &k.ops, .s = s, .sms = k.sms, .router_sk = k.router_sk };
+     }
+ 
+     pub fn kvStore(k: *const Kernels, s: cuda.Stream) kv_glue.Ops {
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 6149ee5e68..69b37aab8b 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -38,6 +38,7 @@ pub const Functions = struct {
+     gemv: [rg.rts.len][rg.wide.len]cuda.Function,
+     rg_tc: @import("kernels_rg_tc.zig").Set, // TF_DSV41_RG_TC: router_tc.cuh's route and ix_wp
+     rg_sel: ?@import("router_gemv_ops.zig").SelectSet = null, // parallel select/group kernels (router_gemv_select.cuh)
++    rg_sk: ?@import("router_gemv_ops.zig").SplitKSet = null, // TF_DSV41_ROUTER_SK: WK=4 split-K GEMV (router_gemv_splitk.cuh)
+     narrow: [rg.rts.len][rg.narrow.len]cuda.Function,
+     narrow_extra: [rg.narrow_extra_rts.len]cuda.Function,
+     pfd: [pfd.k2s.len][2][pfd.cfgs.len]?cuda.Function, // [k2][lanes][cfg]; K2 16 has no lanes kernels
+@@ -111,6 +112,7 @@ pub const Functions = struct {
+         }
+         inline for (rg.narrow_extra_rts, 0..) |rt, i| f.narrow_extra[i] = try m_rg.function(rg.narrowSymbol(rt, 2));
+         f.rg_sel = @import("router_gemv_ops.zig").SelectSet.resolve(m_rg) catch null;
++        f.rg_sk = @import("router_gemv_ops.zig").SplitKSet.resolve(m_rg) catch null;
+         inline for (pfd.k2s, 0..) |k2, ki| inline for (.{ false, true }, 0..) |lanes, li| {
+             inline for (0..pfd.cfgs.len) |c| {
+                 if (lanes and k2 == 16) {
+@@ -304,6 +306,7 @@ pub const Ops = struct {
+     f: *const Functions,
+     s: cuda.Stream,
+     sms: usize = 48,
++    router_sk: bool = false,
+ 
+     pub fn go(o: Ops, f: cuda.Function, grid: [3]usize, block: usize, shared: u32, cluster: ?cuda.Dim3, a: *cuda.Args) !void {
+         try cuda.launch.launch(f, .{ .grid = .{ .x = dim(grid[0]), .y = dim(grid[1]), .z = dim(grid[2]) }, .block = .{ .x = dim(block) }, .shared = shared, .cluster = cluster }, o.s, a);
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index 63935c5848..6a5381459b 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -338,6 +338,9 @@ pub const rg = struct {
+     pub const select_wprs = [_]u32{ 1, 2, 4, 8, 16 };
+     pub const select_threads: u32 = 512;
+     pub const select_row_symbol: [:0]const u8 = "_ZN8dsv41_rg17select_row_kernelENS_4ArgsE";
++    pub const sk_rts = [_]u32{ 1, 2, 4, 8, 9, 10, 12, 16 };
++    pub const sk_threads: u32 = 128;
++    pub const sk_max_rows: usize = 64;
+ 
+     pub fn extraIdx(rt: u32) ?usize {
+         return std.mem.indexOfScalar(u32, &narrow_extra_rts, rt);
+@@ -410,6 +413,16 @@ pub const rg = struct {
+         return std.fmt.comptimePrint("_ZN8dsv41_rg19select_group_kernelILi{d}EEEvNS_4ArgsE", .{wpr});
+     }
+ 
++    pub fn skSymbol(comptime rt: u32) [:0]const u8 {
++        return std.fmt.comptimePrint("_ZN8dsv41_rg13splitk_kernelILi{d}EEEvNS_4ArgsE", .{rt});
++    }
++
++    /// Index into `sk_rts` matching the smallest specialized row tile covering `R` (16 for R >= 13).
++    pub fn skIdx(R: usize) usize {
++        for (sk_rts, 0..) |rt, i| if (R <= rt) return i;
++        return sk_rts.len - 1;
++    }
++
+     /// dsv41_rg_route_cuda's checks (row stride / alignment of x and the buffer sizes are the caller's).
+     pub fn check(a: Args, rt: u32, nw: u32, ew: u32, lg_len: usize, cnt_len: usize) Error!void {
+         const E: usize = @intCast(a.E);
+diff --git a/zig/src/families/deepseek_v41/router_gemv_ops.zig b/zig/src/families/deepseek_v41/router_gemv_ops.zig
+index 20b95c0faf..ba9d3faf90 100644
+--- a/zig/src/families/deepseek_v41/router_gemv_ops.zig
++++ b/zig/src/families/deepseek_v41/router_gemv_ops.zig
+@@ -17,6 +17,16 @@ pub const SelectSet = struct {
+     }
+ };
+ 
++pub const SplitKSet = struct {
++    kernels: [rg.sk_rts.len]cuda.Function,
++
++    pub fn resolve(m: cuda.Module) !SplitKSet {
++        var s: SplitKSet = undefined;
++        inline for (rg.sk_rts, 0..) |rt, i| s.kernels[i] = try m.function(rg.skSymbol(rt));
++        return s;
++    }
++};
++
+ /// Index into `rg.select_wprs` (`{1, 2, 4, 8, 16}`) assigning 16 / ceil_pow2(R) warps per row for R <= 16.
+ pub fn selectWprIdx(R: usize) usize {
+     if (R <= 1) return 4;
+@@ -68,6 +78,12 @@ pub fn route(o: Ops, a: rg.Args, rt: u32, nw: u32, ew: u32, lg_len: usize, cnt_l
+     if (sel != null) ga.select = 0;
+     if (rt == rg.tc_rows) {
+         try @import("kernels_rg_tc.zig").route(o, ga);
++    } else if (o.router_sk and R <= rg.sk_max_rows and (a.select == 0 or sel != null) and o.f.rg_sk != null) {
++        const si = rg.skIdx(R);
++        const srt = rg.sk_rts[si];
++        var args: cuda.Args = .{};
++        args.add(ga);
++        try o.go(o.f.rg_sk.?.kernels[si], .{ E, (R + srt - 1) / srt, 1 }, rg.sk_threads, 0, null, &args);
+     } else {
+         const cfg = planGemv(E, R, rt, nw, ew, o.sms, a.select == 0 or sel != null);
+         var args: cuda.Args = .{};
+@@ -160,6 +176,7 @@ test "router_gemv_ops: route dispatches GEMV + parallel select and falls back cl
+         .group = .{ mk(&d, 600), mk(&d, 601), mk(&d, 602), mk(&d, 603), mk(&d, 604) },
+         .row = mk(&d, 610),
+     };
++    fns.rg_sk = .{ .kernels = .{ mk(&d, 700), mk(&d, 701), mk(&d, 702), mk(&d, 703), mk(&d, 704), mk(&d, 705), mk(&d, 706), mk(&d, 707) } };
+     const stream: cuda.Stream = .{ .d = &d, .handle = null };
+     const o188: Ops = .{ .f = &fns, .s = stream, .sms = 188 };
+     const o48: Ops = .{ .f = &fns, .s = stream, .sms = 48 };
+@@ -215,6 +232,80 @@ test "router_gemv_ops: route dispatches GEMV + parallel select and falls back cl
+     Mock.n = 0;
+     try route(o188, .{ .R = 0, .E = 384, .K = 6, .slots = 7, .select = 1 }, 1, 2, 0, 0, 0);
+     try t.expectEqual(@as(usize, 0), Mock.n);
++
++    fns.rg_sel = .{
++        .group = .{ mk(&d, 600), mk(&d, 601), mk(&d, 602), mk(&d, 603), mk(&d, 604) },
++        .row = mk(&d, 610),
++    };
++    const osk: Ops = .{ .f = &fns, .s = stream, .sms = 188, .router_sk = true };
++    Mock.n = 0;
++    try route(osk, .{ .R = 10, .E = 384, .K = 6, .slots = 7, .select = 1, .group = 1, .GE = 385 }, 10, 2, 0, 10 * 384, 1);
++    try t.expectEqual(@as(usize, 2), Mock.n);
++    try t.expectEqual(@as(usize, 705), Mock.recs[0].tag);
++    try t.expectEqual(@as(u32, 384), Mock.recs[0].gx);
++    try t.expectEqual(@as(u32, 1), Mock.recs[0].gy);
++    try t.expectEqual(@as(u32, 128), Mock.recs[0].bx);
++    try t.expectEqual(@as(usize, 600), Mock.recs[1].tag);
++
++    Mock.n = 0;
++    try route(osk, .{ .R = 64, .E = 384, .K = 6, .slots = 7, .select = 1 }, 16, 8, 2, 64 * 384, 4);
++    try t.expectEqual(@as(usize, 2), Mock.n);
++    try t.expectEqual(@as(usize, 707), Mock.recs[0].tag);
++    try t.expectEqual(@as(u32, 384), Mock.recs[0].gx);
++    try t.expectEqual(@as(u32, 4), Mock.recs[0].gy);
++    try t.expectEqual(@as(usize, 610), Mock.recs[1].tag);
++
++    Mock.n = 0;
++    try route(osk, .{ .R = 65, .E = 384, .K = 6, .slots = 7, .select = 1 }, 16, 8, 2, 65 * 384, 5);
++    try t.expectEqual(@as(usize, 2), Mock.n);
++    try t.expectEqual(@as(u32, 96), Mock.recs[0].gx);
++    try t.expectEqual(@as(u32, 5), Mock.recs[0].gy);
++
++    Mock.n = 0;
++    try route(osk, .{ .R = 64, .E = 384, .K = 6, .slots = 7, .select = 1 }, rg.tc_rows, 0, 0, 64 * 384, 1);
++    try t.expectEqual(@as(usize, 500), Mock.recs[0].tag);
++}
++
++test "router_gemv_ops: skIdx and 4-way split-K reduction stay accurate and deterministic" {
++    const t = std.testing;
++    try t.expectEqual(@as(u32, 1), rg.sk_rts[rg.skIdx(1)]);
++    try t.expectEqual(@as(u32, 2), rg.sk_rts[rg.skIdx(2)]);
++    try t.expectEqual(@as(u32, 4), rg.sk_rts[rg.skIdx(3)]);
++    try t.expectEqual(@as(u32, 8), rg.sk_rts[rg.skIdx(5)]);
++    try t.expectEqual(@as(u32, 9), rg.sk_rts[rg.skIdx(9)]);
++    try t.expectEqual(@as(u32, 10), rg.sk_rts[rg.skIdx(10)]);
++    try t.expectEqual(@as(u32, 12), rg.sk_rts[rg.skIdx(11)]);
++    try t.expectEqual(@as(u32, 16), rg.sk_rts[rg.skIdx(13)]);
++    try t.expectEqual(@as(u32, 16), rg.sk_rts[rg.skIdx(64)]);
++    var prng = std.Random.DefaultPrng.init(0x5eed_5c17);
++    const rnd = prng.random();
++    var x: [rg.D]f32 = undefined;
++    var w: [rg.D]f32 = undefined;
++    for (0..rg.D) |k| {
++        x[k] = @bitCast(@as(u32, @bitCast(rnd.float(f32) * 2 - 1)) & 0xffff0000);
++        w[k] = @bitCast(@as(u32, @bitCast((rnd.float(f32) * 2 - 1) * 0.02)) & 0xffff0000);
++    }
++    var ref_lanes: [32]f32 = @splat(0);
++    var sk_red: [4][32]f32 = @splat(@splat(0));
++    for (0..20) |j| {
++        const warp = j / 5;
++        for (0..32) |lane| {
++            for (0..8) |i| {
++                const k = (j * 32 + lane) * 8 + i;
++                ref_lanes[lane] = @mulAdd(f32, x[k], w[k], ref_lanes[lane]);
++                sk_red[warp][lane] = @mulAdd(f32, x[k], w[k], sk_red[warp][lane]);
++            }
++        }
++    }
++    var ref_sum: f64 = 0;
++    for (ref_lanes) |v| ref_sum += v;
++    var sk_sum: f32 = 0;
++    for (0..4) |warp| {
++        var ws: f32 = 0;
++        for (sk_red[warp]) |v| ws += v;
++        sk_sum += ws;
++    }
++    try t.expect(@abs(@as(f64, sk_sum) - ref_sum) < 1e-5);
+ }
+ 
+ test "router_gemv_ops: two-level top-K matches flat single-warp total order including ties and NaN" {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index d9d6dd5dd2..d6680d948d 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -69,6 +69,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_KV_SKIP_CLEAN_SYNC", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FLOAT_LINEAR", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ROUTER_GROUP_ROT", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ROUTER_SK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SCHEMA_PROMPT", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_TOKEN_CACHE", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_TOOL_GRAMMAR", .scope = .dsv41, .kind = .flag, .trim = " ", .alias_of = "TENSORFOLD_TOOL_GRAMMAR", .forms = "0 or 1 (ignored while TENSORFOLD_TOOL_GRAMMAR is set)" },

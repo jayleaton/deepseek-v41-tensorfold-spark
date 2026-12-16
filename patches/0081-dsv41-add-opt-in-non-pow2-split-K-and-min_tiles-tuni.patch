@@ -1,0 +1,469 @@
+From c7aeaac80758cf2288aac3285b26e0024f957065 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 23:53:08 +0700
+Subject: [PATCH 81/82] dsv41: add opt-in non-pow2 split-K and min_tiles tuning
+ for dense3
+
+Extract dense.plan / dense.planFor into exl3_block_dense_plan.zig and add PlanOpts plus planWith(k, n, sm_count, opts), gated behind two default-OFF env flags:
+- TF_DSV41_DENSE_NON_POW2_SK (0/1, default 0): allows non-power-of-two SK in 1..64 when sm_count > 48 (picking the smallest valid SK with nb * SK >= blocks, else the largest valid SK <= 64).
+- TF_DSV41_DENSE_MIN_TILES (0..64, 0/unset = default 8): overrides the minimum k-tiles/warp threshold when sm_count > 48.
+
+When sm_count <= 48, planWith ignores both overrides verbatim. keep_even remains enforced so dense3's 2-step load groups stay valid (e.g. wq_a + wkv at 188 SMs moves from SK=8 / 112 CTAs to SK=10 / 140 CTAs at min_tiles=8 and SK=20 / 280 CTAs at min_tiles=4, while SK=16 stays excluded due to odd per_warp=5).
+
+Restrict exl3_block_lin2.clusterSplits to portable power-of-two cluster sizes (2, 4, or 8) so combining TF_DSV41_LIN2_CLUSTER=1 with non-power-of-two or SK > 8 splits cleanly falls back to global-Z reduction (already sized for s.sk * m * s.n floats in dense.layout).
+
+Move dense3Eligible / dense3EligibleFor to block_fused.zig alongside dense3EligibleWith and densePlanEnv to keep block.zig under the 600-line ceiling, thread Options.dense_plan through block.upstream, block_fused.fusedRot, dspark_emit.mainProj, and block_prefill_moe, register/document both flags, update env_validate_test.zig ({113, 61, 34, 55} -> {114, 62, 34, 55}), and add unit/emitter tests.
+---
+ docs/environment-names.md                     |  2 +
+ docs/environment.md                           |  2 +
+ zig/src/cuda/exl3_block_dense.zig             | 50 ++++++----------
+ zig/src/cuda/exl3_block_dense_plan.zig        | 60 +++++++++++++++++++
+ zig/src/cuda/exl3_block_lin2.zig              |  4 +-
+ zig/src/families/deepseek_v41/block.zig       | 20 +++----
+ zig/src/families/deepseek_v41/block_fused.zig | 28 ++++++++-
+ .../deepseek_v41/block_prefill_moe.zig        |  2 +-
+ zig/src/families/deepseek_v41/dspark_emit.zig |  4 +-
+ .../deepseek_v41/env_validate_test.zig        |  6 +-
+ .../deepseek_v41/serve_knobs_apply.zig        |  1 +
+ .../families/deepseek_v41/sm_plan_test.zig    | 60 +++++++++++++++++++
+ zig/src/platform/environment_dsv41_rules.zig  |  2 +
+ 13 files changed, 188 insertions(+), 53 deletions(-)
+ create mode 100644 zig/src/cuda/exl3_block_dense_plan.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 3cd4bb47f0..09eed22aa6 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -394,6 +394,8 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_DECODE_TP_PREFILL` | tool | other |
+ | `TF_DSV41_DECODE_TP_PROF_ROWS` | tool, test | other |
+ | `TF_DSV41_DECODE_TP_TOPP` | tool | other |
++| `TF_DSV41_DENSE_MIN_TILES` | tool, test | other |
++| `TF_DSV41_DENSE_NON_POW2_SK` | tool, test | other |
+ | `TF_DSV41_DEPTH` | tool, test | other |
+ | `TF_DSV41_DEPTH_FAIR` | tool, test | other |
+ | `TF_DSV41_DEPTH_HOST_MS` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 63e3ce715a..13847c6d73 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -682,6 +682,8 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_X3LD_DOWN_SK` | a whole K-split count from 1 to 32 (unset: auto; non-fused x3ld down only) |
+ | `TF_DSV41_X3LD_EPI` | 0 or 1 |
+ | `TF_DSV41_X3LD_GU_SK` | a whole K-split count from 0 to 32 (0 or unset: default 4; non-fused x3ld gate/up only) |
++| `TF_DSV41_DENSE_NON_POW2_SK` | 0 or 1 (1 allows non-power-of-two dense split-K when sms > 48; default 0) |
++| `TF_DSV41_DENSE_MIN_TILES` | a whole count 0..64 (0 or unset: default 8; applied when sms > 48) |
+ | `TF_DSV41_PF_DENSE` | off or 0 or no or false or fused (case-insensitive) |
+ | `TF_DSV41_PF_DENSE_FP8` | 0 or 1 |
+ | `TF_DSV41_GM_FP8` | 0 or 1 |
+diff --git a/zig/src/cuda/exl3_block_dense.zig b/zig/src/cuda/exl3_block_dense.zig
+index 902c294fbd..96dc084a90 100644
+--- a/zig/src/cuda/exl3_block_dense.zig
++++ b/zig/src/cuda/exl3_block_dense.zig
+@@ -3,6 +3,7 @@
+ const std = @import("std");
+ const cuda = @import("root.zig");
+ const lin2 = @import("exl3_block_lin2.zig");
++const plan_mod = @import("exl3_block_dense_plan.zig");
+ const rot = @import("exl3_block_rot.zig");
+ 
+ pub const DType = enum(c_int) { f16 = 0, bf16 = 1, f32 = 2 };
+@@ -16,37 +17,10 @@ pub fn dtypeSize(t: DType) usize {
+ 
+ // -- Plans and tables (pure: host tests cover them) -------------------------------------------------------------
+ 
+-/// linear.plan: (K splits, warps a program) for a K x N layer, the shape's alone (every row count one reduction).
+-pub fn plan(k: usize, n: usize) [2]usize {
+-    return planFor(k, n, 48);
+-}
+-
+-/// linear.plan scaled to `sm_count` (`sm_count <= 48` matches the 48-SM / 192-block baseline verbatim).
+-pub fn planFor(k: usize, n: usize, sm_count: usize) [2]usize {
+-    const blocks: usize = if (sm_count <= 48) 192 else @max(@as(usize, 192), sm_count *| 4);
+-    const wide_nb: usize = if (sm_count <= 48) 64 else blocks;
+-    const min_tiles = 8;
+-    const kt = k / 16;
+-    const nb = n / 128;
+-    var sk: usize = 1;
+-    var wk: usize = if (nb >= wide_nb) 8 else 4;
+-    if (nb < wide_nb) {
+-        while (nb * sk < blocks and sk < 64) sk *= 2;
+-    }
+-    // Keep per-warp k-tiles even whenever the 48-SM plan did so dense3's 2-step load groups stay valid.
+-    const keep_even = if (sm_count <= 48) false else blk: {
+-        const b = plan(k, n);
+-        break :blk kt % (b[0] * b[1]) == 0 and (kt / (b[0] * b[1])) % 2 == 0;
+-    };
+-    while ((wk > 4 or sk > 1) and (kt % (sk * wk) != 0 or kt / (sk * wk) < min_tiles or (keep_even and (kt / (sk * wk)) % 2 != 0))) {
+-        if (wk > 4) {
+-            wk = 4;
+-        } else if (sk > 1) {
+-            sk /= 2;
+-        } else break;
+-    }
+-    return .{ sk, wk };
+-}
++pub const PlanOpts = plan_mod.PlanOpts;
++pub const plan = plan_mod.plan;
++pub const planFor = plan_mod.planFor;
++pub const planWith = plan_mod.planWith;
+ 
+ /// Words between k tiles and between 128-column blocks of a matrix in the "strips" layout (both dense layouts).
+ pub fn strides(k: usize, k2: u32) [2]i64 {
+@@ -594,6 +568,16 @@ test "TF_DSV41_LIN2_CLUSTER: the reader, and the launches the cluster variant ta
+     tab.s[0].SK = 1;
+     tab.s[1].SK = 1; // no split: no partials to reduce
+     try t.expectEqual(@as(?u32, null), clusterSplits(tab, 8));
+-    for (&tab.s) |*x| x.SK = 16; // past the portable cluster size
+-    try t.expectEqual(@as(?u32, null), clusterSplits(tab, 8));
++    for ([_]c_int{ 3, 5, 6, 7, 10, 16, 20 }) |bad| {
++        tab.s[0].SK = bad;
++        tab.s[1].SK = bad;
++        tab.s[1].p0 = 4 * bad;
++        try t.expectEqual(@as(?u32, null), clusterSplits(tab, 8));
++    }
++    for ([_]c_int{ 2, 4, 8 }) |good| {
++        tab.s[0].SK = good;
++        tab.s[1].SK = good;
++        tab.s[1].p0 = 4 * good;
++        try t.expectEqual(@as(?u32, @intCast(good)), clusterSplits(tab, 8));
++    }
+ }
+diff --git a/zig/src/cuda/exl3_block_dense_plan.zig b/zig/src/cuda/exl3_block_dense_plan.zig
+new file mode 100644
+index 0000000000..aca96fbd45
+--- /dev/null
++++ b/zig/src/cuda/exl3_block_dense_plan.zig
+@@ -0,0 +1,60 @@
++//! SM-aware split-K planning for dense EXL3 linears (split from exl3_block_dense.zig for the 600-line cap).
++
++/// Opt-in planner overrides (applied only when sm_count > 48; default matches the legacy power-of-two plan).
++pub const PlanOpts = struct {
++    non_pow2_sk: bool = false,
++    min_tiles: u32 = 0, // 0 uses the default 8 k-tiles/warp
++};
++
++fn valid(kt: usize, sk: usize, wk: usize, min_tiles: usize, keep_even: bool) bool {
++    const denom = sk * wk;
++    if (denom == 0 or kt % denom != 0) return false;
++    const pw = kt / denom;
++    return pw >= min_tiles and (!keep_even or pw % 2 == 0);
++}
++
++/// linear.plan: (K splits, warps a program) for a K x N layer, the shape's alone (every row count one reduction).
++pub fn plan(k: usize, n: usize) [2]usize {
++    return planWith(k, n, 48, .{});
++}
++
++/// linear.plan scaled to `sm_count` (`sm_count <= 48` matches the 48-SM / 192-block baseline verbatim).
++pub fn planFor(k: usize, n: usize, sm_count: usize) [2]usize {
++    return planWith(k, n, sm_count, .{});
++}
++
++/// linear.plan scaled to `sm_count` with opt-in `opts` (`sm_count <= 48` ignores `opts` verbatim).
++pub fn planWith(k: usize, n: usize, sm_count: usize, opts: PlanOpts) [2]usize {
++    const blocks: usize = if (sm_count <= 48) 192 else @max(@as(usize, 192), sm_count *| 4);
++    const wide_nb: usize = if (sm_count <= 48) 64 else blocks;
++    const min_tiles: usize = if (sm_count <= 48 or opts.min_tiles == 0) 8 else opts.min_tiles;
++    const kt = k / 16;
++    const nb = n / 128;
++    // Keep per-warp k-tiles even whenever the 48-SM plan did so dense3's 2-step load groups stay valid.
++    const keep_even = if (sm_count <= 48) false else blk: {
++        const b = plan(k, n);
++        break :blk kt % (b[0] * b[1]) == 0 and (kt / (b[0] * b[1])) % 2 == 0;
++    };
++    if (sm_count > 48 and opts.non_pow2_sk and nb < wide_nb) {
++        var best_lt: usize = 0;
++        for (1..65) |sk| {
++            if (!valid(kt, sk, 4, min_tiles, keep_even)) continue;
++            if (nb > 0 and nb *| sk >= blocks) return .{ sk, 4 };
++            best_lt = sk;
++        }
++        return .{ if (best_lt > 0) best_lt else 1, 4 };
++    }
++    var sk: usize = 1;
++    var wk: usize = if (nb >= wide_nb) 8 else 4;
++    if (nb < wide_nb) {
++        while (nb * sk < blocks and sk < 64) sk *= 2;
++    }
++    while ((wk > 4 or sk > 1) and !valid(kt, sk, wk, min_tiles, keep_even)) {
++        if (wk > 4) {
++            wk = 4;
++        } else if (sk > 1) {
++            sk /= 2;
++        } else break;
++    }
++    return .{ sk, wk };
++}
+diff --git a/zig/src/cuda/exl3_block_lin2.zig b/zig/src/cuda/exl3_block_lin2.zig
+index e08fd11ffc..755ee82746 100644
+--- a/zig/src/cuda/exl3_block_lin2.zig
++++ b/zig/src/cuda/exl3_block_lin2.zig
+@@ -29,11 +29,11 @@ pub fn lin2Cluster(v: ?[]const u8) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_LIN2_CLUSTER", v, false);
+ }
+ 
+-/// The split count (2-8) shared by every segment of a dense3 launch of at most 32 rows, else null.
++/// The power-of-two split count (2, 4 or 8) shared by every segment of a dense3 launch of at most 32 rows, else null.
+ pub fn clusterSplits(tab: LinTable, m: usize) ?u32 {
+     if (m < 1 or m > 32 or tab.n < 1) return null;
+     const sk = tab.s[0].SK;
+-    if (sk < 2 or sk > 8) return null;
++    if (sk != 2 and sk != 4 and sk != 8) return null;
+     for (tab.s[0..@intCast(tab.n)]) |x| if (x.SK != sk or @mod(x.p0, sk) != 0) return null;
+     return @intCast(sk);
+ }
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 91168c32cf..e5992e4ab9 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -125,6 +125,8 @@ pub const Options = struct {
+     /// TF_DSV41_X3LD_{DOWN,GU}_SK: non-fused x3ld K-split overrides (down null=auto, gu 0=4)
+     x3ld_down_sk: ?u32 = null,
+     x3ld_gu_sk: u32 = 0,
++    /// TF_DSV41_DENSE_NON_POW2_SK / _MIN_TILES: opt-in dense split-K overrides (ignored when sms <= 48)
++    dense_plan: dense.PlanOpts = .{},
+     /// KV-only RMS feeding SWA store; separately gated, default off.
+     kv_norm_store: bool = false,
+     /// `r1` off but a twin's bindings that always take its trailing arguments, at their off values (same launches)
+@@ -390,27 +392,19 @@ pub const Emitter = struct {
+     }
+ 
+     /// Whether a projection shape and trellis width satisfy dense3 (lanes) divisibility rules.
+-    pub fn dense3Eligible(k: i64, n: i64, k2: i64) bool {
+-        return dense3EligibleFor(k, n, k2, 48);
+-    }
+-
+-    pub fn dense3EligibleFor(k: i64, n: i64, k2: i64, sm_count: usize) bool {
+-        if (k <= 0 or n <= 128 or @mod(k, 128) != 0 or @mod(n, 128) != 0) return false;
+-        if (std.mem.indexOfScalar(u32, &dense.dense3_k2s, @intCast(k2)) == null) return false;
+-        const pl0 = dense.planFor(@intCast(k), @intCast(n), sm_count);
+-        const denom: i64 = @intCast(pl0[0] * pl0[1] * dense.groupSteps(@intCast(k2)));
+-        return @mod(@divExact(k, 16), denom) == 0;
+-    }
++    pub const dense3Eligible = block_fused.dense3Eligible;
++    pub const dense3EligibleFor = block_fused.dense3EligibleFor;
++    pub const dense3EligibleWith = block_fused.dense3EligibleWith;
+ 
+     /// Upstream's rot_in + linear: one projection, its trellis as strips unless one 128-column block.
+     pub fn upstream(e: *Emitter, w: []const u8, x: Arg, k: i64, n: i64, y: Arg) !void {
+         if (e.o.format == .release_fp8) return @import("release_dense.zig").upstream(e, w, x, k, n, y);
+         const k2: i64 = try e.w.k2(w);
+-        if (e.o.r1 and e.n <= dense.rows_max and dense3EligibleFor(k, n, k2, e.sms()))
++        if (e.o.r1 and e.n <= dense.rows_max and dense3EligibleWith(k, n, k2, e.sms(), e.o.dense_plan))
+             return e.fused(w, &.{.{ .w = w, .x = x, .y = y, .k = @intCast(k), .n = @intCast(n) }});
+         const xh = try e.buf("L.{s}.xh", .{w}, .f16, &.{ e.n, k });
+         try e.ext("tensorfold_exl3_linear_v4.rot_in", &.{ x, try e.weight("{s}.suh", .{w}, .f16, &.{k}), xh });
+-        const pl = dense.planFor(@intCast(k), @intCast(n), e.sms());
++        const pl = dense.planWith(@intCast(k), @intCast(n), e.sms(), e.o.dense_plan);
+         const st = dense.strides(@intCast(k), @intCast(k2));
+         const T = if (n == 128)
+             try e.view(.{ .weight = try e.fmt("{s}.trellis", .{w}) }, .i32, &.{ 1, @divExact(k, 16), 8, 4 * k2 }, &.{ 32 * k2, 32 * k2, 4 * k2, 1 }, 0)
+diff --git a/zig/src/families/deepseek_v41/block_fused.zig b/zig/src/families/deepseek_v41/block_fused.zig
+index b049484b58..a19262b1c3 100644
+--- a/zig/src/families/deepseek_v41/block_fused.zig
++++ b/zig/src/families/deepseek_v41/block_fused.zig
+@@ -14,6 +14,32 @@ pub const RotOut = struct { suh: Arg, xh: Arg, ld: i64 };
+ /// `out`: this group's linears also write the next group's rotated rows; `in`: this group's are already written.
+ pub const Rot = struct { out: ?RotOut = null, in: bool = false };
+ 
++/// TF_DSV41_DENSE_NON_POW2_SK / _MIN_TILES: opt-in dense split-K planner overrides (ignored for sms <= 48).
++pub fn densePlanEnv() !dense.PlanOpts {
++    const env = @import("sys").environment;
++    return .{
++        .non_pow2_sk = try env.read(bool, "TF_DSV41_DENSE_NON_POW2_SK", false),
++        .min_tiles = try env.read(u32, "TF_DSV41_DENSE_MIN_TILES", 0),
++    };
++}
++
++/// Whether a projection shape and trellis width satisfy dense3 (lanes) divisibility rules.
++pub fn dense3Eligible(k: i64, n: i64, k2: i64) bool {
++    return dense3EligibleWith(k, n, k2, 48, .{});
++}
++
++pub fn dense3EligibleFor(k: i64, n: i64, k2: i64, sm_count: usize) bool {
++    return dense3EligibleWith(k, n, k2, sm_count, .{});
++}
++
++pub fn dense3EligibleWith(k: i64, n: i64, k2: i64, sm_count: usize, opts: dense.PlanOpts) bool {
++    if (k <= 0 or n <= 128 or @mod(k, 128) != 0 or @mod(n, 128) != 0) return false;
++    if (std.mem.indexOfScalar(u32, &dense.dense3_k2s, @intCast(k2)) == null) return false;
++    const pl0 = dense.planWith(@intCast(k), @intCast(n), sm_count, opts);
++    const denom: i64 = @intCast(pl0[0] * pl0[1] * dense.groupSteps(@intCast(k2)));
++    return @mod(@divExact(k, 16), denom) == 0;
++}
++
+ pub fn fusedRot(e: *Emitter, tag: []const u8, ps: []const Proj, norm: ?Norm, rot: Rot) !void {
+     if (e.o.format == .release_fp8) {
+         if (norm != null) return error.ReleaseRefusesR1; // RMS_FOLD is part of r1, which the release path refuses
+@@ -23,7 +49,7 @@ pub fn fusedRot(e: *Emitter, tag: []const u8, ps: []const Proj, norm: ?Norm, rot
+     const m: usize = @intCast(e.n);
+     const segs = try e.a.alloc(dense.Seg, ps.len);
+     for (ps, segs, 0..) |p, *s, i| {
+-        const pl = dense.planFor(p.k, p.n, e.sms());
++        const pl = dense.planWith(p.k, p.n, e.sms(), e.o.dense_plan);
+         s.* = .{ .k = p.k, .n = p.n, .k2 = try e.w.k2(p.w), .sk = pl[0], .wk = pl[1], .out = i, .col = p.col };
+     }
+     const lay = try dense.layout(segs, m);
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index 71e345946f..970105a1f6 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -278,7 +278,7 @@ pub fn engram(s: *Seg, L: u32) !void {
+     const rws = try e.buf("L.engram.rows", .{}, .bf16, &.{ n, K });
+     try e.glue("engram_rows", &.{ rws, .{ .i = L } });
+     const ew = try e.fmt("L{d}.engram.wkv", .{L});
+-    try s.proj(ew, if (e.o.r1 and E.dense3EligibleFor(K, N, try e.w.k2(ew), e.sms())) .lanes else .strips, rws, K, N, kv);
++    try s.proj(ew, if (e.o.r1 and E.dense3EligibleWith(K, N, try e.w.k2(ew), e.sms(), e.o.dense_plan)) .lanes else .strips, rws, K, N, kv);
+     const qk = try e.weight("L{d}.engram.qk", .{L}, .f32, &.{ e.cfg.hc_mult, D });
+     // image positions (TF_DSV41_IMAGES=native): the gate times vision.window's keep (0 there)
+     const keep: ?Arg = if (e.o.image_keep) try e.buf("w.engram.keep", .{}, .f32, &.{n}) else null;
+diff --git a/zig/src/families/deepseek_v41/dspark_emit.zig b/zig/src/families/deepseek_v41/dspark_emit.zig
+index ed4e15120b..98c2da738e 100644
+--- a/zig/src/families/deepseek_v41/dspark_emit.zig
++++ b/zig/src/families/deepseek_v41/dspark_emit.zig
+@@ -92,7 +92,7 @@ const Ds = struct {
+         const K: i64 = @as(i64, @intCast(d.cfg().dspark_targets.items().len)) * D;
+         if (e.o.format == .release_fp8) return @import("release_dense.zig").upstream(e, w, x, K, D, y);
+         const k2: i64 = try e.w.k2(w);
+-        if (e.o.r1 and E.dense3EligibleFor(K, D, k2, e.sms())) {
++        if (e.o.r1 and E.dense3EligibleWith(K, D, k2, e.sms(), e.o.dense_plan)) {
+             if (e.n <= dense.rows_max)
+                 return e.fused("ds_mp", &.{.{ .w = w, .x = x, .y = y, .k = @intCast(K), .n = @intCast(D) }});
+             const total = e.n;
+@@ -109,7 +109,7 @@ const Ds = struct {
+         }
+         const xh = try e.buf("L.{s}.xh", .{w}, .f16, &.{ e.n, K });
+         try e.ext("tensorfold_exl3_linear_v4.rot_in", &.{ x, try e.weight("{s}.suh", .{w}, .f16, &.{K}), xh });
+-        const pl = dense.planFor(@intCast(K), @intCast(D), e.sms());
++        const pl = dense.planWith(@intCast(K), @intCast(D), e.sms(), e.o.dense_plan);
+         const st = dense.strides(@intCast(K), @intCast(k2));
+         const sk: i64 = @intCast(pl[0]);
+         try e.ext("tensorfold_exl3_linear_v4.linear", &.{
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index d1d74f8cc3..b063b96c3b 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 113, 61, 34, 55 }, counts);
++    try t.expectEqual([4]usize{ 114, 62, 34, 55 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -169,6 +169,10 @@ test "DeepSeek strict env: every numeric refusal is named, not defaulted or clam
+     for ([_][]const u8{ "0", "33", "-1", "auto" }) |raw| try check("TF_DSV41_X3LD_DOWN_SK", raw, false);
+     for ([_][]const u8{ "0", " 4 ", "8", "32" }) |raw| try check("TF_DSV41_X3LD_GU_SK", raw, true);
+     for ([_][]const u8{ "33", "-1", "auto" }) |raw| try check("TF_DSV41_X3LD_GU_SK", raw, false);
++    for ([_][]const u8{ "0", " 1 " }) |raw| try check("TF_DSV41_DENSE_NON_POW2_SK", raw, true);
++    for ([_][]const u8{ "2", "true", "on" }) |raw| try check("TF_DSV41_DENSE_NON_POW2_SK", raw, false);
++    for ([_][]const u8{ "0", " 4 ", "8", "64" }) |raw| try check("TF_DSV41_DENSE_MIN_TILES", raw, true);
++    for ([_][]const u8{ "65", "-1", "auto" }) |raw| try check("TF_DSV41_DENSE_MIN_TILES", raw, false);
+     for ([_][]const u8{ "TF_DSV41_ATTN_SPLIT_ROWS", "TF_DSV41_ATTN_SPLIT_SWA_ROWS" }) |name| {
+         for ([_][]const u8{ "0", "2", " 8 ", "128" }) |raw| try check(name, raw, true);
+         for ([_][]const u8{ "129", "-1", "auto" }) |raw| try check(name, raw, false);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 48b4092725..c25fccfef0 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -37,6 +37,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.x3ld_epi = try x3ldEpi(&env);
+     f.opts.x3ld_down_sk = try @import("block_moe.zig").downSkEnv();
+     f.opts.x3ld_gu_sk = try @import("block_moe.zig").guSkEnv();
++    f.opts.dense_plan = try @import("block_fused.zig").densePlanEnv();
+     f.opts.attn_split_rows = try @import("block_index.zig").attnSplitRowsEnv();
+     f.opts.attn_split_swa_rows = try @import("block_index.zig").attnSplitSwaRowsEnv();
+     try @import("l2pf.zig").apply(&f.opts, &env);
+diff --git a/zig/src/families/deepseek_v41/sm_plan_test.zig b/zig/src/families/deepseek_v41/sm_plan_test.zig
+index 9a1d4a2c5e..215a23f6b5 100644
+--- a/zig/src/families/deepseek_v41/sm_plan_test.zig
++++ b/zig/src/families/deepseek_v41/sm_plan_test.zig
+@@ -345,6 +345,66 @@ test "dspark_emit.mainProj uses SM-aware dense3EligibleFor and dense.planFor" {
+     try t.expect(bp.sizes.get("L.ds.z").? >= 16 * 4 * 5120 * 4);
+ }
+ 
++test "dense.planWith: ignores opts on sms <= 48, unlocks non-pow2 and min_tiles on sms > 48" {
++    const agg: dense.PlanOpts = .{ .non_pow2_sk = true, .min_tiles = 4 };
++    const np2: dense.PlanOpts = .{ .non_pow2_sk = true };
++    const mt4: dense.PlanOpts = .{ .min_tiles = 4 };
++    const shapes = [_][2]usize{
++        .{ 5120, 1280 },  .{ 5120, 512 },   .{ 5120, 1024 },  .{ 1280, 16384 },
++        .{ 4096, 1024 },  .{ 4096, 5120 },  .{ 5120, 64640 }, .{ 5120, 32384 },
++        .{ 15360, 5120 }, .{ 6144, 25600 }, .{ 512, 128 },
++    };
++    for ([_]usize{ 0, 1, 24, 48 }) |sms| for (shapes) |sh| {
++        try t.expectEqual(dense.plan(sh[0], sh[1]), dense.planWith(sh[0], sh[1], sms, agg));
++    };
++    for (shapes) |sh| {
++        try t.expectEqual(dense.planFor(sh[0], sh[1], 188), dense.planWith(sh[0], sh[1], 188, .{}));
++    }
++    // wq_a (nb=10) and wkv (nb=4): 8 -> 10 (min_tiles=8) -> 20 (min_tiles=4); 16 stays off due to odd per_warp=5.
++    try t.expectEqual([2]usize{ 10, 4 }, dense.planWith(5120, 1280, 188, np2));
++    try t.expectEqual([2]usize{ 10, 4 }, dense.planWith(5120, 512, 188, np2));
++    try t.expectEqual([2]usize{ 20, 4 }, dense.planWith(5120, 1280, 188, agg));
++    try t.expectEqual([2]usize{ 20, 4 }, dense.planWith(5120, 512, 188, agg));
++    try t.expectEqual([2]usize{ 8, 4 }, dense.planWith(5120, 1280, 188, mt4));
++    // dspark.main_proj (15360 -> 5120, nb=40): hits >= 752 CTAs cleanly at SK=20 (800 CTAs, per_warp=12).
++    try t.expectEqual([2]usize{ 20, 4 }, dense.planWith(15360, 5120, 188, np2));
++    // wq_b TP2 (1280 -> 16384): stays SK=2 at min_tiles=8, reaches SK=5 at min_tiles=4.
++    try t.expectEqual([2]usize{ 2, 4 }, dense.planWith(1280, 16384, 188, np2));
++    try t.expectEqual([2]usize{ 5, 4 }, dense.planWith(1280, 16384, 188, agg));
++    // Every tuned plan preserves dense3 groupSteps(10) == 2 divisibility.
++    for ([_]dense.PlanOpts{ np2, mt4, agg }) |opts| for (shapes) |sh| {
++        const pl = dense.planWith(sh[0], sh[1], 188, opts);
++        try t.expectEqual(@as(usize, 0), (sh[0] / 16) % (pl[0] * pl[1] * 2));
++        if (sh[1] > 128) try t.expect(block.Emitter.dense3EligibleWith(@intCast(sh[0]), @intCast(sh[1]), 10, 188, opts));
++    };
++
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w = try widths(a);
++    try w.dense.put(a, "dspark.main_proj", 8);
++    const c: Config = .{};
++    for ([_]struct { opts: dense.PlanOpts, sk: i64, progs: i64 }{
++        .{ .opts = np2, .sk = 10, .progs = 140 },
++        .{ .opts = agg, .sk = 20, .progs = 280 },
++    }) |cs_case| {
++        const prog = try block.emit(a, &c, &w, .{ .world = 2, .sms = 188, .r1 = true, .dense_plan = cs_case.opts }, &.{0}, 4, 0, false);
++        var bp_x: buffers.Plan = .{ .a = a };
++        try bp_x.add(prog);
++        var seen_x = false;
++        for (prog) |call| if (std.mem.eql(u8, call.name, "tf_dsv41_dense3_v1.linear")) {
++            const ys = call.args[3].arg.list;
++            if (std.mem.eql(u8, ys[0].t.role.buf, "L.qa")) {
++                seen_x = true;
++                try t.expectEqual(cs_case.sk, call.args[6].arg.list[2].i);
++                try t.expectEqual(cs_case.progs, call.args[7].arg.i);
++                try t.expect(bp_x.sizes.get("L.x.z").? >= @as(u64, @intCast(cs_case.sk * 4 * 1792 * 4)));
++            }
++        };
++        try t.expect(seen_x);
++    }
++}
++
+ test "PfDense.pickFor: 48-SM matches pick(), 188-SM re-prices wave efficiency and emitPrefill threads sms" {
+     const PfDense = @import("knob_types.zig").PfDense;
+     const bp = @import("block_prefill.zig");
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 9a97998ad1..9e51b93ff9 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -79,6 +79,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_TAIL_JOIN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_WS_SHARE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_KEEP_WS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_DENSE_NON_POW2_SK", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (1 allows non-power-of-two dense split-K when sms > 48; default 0)" },
+     .{ .name = "TF_DSV41_SESSION_SKIP_COVERED", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_DELTA", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_SLOTS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+@@ -89,6 +90,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_SLOTS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 32, .forms = "a whole slot count from 1 to 32" },
+     .{ .name = "TF_DSV41_X3LD_DOWN_SK", .scope = .dsv41, .kind = .u32, .trim = " \t", .min = 1, .max = 32, .forms = "a whole K-split count from 1 to 32 (unset: auto; non-fused x3ld down only)" },
+     .{ .name = "TF_DSV41_X3LD_GU_SK", .scope = .dsv41, .kind = .u32, .trim = " \t", .max = 32, .forms = "a whole K-split count from 0 to 32 (0 or unset: default 4; non-fused x3ld gate/up only)" },
++    .{ .name = "TF_DSV41_DENSE_MIN_TILES", .scope = .dsv41, .kind = .u32, .trim = " \t", .max = 64, .forms = "a whole count 0..64 (0 or unset: default 8; applied when sms > 48)" },
+     .{ .name = "TF_DSV41_ATTN_SPLIT_ROWS", .scope = .dsv41, .kind = .u32, .trim = " \t", .max = 128, .forms = "a whole row count from 0 to 128 (default 2)" },
+     .{ .name = "TF_DSV41_ATTN_SPLIT_SWA_ROWS", .scope = .dsv41, .kind = .u32, .trim = " \t", .max = 128, .forms = "a whole row count from 0 to 128 (default 2)" },
+     .{ .name = "TF_DSV41_NUCLEUS", .scope = .dsv41, .kind = .u32, .forms = "a whole candidate count from 0 to 4294967295 (0 disables the nucleus)" },
