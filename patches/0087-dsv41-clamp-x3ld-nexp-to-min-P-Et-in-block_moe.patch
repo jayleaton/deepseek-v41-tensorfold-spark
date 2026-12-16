@@ -1,0 +1,106 @@
+From d47e121fe87e40e42a373271897489842cdaade6 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 02:43:24 +0700
+Subject: [PATCH 87/90] dsv41: clamp x3ld nexp to min(P, Et) in block_moe
+
+Every grouping kernel (router_gemv group_rows, exl3_experts group_kernel, and router_glue group_rows) counts only distinct expert IDs in [0, Et) across P = n * slots picks, so ucount[0] <= min(P, Et) strictly.
+
+Clamp nexp = @min(P, Et) when sizing s.ex/s.dx ids ([nexp]), members ([nexp, n]), and x3ld_epi gate/up ticket words, while preserving P = n * slots for xg/xu/xd/z/y/pick/wts and the kernel P argument. Because groupedArgs derives nexp from uids.size(0), this eliminates structurally impossible tail expert slices (backbone R=64: 448 -> 385, -14.1%; R=128: 896 -> 385, -57.0%; DSpark R=64: 256 -> 129, -49.6%) while remaining bit-exact on all SM counts (including <= 48 SMs).
+
+Add emitter unit coverage for backbone and DSpark rows with both plain x3ld and x3ld_epi, and update the pinned decode-call fingerprint in emit_pins_test.zig (R=64 s.ex.ids/s.ex.members 448 -> 385).
+---
+ zig/src/families/deepseek_v41/block_moe.zig   |  7 ++--
+ .../families/deepseek_v41/emit_pins_test.zig  |  2 +-
+ .../families/deepseek_v41/sm_plan_test.zig    | 38 +++++++++++++++++++
+ 3 files changed, 43 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index edc965526d..b068ef3e38 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -181,14 +181,15 @@ pub fn moe(e: *E, L: u32) !void {
+     const Et: i64 = ex.count + 1;
+     const I: i64 = (try @import("partition.zig").expertShare(e.cfg, e.o.rank, e.o.world)).len;
+     const P = n * slots;
++    const nexp = @min(P, Et);
+     const rows: i64 = if (backbone) e.o.expert_rows else e.o.dspark_rows;
+     const sc: []const u8 = if (backbone) "s.ex" else "s.dx";
+     const x = try e.buf("w.out", .{}, .bf16, &.{ n, D });
+     const pick = try e.buf("L.pick", .{}, .i32, &.{ n, slots });
+     const wts = try e.buf("L.wts", .{}, .f32, &.{ n, slots });
+-    const uids = try e.buf("{s}.ids", .{sc}, .i32, &.{P});
++    const uids = try e.buf("{s}.ids", .{sc}, .i32, &.{nexp});
+     const ucount = try e.buf("{s}.count", .{sc}, .i32, &.{1});
+-    const members = try e.buf("{s}.members", .{sc}, .i32, &.{ P, n });
++    const members = try e.buf("{s}.members", .{sc}, .i32, &.{ nexp, n });
+     // router_gemv.config / row_tile: the narrow kernel's (2, 0) to 16 rows, then the prefill config (block_wide.zig)
+     const rc = wide.routerCfg(n);
+     // the route groups in its tail only on the narrow kernel (<= 16 rows) and GE <= 512; else upstream's group follows
+@@ -278,7 +279,7 @@ pub fn moe(e: *E, L: u32) !void {
+     if (e.o.x3ld_epi) {
+         // TF_DSV41_X3LD_EPI: the same x3ld work with the epilogues in its tail behind a last-arrival ticket; same bits
+         const mt = std.math.divCeil(i64, n, 16) catch unreachable;
+-        const ticket = try e.buf("{s}.epi", .{sc}, .i32, &.{@max(P * mt * @divExact(I, 128), n * @divExact(D, 128))});
++        const ticket = try e.buf("{s}.epi", .{sc}, .i32, &.{@max(nexp * mt * @divExact(I, 128), n * @divExact(D, 128))});
+         try e.ext("tf_dsv41_x3ld_epi_v1.gateup", &.{
+             xg,          xu,          tp_g,         tp_u,            k2_g,            k2_u,        uids,        ucount,
+             members,     z,           .{ .i = 2 },  .{ .i = D },     .{ .i = I },     .{ .i = P }, .{ .i = 4 }, .{ .i = slots },
+diff --git a/zig/src/families/deepseek_v41/emit_pins_test.zig b/zig/src/families/deepseek_v41/emit_pins_test.zig
+index b4895cc61f..3240c8372b 100644
+--- a/zig/src/families/deepseek_v41/emit_pins_test.zig
++++ b/zig/src/families/deepseek_v41/emit_pins_test.zig
+@@ -35,7 +35,7 @@ test "worlds one, two and four: decode calls keep their main fingerprint" {
+         try add(&h, a, try block.emit(a, &cfg, &w, o, &.{ 0, 2, 20, 24 }, rows, 2048, true));
+         try add(&h, a, try block.emit(a, &cfg, &w, o, &.{40}, rows, 2048, false));
+     };
+-    try expectDigest("742375bc2d734325b352265dc161b2afd470dcde20da39a7ad3798a00354c9d9", &h);
++    try expectDigest("c9cc0a2816cff8e6804757b05fc6bd2f6c9a1c66bcc328fd8145ee0e32c2762c", &h);
+ }
+ 
+ test "worlds one, two and four: DSpark calls keep their main fingerprint" {
+diff --git a/zig/src/families/deepseek_v41/sm_plan_test.zig b/zig/src/families/deepseek_v41/sm_plan_test.zig
+index 215a23f6b5..726031ad6f 100644
+--- a/zig/src/families/deepseek_v41/sm_plan_test.zig
++++ b/zig/src/families/deepseek_v41/sm_plan_test.zig
+@@ -476,3 +476,41 @@ test "attnSplitFor: default threshold stays 2, SWA and full layers split indepen
+     try t.expectEqual(@as(i64, 2048), e128.ticketLen());
+     _ = .{ &e64, &e128 };
+ }
++
++test "block_moe: x3ld uids, members, and epi ticket clamp nexp to min(P, Et) while preserving P" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w = try widths(a);
++    const c: Config = .{};
++    try w.experts.put(a, c.layers, .{ .{ 8, 8 }, .{ 8, 8 } });
++    const cases = [_]struct { layer: u32, rows: i64, p: i64, nexp: i64 }{
++        .{ .layer = 0, .rows = 16, .p = 112, .nexp = 112 },
++        .{ .layer = 0, .rows = 64, .p = 448, .nexp = 385 },
++        .{ .layer = 0, .rows = 128, .p = 896, .nexp = 385 },
++        .{ .layer = c.layers, .rows = 16, .p = 64, .nexp = 64 },
++        .{ .layer = c.layers, .rows = 64, .p = 256, .nexp = 129 },
++    };
++    for (cases) |cs| for ([_]bool{ false, true }) |epi| {
++        const opts: block.Options = .{ .r1 = true, .x3ld_epi = epi, .dspark_rows = 64 };
++        const prog = try block.emit(a, &c, &w, opts, &.{cs.layer}, cs.rows, 0, false);
++        var seen: usize = 0;
++        for (prog) |call| {
++            const is_ld = std.mem.eql(u8, call.name, "tf_dsv41_x3ld_v1.grouped");
++            const is_gu_epi = std.mem.eql(u8, call.name, "tf_dsv41_x3ld_epi_v1.gateup");
++            const is_dn_epi = std.mem.eql(u8, call.name, "tf_dsv41_x3ld_epi_v1.down");
++            if (!is_ld and !is_gu_epi and !is_dn_epi) continue;
++            seen += 1;
++            try t.expectEqualSlices(i64, &.{cs.nexp}, call.args[6].arg.t.shape);
++            try t.expectEqualSlices(i64, &.{ cs.nexp, cs.rows }, call.args[8].arg.t.shape);
++            try t.expectEqual(cs.p, call.args[13].arg.i);
++            if (is_gu_epi) {
++                const mt = @divTrunc(cs.rows + 15, 16);
++                const i_blocks = @divExact(call.args[12].arg.i, 128);
++                const d_blocks = @divExact(@as(i64, c.hidden), 128);
++                try t.expectEqualSlices(i64, &.{@max(cs.nexp * mt * i_blocks, cs.rows * d_blocks)}, call.args[29].arg.t.shape);
++            }
++        }
++        try t.expectEqual(@as(usize, 2), seen);
++    };
++}

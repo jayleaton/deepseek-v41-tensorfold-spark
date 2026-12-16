@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Generic RTX TP=X profiling and env matrix (arms A0..A8, B1..B6, C1..C2; default A0..A5).
+# Generic RTX TP=X profiling and env matrix (arms A0..A8, B1..B6, C1..C2, M4; default A0..A5).
 #
 # Runs each arm with:
 #   - calib-zig-*.json snapshot before the run (and optional backup/clear between arms)
@@ -30,6 +30,7 @@
 #   B6  A7 + combined Wave 8A/8B (ROUTER_SK, X3LD_GU_SK, DENSE_NON_POW2_SK, DENSE_MIN_TILES, optional B6_DOWN_SK)
 #   C1  A7 + Wave 8C opt-in (ATTN_PF_CUDA=1; native CUDA BF16 CSA2/SWA prefill attention)
 #   C2  A7 + PREFETCH_AHEAD=1 (+ ATTN_PF_CUDA=1 when C2_ATTN_PF_CUDA=1; overlaps cross-segment Engram I/O)
+#   M4  A7 + ATTN_PF_CUDA=1 + DENSE3_MINB4=1 (Wave 9 opt-in: native CUDA prefill attn + M<=8 dense3 WK=4 4-CTA/SM)
 # Note: TF_DSV41_PF_DENSE_TABLE is unset on every arm so Wave 6B's SM-aware heuristic runs on sm_120.
 # Note: TF_DSV41_STREAM_RB=4 is the default in config/prod-zig-rtx-pro6000-tp2.env.example; run --check-aot to compile _stream_rb4.
 #
@@ -64,6 +65,7 @@
 #   B5_NON_POW2_SK     Set 1 to enable TF_DSV41_DENSE_NON_POW2_SK=1 alongside LIN2_CLUSTER=1 in B5 (default: 0)
 #   B6_DOWN_SK         Optional TF_DSV41_X3LD_DOWN_SK for B6 (1..32; unset by default)
 #   C2_ATTN_PF_CUDA    Set 1 to enable TF_DSV41_ATTN_PF_CUDA=1 alongside PREFETCH_AHEAD=1 in C2 (default: 0)
+#   PREFETCH_AHEAD     TF_DSV41_PREFETCH_AHEAD default for all arms except C2 (default: 1; C2 forces 1)
 #   DMON_INTERVAL      Telemetry sampling interval in seconds (default: 1)
 #   TELEMETRY          1 to run nvidia-smi dmon + iostat, 0 to skip (default: 1)
 #   READY_TIMEOUT      Seconds to wait for /health per arm (default: 1800)
@@ -118,6 +120,7 @@ DENSE_MIN_TILES=${DENSE_MIN_TILES:-0}
 B5_NON_POW2_SK=${B5_NON_POW2_SK:-0}
 B6_DOWN_SK=${B6_DOWN_SK:-}
 C2_ATTN_PF_CUDA=${C2_ATTN_PF_CUDA:-0}
+PREFETCH_AHEAD=${PREFETCH_AHEAD:-1}
 DMON_INTERVAL=${DMON_INTERVAL:-1}
 TELEMETRY=${TELEMETRY:-1}
 READY_TIMEOUT=${READY_TIMEOUT:-1800}
@@ -127,7 +130,7 @@ CLEAR_CALIB=${CLEAR_CALIB:-0}
 DRY_RUN=${DRY_RUN:-0}
 
 die() { echo "rtx-matrix: $*" >&2; exit 2; }
-usage() { sed -n '2,73p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,75p' "$0" | sed 's/^# \{0,1\}//'; }
 
 redact_stream() {
     python3 -u "$ROOT/scripts/redact.py" text
@@ -142,16 +145,16 @@ while (($# > 0)); do
         --list) list_only=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         --env)
-            (($# >= 2)) || die "--env requires an arm name (A0..A8, B1..B6, C1..C2)"
+            (($# >= 2)) || die "--env requires an arm name (A0..A8, B1..B6, C1..C2, M4)"
             print_env_arm=$2
             shift 2
             ;;
-        A0|A1|A2|A3|A4|A5|A6|A7|A8|B1|B2|B3|B4|B5|B6|C1|C2) arms+=("$1"); shift ;;
-        *) die "unknown argument or arm: $1 (expected A0..A8, B1..B6, C1..C2, or --help)" ;;
+        A0|A1|A2|A3|A4|A5|A6|A7|A8|B1|B2|B3|B4|B5|B6|C1|C2|M4) arms+=("$1"); shift ;;
+        *) die "unknown argument or arm: $1 (expected A0..A8, B1..B6, C1..C2, M4, or --help)" ;;
     esac
 done
 if [[ "$list_only" == 1 ]]; then
-    sed -n '16,32p' "$0" | sed 's/^# \{0,2\}//'
+    sed -n '16,33p' "$0" | sed 's/^# \{0,2\}//'
     exit 0
 fi
 if ((${#arms[@]} == 0)); then
@@ -248,13 +251,14 @@ emit_arm_env() {
         "TF_DSV41_DENSE_NON_POW2_SK=0"
         "TF_DSV41_DENSE_MIN_TILES=0"
         "TF_DSV41_ATTN_PF_CUDA=0"
-        "TF_DSV41_PREFETCH_AHEAD=0"
+        "TF_DSV41_PREFETCH_AHEAD=${PREFETCH_AHEAD:-1}"
+        "TF_DSV41_DENSE3_MINB4=0"
         "TF_DSV41_GRAPHS=1"
     )
     local set_down_sk=0
     case "$arm" in
         A0) ;;
-        A1|A2|A3|A4|A6|A7|A8|B1|B2|B3|B4|B5|B6|C1|C2)
+        A1|A2|A3|A4|A6|A7|A8|B1|B2|B3|B4|B5|B6|C1|C2|M4)
             raw+=(
                 "TF_DSV41_PF_DENSE_FP8=1"
                 "TF_DSV41_RG_TC=1"
@@ -297,7 +301,7 @@ emit_arm_env() {
         )
     fi
     case "$arm" in
-        A6|A7|A8|B1|B2|B3|B4|B5|B6|C1|C2)
+        A6|A7|A8|B1|B2|B3|B4|B5|B6|C1|C2|M4)
             raw+=(
                 "TF_DSV41_ENGRAM_DEDUP=1"
                 "TF_DSV41_ENGRAM_CACHE=$ENGRAM_CACHE"
@@ -322,7 +326,7 @@ emit_arm_env() {
             ;;
     esac
     case "$arm" in
-        A7|A8|B1|B2|B3|B4|B5|B6|C1|C2)
+        A7|A8|B1|B2|B3|B4|B5|B6|C1|C2|M4)
             local split=0
             if ((WORLD == 2)); then
                 split=1
@@ -389,6 +393,12 @@ emit_arm_env() {
             raw+=(
                 "TF_DSV41_PREFETCH_AHEAD=1"
                 "TF_DSV41_ATTN_PF_CUDA=$C2_ATTN_PF_CUDA"
+            )
+            ;;
+        M4)
+            raw+=(
+                "TF_DSV41_ATTN_PF_CUDA=1"
+                "TF_DSV41_DENSE3_MINB4=1"
             )
             ;;
     esac
@@ -477,7 +487,7 @@ if [[ "$RUNNER" == external && ${#arms[@]} -gt 1 ]]; then
     die "RUNNER=external runs one arm at a time (pass a single arm, e.g. RUNNER=external bench/rtx-matrix.sh A0)"
 fi
 if ((WORLD != 2)); then
-    echo "rtx-matrix: note: WORLD=$WORLD != 2, so TF_DSV41_PF_OVERLAP is forced to 0 on A3/A4/A6 (and MHC_PF_SPLIT on A7/A8/B1..B6/C1..C2)" >&2
+    echo "rtx-matrix: note: WORLD=$WORLD != 2, so TF_DSV41_PF_OVERLAP is forced to 0 on A3/A4/A6 (and MHC_PF_SPLIT on A7/A8/B1..B6/C1..C2/M4)" >&2
 fi
 
 mkdir -p "$OUT_DIR"

@@ -1,0 +1,34 @@
+From 94044646ce5cffb60493815fce540832302ef426 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 02:44:05 +0700
+Subject: [PATCH 88/90] cuda(exl3_block): guard x3ld uids/members __ldcg behind
+ u < cnt
+
+In dsv41_x3ld::ld_body, move the CTA-uniform u >= cnt early exit ahead of the L1-bypassing __ldcg loads of uids[u] and members[u * maxm + ...], keeping the independent uids/members/first loads overlapped for active experts (u < cnt) followed by if (first < 0) return.
+
+All tail exiting CTAs (u >= cnt, clustered at the end of blockIdx.z) now skip wasted L2-bypassing uids/members transactions without reading past active entries, while active CTAs execute the exact same arithmetic (bit-exact across all SM counts). Kept as its own atomic commit for isolated GPU A/B of active-CTA ucount-to-metadata serialization versus exiting-CTA L2 traffic savings.
+---
+ zig/kernels/cuda/exl3_block/x3ld.cu | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/x3ld.cu b/zig/kernels/cuda/exl3_block/x3ld.cu
+index 4449254cba..f7518285e8 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld.cu
+@@ -200,13 +200,14 @@ __device__ __forceinline__ void ld_body(
+     const int mat = blockIdx.y / MT / SK;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+ 
+-    // round trip 1: none of these depends on another (uids / members are sized by the grid: always in bounds)
++    // check ucount first so tail exiting CTAs skip L1-bypassing uids / members loads (CTA-uniform)
+     const int cnt = __ldcg(ucount);
++    if (u >= cnt) return;
+     const int e = __ldcg(uids + u);
+     const int m = mtile * 16 + threadIdx.x;
+     const int code = threadIdx.x < 16 && m < maxm ? __ldcg(members + u * maxm + m) : -1;
+     const int first = __ldcg(members + u * maxm + mtile * 16);
+-    if (u >= cnt || first < 0) return;                           // grouped_kernel's exits (CTA-uniform)
++    if (first < 0) return;                                       // empty member tile (CTA-uniform)
+ 
+     __shared__ int rows_sh[16];
+     __shared__ __align__(16) float red[W][16][NT * 16];

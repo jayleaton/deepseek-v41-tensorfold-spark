@@ -296,6 +296,23 @@ MiaAI-Lab DeepSeek-V4.1-Flash-1214 2x DGX Sparks recipe (patches/0021, patches/0
       uses 32-bit shared offsets and invariant base factoring, single-buffers b[4] on
       64-accumulator tiles, and checks MaxSmem::MINB against SMEM_OPTIN; zero new env flags).
 
+  Wave 9A–9C prefill, Engram I/O, and decode engine optimizations (patches/0084..0090):
+    All seven patches are 100% original clean-room Apache License 2.0 work in this repository (zero
+    third-party code and zero AGPL-3.0-only code; no new third-party notices required):
+    - patch/0084 (Wave 9A): x3gm_fp8 kloop undef ae0 PHI elimination and state scalarization
+      (x3gm_fp8.cuh, x3gm_fp8_decode.cuh; single-entry if (S > 0) do/while, split ae0/ae1 with
+      compile-time unconditional DecReg<K2, ALWAYS>, 3-scalar ClaimAhead, flat scalar Loader).
+    - patches/0085..0086 (Wave 9B): overlap prefill Engram I/O under TF_DSV41_PREFETCH_AHEAD=1
+      (engram_host.zig, forward_engram.zig, forward_prefill.zig, engram_io.zig,
+      engram_rows_linux.zig, engram_rows_test.zig; current-layer-first issueEngramFirst, deferred
+      next-segment Ahead via runWindow/ProfAhead, single-pass Host.shardIndexAll, Linux io_uring
+      full CQ drain with submit retry, and bounded 2-slot page-aligned staging-buffer recycling).
+    - patches/0087..0090 (Wave 9C): decode x3ld nexp clamp to min(P, Et) (block_moe.zig), x3ld
+      uids/members __ldcg guard behind u < cnt (x3ld.cu), opt-in single-pass M <= 8 dense3 WK=4
+      4-CTA/SM kernels (qmm_frag.cuh, dense3_m8.cuh, dense3.cu, exl3_block_dense_m8.zig,
+      exl3_block_dense.zig, TF_DSV41_DENSE3_MINB4), and router_gemv fallback select_row plus
+      prune_pass register trims (router_gemv.cu, router_gemv_select.cuh, router_gemv_ops.zig).
+
 MMLU (bench/data/mmlu200.jsonl)
   200 questions of the MMLU test set (Hendrycks et al., https://github.com/hendrycks/test), MIT License.
 
