@@ -656,3 +656,147 @@ def test_rank_group_file_bind_mounted_and_validated(launcher, tmp_path):
     bad_loc = subprocess.run(["bash", "scripts/run-zig.sh", "0", "--dry-run"],
                              cwd=ROOT, env=env, text=True, capture_output=True)
     assert bad_loc.returncode == 2 and "outside the checkout" in bad_loc.stderr
+
+
+def test_run_zig_native_forwards_env_maps_paths_and_runs_without_docker(tmp_path):
+    recipe = tmp_path / "recipe"
+    (recipe / "scripts").mkdir(parents=True)
+    (recipe / "config").mkdir(parents=True)
+    for name in ("run-zig-native.sh", "safe_exec.py", "safe_quote.py", "safe_output.py",
+                 "redact.py", "safe_shell.sh", "watchdog_io.py", "engine_settings.py"):
+        src = ROOT / "scripts" / name
+        dst = recipe / "scripts" / name
+        dst.write_bytes(src.read_bytes())
+        dst.chmod(src.stat().st_mode)
+    (recipe / "scripts/check_native_assets.py").write_text('print("fixture-native-identity")\n')
+    for name in ("tensorfold.rev", "tensorfold.tree", "tensorfold-settings.txt"):
+        (recipe / "config" / name).write_bytes((ROOT / "config" / name).read_bytes())
+
+    prefix = tmp_path / "prefix"
+    (prefix / "bin").mkdir(parents=True)
+    (prefix / "lib").mkdir(parents=True)
+    (prefix / "share").mkdir(parents=True)
+    (prefix / "share/tp_mailbox.fatbin").write_bytes(b"fatbin")
+    record_file = tmp_path / "native-record.json"
+    stub = (
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "Path(os.environ['NATIVE_RECORD']).write_text(json.dumps({\n"
+        "    'argv': sys.argv,\n"
+        "    'env': {k: os.environ.get(k) for k in (\n"
+        "        'TF_EXPERIMENTAL', 'NCCL_CUMEM_ENABLE', 'NCCL_CUMEM_HOST_ENABLE',\n"
+        "        'TF_DSV41_ENGRAM_CACHE', 'TF_DSV41_ENGRAM_DEDUP', 'TF_DSV41_TOKEN_CACHE',\n"
+        "        'TF_DSV41_ASSETS', 'TF_DSV41_ENGRAM_DIR', 'TF_DSV41_SESSION_DISK',\n"
+        "        'TENSORFOLD_REQUEST_LOG', 'TF_DSV41_PF_DENSE_TABLE', 'TF_DSV41_CALIB_DIR',\n"
+        "        'TF_TP_KERNEL_IMAGE', 'TF_TP_DEVICE', 'TF_TP_ROCE_FAST', 'NCCL_IB_HCA',\n"
+        "        'CUDA_VISIBLE_DEVICES', 'LD_LIBRARY_PATH',\n"
+        "    )},\n"
+        "}))\n"
+        "sys.exit(43)\n"
+    )
+    for name in ("tensorfold-dsv41", "tf-dsv41"):
+        exe = prefix / "bin" / name
+        exe.write_text(stub)
+        exe.chmod(0o755)
+    dirs = {k: tmp_path / k.lower() for k in ("MODEL_DIR", "ENGRAM_DIR", "ASSETS_DIR", "STATE_DIR", "CACHE_DIR")}
+    for d in dirs.values():
+        d.mkdir()
+    (dirs["ASSETS_DIR"] / "sigs.json").write_text("{}")
+    config = tmp_path / "native.env"
+    lines = [
+        *(f"{k}={v}" for k, v in dirs.items()),
+        "TF_TP_WORLD=2",
+        "TF_TP_MASTER=127.0.0.1",
+        "TF_COMM_BACKEND=mailbox",
+        "TF_TP_INBOX=auto",
+        "GPU_DEVICES=0,1",
+        "TF_DSV41_ENGRAM_CACHE=4194304",
+        "TF_DSV41_ENGRAM_DEDUP=1",
+        "TF_DSV41_TOKEN_CACHE=1",
+        "TF_DSV41_ASSETS=/assets",
+        "TF_DSV41_ENGRAM_DIR=/engram",
+        "TF_DSV41_SESSION_DISK=/sessions",
+        "TENSORFOLD_REQUEST_LOG=/state/requests.jsonl",
+        "TF_DSV41_PF_DENSE_TABLE=/cache/pfdense-table.json",
+        "TF_DSV41_CALIB_DIR=/state/calib-zig",
+        "TF_TP_ROCE_FAST=1",
+        "NCCL_IB_HCA=mlx5_0",
+        "TF_DSV41_L2PF=0",
+    ]
+    config.write_text("\n".join(lines) + "\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("TF_", "TENSORFOLD_", "NCCL_"))}
+    env.update(CONFIG=str(config), NATIVE_PREFIX=str(prefix), NATIVE_RECORD=str(record_file))
+
+    dry = subprocess.run(["bash", "scripts/run-zig-native.sh", "0", "--dry-run"],
+                         cwd=ROOT, env=env, text=True, capture_output=True)
+    assert dry.returncode == 0, dry.stderr
+    assert "docker" not in dry.stdout
+    assert "TF_DSV41_ENGRAM_CACHE=4194304" in dry.stdout
+    assert "TF_DSV41_TOKEN_CACHE=1" in dry.stdout
+
+    eff = subprocess.run(["bash", "scripts/run-zig-native.sh", "0", "--effective-profile"],
+                         cwd=ROOT, env=env, text=True, capture_output=True)
+    assert eff.returncode == 0, eff.stderr
+    assert "TF_DSV41_ENGRAM_CACHE=4194304  [profile]" in eff.stdout
+    assert "TF_DSV41_TOKEN_CACHE=1  [profile]" in eff.stdout
+
+    ident = subprocess.run(["bash", "scripts/run-zig-native.sh", "1", "--identity"],
+                           cwd=recipe, env=dict(env, TF_TP_DEVICE="1"), text=True, capture_output=True)
+    assert ident.returncode == 0, ident.stdout + ident.stderr
+    assert ident.stdout.strip() == "fixture-native-identity"
+
+    run = subprocess.run(["bash", "scripts/run-zig-native.sh", "1"],
+                         cwd=recipe, env=dict(env, TF_TP_DEVICE="1"), text=True, capture_output=True)
+    assert run.returncode == 43, run.stdout + run.stderr
+    rec = json.loads(record_file.read_text())
+    assert rec["argv"] == [str(prefix / "bin/tf-dsv41"), "follow", str(dirs["MODEL_DIR"]), str(dirs["ASSETS_DIR"])]
+    assert rec["env"]["TF_EXPERIMENTAL"] == "deepseek"
+    assert rec["env"]["NCCL_CUMEM_ENABLE"] == "0"
+    assert rec["env"]["NCCL_CUMEM_HOST_ENABLE"] == "0"
+    assert rec["env"]["TF_DSV41_ENGRAM_CACHE"] == "4194304"
+    assert rec["env"]["TF_DSV41_ENGRAM_DEDUP"] == "1"
+    assert rec["env"]["TF_DSV41_TOKEN_CACHE"] == "1"
+    assert rec["env"]["TF_DSV41_ASSETS"] == str(dirs["ASSETS_DIR"])
+    assert rec["env"]["TF_DSV41_ENGRAM_DIR"] == str(dirs["ENGRAM_DIR"])
+    assert rec["env"]["TF_DSV41_SESSION_DISK"] == str(dirs["STATE_DIR"] / "sessions")
+    assert rec["env"]["TENSORFOLD_REQUEST_LOG"] == str(dirs["STATE_DIR"] / "requests.jsonl")
+    assert rec["env"]["TF_DSV41_PF_DENSE_TABLE"] == str(dirs["CACHE_DIR"] / "pfdense-table.json")
+    assert rec["env"]["TF_DSV41_CALIB_DIR"] == str(dirs["STATE_DIR"] / "calib-zig")
+    assert rec["env"]["TF_TP_KERNEL_IMAGE"] == str(prefix / "share/tp_mailbox.fatbin")
+    assert rec["env"]["TF_TP_DEVICE"] == "1"
+    assert rec["env"]["CUDA_VISIBLE_DEVICES"] == "0,1"
+    assert (rec["env"]["LD_LIBRARY_PATH"] or "").startswith(str(prefix / "lib"))
+    assert rec["env"]["TF_TP_ROCE_FAST"] is None
+    assert rec["env"]["NCCL_IB_HCA"] is None
+
+    aot = subprocess.run(["bash", "scripts/run-zig-native.sh", "0", "--check-aot"],
+                         cwd=ROOT, env=env, text=True, capture_output=True)
+    assert aot.returncode == 43, aot.stdout + aot.stderr
+    aot_rec = json.loads(record_file.read_text())
+    assert aot_rec["env"]["CUDA_VISIBLE_DEVICES"] == ""
+    assert aot_rec["argv"][-3:] == ["aot-needs", str(dirs["ASSETS_DIR"] / "sigs.json"),
+                                    str(dirs["STATE_DIR"] / "aot-needs-r0.json")]
+
+    # Tainted TF_DSV41_TOKEN_CACHE carrying a known credential is still refused.
+    secret = "rr9" + "TokenCacheTaintValue"
+    tainted = subprocess.run(["bash", "scripts/run-zig-native.sh", "0", "--dry-run"],
+                             cwd=ROOT, env=dict(env, API_KEY=secret, TF_DSV41_TOKEN_CACHE=secret),
+                             text=True, capture_output=True)
+    assert tainted.returncode == 78
+    assert secret not in tainted.stdout + tainted.stderr
+
+
+def test_run_zig_forwards_token_cache_and_rejects_taint(launcher):
+    env, _, _ = launcher
+    res = subprocess.run(["bash", "scripts/run-zig.sh", "0", "--dry-run"],
+                         cwd=ROOT, env=dict(env, TF_DSV41_TOKEN_CACHE="1"),
+                         text=True, capture_output=True)
+    assert res.returncode == 0, res.stderr
+    assert "TF_DSV41_TOKEN_CACHE" in shlex.split(res.stdout)
+    secret = "rr9" + "DockerTokenCacheTaint"
+    bad = subprocess.run(["bash", "scripts/run-zig.sh", "0", "--dry-run"],
+                         cwd=ROOT, env=dict(env, API_KEY=secret, TF_DSV41_TOKEN_CACHE=secret),
+                         text=True, capture_output=True)
+    assert bad.returncode == 78
+    assert secret not in bad.stdout + bad.stderr

@@ -30,6 +30,9 @@ COPY docker/zig/source/ /engine-source/
 COPY patches/ /ctx/recipe/patches/
 RUN set -eu; if [ -n "$TENSORFOLD_TREE" ]; then set -- /ctx/recipe/patches "$TENSORFOLD_PATCHES" "$TENSORFOLD_TREE"; fi; \
     bash /ctx/recipe/docker/zig/fetch-source.sh "$TENSORFOLD_REV" /ctx/src /engine-source/engine.bundle "$TENSORFOLD_REPO" "$@"
+# Keep x86_64 ZIG_CPU portable (pre-Ice-Lake CPUs lack SHA-NI). Pass ZIG_CPU=baseline+sha+aes on AMD Zen 1+ /
+# Intel Ice Lake+ to cut ~370 s single-threaded pack SHA-256 boot hashing when TF_DSV41_SESSION_DISK
+# is set without TF_DSV41_PREPARED.
 RUN set -eu; \
     raw_arch="${ARCH:-${TARGETARCH:-$(uname -m)}}"; \
     case "$raw_arch" in \
@@ -115,15 +118,18 @@ print("runtime libraries:", {n: len(s) for n, s in need.items()})'
 
 FROM ${CUDA_RUNTIME}
 ARG CUDA_SM=121
+ARG NCCL_VERSION=2.28.9-1+cuda13.0
+ARG CUBLAS_VERSION=13.6.0.2
 ARG TENSORFOLD_REV
 ARG TENSORFOLD_TREE=
-# libnccl2 from the CUDA apt repo the nvidia images ship configured; libibverbs + the mlx5 provider for RoCE; cuBLAS /
+# libnccl2 pinned to 2.28.9-1+cuda13.0 (matching the cuda:13.0.1 runtime base on both amd64 and arm64/sbsa,
+# avoiding unpinned drift to newer +cuda13.5 packages); libibverbs + the mlx5 provider for RoCE; cuBLAS /
 # cuBLASLt pinned at 13.6.0.2 (libcublas-13-3, the same repo): the build the vision tower's bit-exact proof ran on, dlopened
 # only with TF_DSV41_IMAGES=native. Its directory goes on the loader path (the base image's points at its own CUDA).
 # python3 is the compute lane's interpreter (TF_DSV41_COMPUTE_LANE, off by default; it runs /usr/bin/python3).
-RUN apt-get update && apt-get install -y --no-install-recommends libnccl2 libibverbs1 ibverbs-providers rdma-core \
-        curl ca-certificates python3 libcublas-13-3=13.6.0.2-1 \
-    && apt-mark hold libcublas-13-3 \
+RUN apt-get update && apt-get install -y --no-install-recommends "libnccl2=${NCCL_VERSION}" libibverbs1 ibverbs-providers rdma-core \
+        curl ca-certificates python3 "libcublas-13-3=${CUBLAS_VERSION}-1" \
+    && apt-mark hold libnccl2 libcublas-13-3 \
     && dirname "$(dpkg -L libcublas-13-3 | grep '/libcublas\.so\.13$')" > /etc/ld.so.conf.d/990_cublas-13-3.conf && ldconfig \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /ctx/src/LICENSE /ctx/src/NOTICE /ctx/src/THIRD_PARTY_NOTICES.md /opt/tensorfold/licenses/
@@ -132,55 +138,10 @@ COPY --from=build /out/bin/tensorfold-dsv41 /out/bin/tf-dsv41 /opt/tensorfold/bi
 COPY --from=build /out/lib/ /opt/tensorfold/lib/
 COPY --from=build /out/licenses/ /opt/tensorfold/licenses/runtime-deps/
 COPY --from=build /tp_mailbox.fatbin /opt/tensorfold/share/tp_mailbox.fatbin
-# libproof: every library name the engine can dlopen is covered, each resolves here with its whole NEEDED chain, and
-# cuBLAS / cuBLASLt are the pinned 13.6.0.2 files by sha256; any miss or other build fails the image build.
-# The grammar and image decoders resolve from /opt/tensorfold/lib, where the engine looks first.
-COPY <<'EOF' /opt/tensorfold/share/libproof.sh
-#!/bin/bash
-set -u
-need="libnccl.so.2 libibverbs.so.1 libcublas.so.13 libcublasLt.so.13 libtfgrammar.so libturbojpeg.so.0 libwebpdecoder.so.3"
-case "$(uname -m)" in
-    aarch64|arm64)
-        pins="8062c27c479c249292b48c4bc73af1deb22edee4dfff191fb48a7491ac506410  libcublas.so.13.6.0.2
-4198b8726952fbf25a4e78f07178d66509aca4919b7324e935fe3915bff3efc8  libcublasLt.so.13.6.0.2" ;;
-    x86_64|amd64)
-        pins="01dd70979e68625846e9a5edcba531d3798498b866aa1c925cc25d60f63fe680  libcublas.so.13.6.0.2
-93c275af70b6d39fbd9b78cbc925ad9a9a0a81189aaec1521a951119ebe72da3  libcublasLt.so.13.6.0.2" ;;
-    *)
-        echo "libproof: unsupported architecture $(uname -m)" >&2
-        exit 1 ;;
-esac
-# platform/optional_libraries.zig: features this CUDA image does not request. HIP (RCCL ranks, rocBLAS / hipBLASLt
-# projections, MIOpen convolutions, AOTriton attention), FFmpeg video inputs, PDFium PDF inputs (--vision-pdf),
-# MP3/Opus speech replies, and ZONOS3 text normalization.
-optional=" librccl.so librccl.so.1 librocblas.so librocblas.so.5 libhipblaslt.so libhipblaslt.so.1 libMIOpen.so \
-libMIOpen.so.1 libaotriton_v2.so.0.11.1 libtfvideo.so libpdfium.so libmp3lame.so.0 libopus.so.0 libzyphra_textnorm.so "
-known=" libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 libcuda.so.1 libcublas.so libcublasLt.so $need "
-fail=0
-# Token boundaries keep the debug symbol video_library.soname from reading as library.so.
-names=$(grep -aohE '\blib[A-Za-z0-9_]+\.so(\.[0-9]+)*\b' /opt/tensorfold/bin/* | sort -u | tr '\n' ' ')
-echo "libproof: engine dlopen names: $names"
-for n in $names; do
-    case "$known" in *" $n "*) continue ;; esac
-    case "$optional" in *" $n "*) echo "libproof: NOT_REQUESTED $n (HIP / video / PDF)" ;;
-        *) echo "libproof: UNCOVERED dlopen name $n"; fail=1 ;; esac
-done
-grep -aq 'libjpeg-turbo version 3.1.4.1 (build ' /opt/tensorfold/lib/libturbojpeg.so.0 \
-    || { echo "libproof: libturbojpeg is not 3.1.4.1"; fail=1; }
-for s in $need; do
-    f=/opt/tensorfold/lib/$s
-    [ -f "$f" ] || f=$(ldconfig -p | awk -v s="$s" '$1 == s {print $NF; exit}')
-    [ -n "$f" ] || { echo "libproof: $s MISSING"; fail=1; continue; }
-    r=$(readlink -f "$f"); h=$(sha256sum "$r" | cut -c1-64); u=$(ldd "$r" 2>&1 | grep -c 'not found'); note=""
-    [ "$u" = 0 ] || { note=" NEEDED NOT RESOLVED"; fail=1; }
-    case $s in libcublas*) if printf '%s\n' "$pins" | grep -qx "$h  ${r##*/}"; then note="$note = pin"; else note="$note != PIN"; fail=1; fi ;; esac
-    echo "libproof: $s -> $r ${h:0:12}$note"
-done
-ls /usr/lib/*-linux-gnu/libibverbs/ 2>/dev/null | grep -q mlx5 || { echo "libproof: mlx5 provider MISSING"; fail=1; }
-[ "$fail" = 0 ] && echo "LIBPROOF PASS" || echo "LIBPROOF FAIL"
-exit "$fail"
-EOF
-RUN bash /opt/tensorfold/share/libproof.sh
+# libproof: standalone prefix-parameterized verifier (also usable directly for bare-metal installs).
+COPY scripts/libproof.sh /opt/tensorfold/share/libproof.sh
+RUN chmod 755 /opt/tensorfold/share/libproof.sh \
+    && CUBLAS_VERSION="${CUBLAS_VERSION}" bash /opt/tensorfold/share/libproof.sh /opt/tensorfold
 ENV PATH=/opt/tensorfold/bin:$PATH \
     TF_TP_KERNEL_IMAGE=/opt/tensorfold/share/tp_mailbox.fatbin
 LABEL org.tensorfold.revision="${TENSORFOLD_REV}"

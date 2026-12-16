@@ -13,11 +13,15 @@ as a substitute for actual pack admission and width-class coverage on both ranks
 
 ## Build-host prerequisites
 
-Use an isolated ARM64 Linux build environment with Git, Bash, curl, xz, Docker/NVIDIA
-build tools and writable model, asset and state directories. The native compiler is
-Zig **0.17.0**, pinned by the engine's `.zig-version` and the native Dockerfile; the
+Use an isolated Linux build environment (`aarch64` or `x86_64`) with Git, Bash, curl, xz, Docker/NVIDIA
+build tools (or a local CUDA toolkit plus `cmake`, `make`, `python3`, and `nasm` on `x86_64` for
+rootless bare-metal builds without Docker) and writable model, asset and state directories. The native
+compiler is Zig **0.17.0**, pinned by the engine's `.zig-version` and the native Dockerfile; the
 Docker build installs its own compiler, not a host `zig` executable.
-Install that exact ARM64 Zig compiler for the host token-map step as well. Set
+Install that exact Zig compiler for your host architecture (`aarch64-linux` or `x86_64-linux`) for the
+host token-map step as well. Note that `zig build dsv41-serve` also compiles shared CUDA fatbins for
+other model families in Zig's build cache (expected upstream behavior; only `tensorfold-dsv41` and
+`tf-dsv41` are installed). Set
 `EDITOR` to your editor executable (for example `export EDITOR=vi`) before using
 the README's copy-and-edit command.
 
@@ -43,8 +47,10 @@ python -m pip freeze > /absolute/generator-requirements.txt
 ```
 
 Set both `TRITON_PTXAS_PATH` and `TRITON_PTXAS_BLACKWELL_PATH` to the absolute
-`ptxas` path from that compiler package (or the matching CUDA toolkit), and verify
-`"$TRITON_PTXAS_PATH" --version` reports **13.3.73**. Follow
+`ptxas` path from that compiler package (note that `triton==3.7.1` bundles an older
+`ptxas 12.8.93`, while `nvidia-cuda-nvcc==13.3.73` provides `ptxas 13.3.73` at
+`nvidia/cu13/bin/ptxas` inside the venv's `site-packages`, or use a matching CUDA toolkit),
+and verify `"$TRITON_PTXAS_PATH" --version` reports **13.3.73**. Follow
 [asset generation](ZIG-SERVE.md#generate-runtime-assets) for the reference source,
 native token-map tool and output directories. Download the selected model before
 packing Engram weights; `$MODEL/config.json` below must already exist.

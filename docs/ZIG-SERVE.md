@@ -35,22 +35,30 @@ hashes the image's ordered layer digests, platform and runtime config (`Env`, `E
 baked-in `ENV` or entrypoint is refused; only the digest is printed. The image ID is not compared: Docker's containerd image store reports the manifest digest and
 overlay2 the config digest, so one loaded image has two IDs on a mixed pair. Build on the target architecture (`aarch64` or `x86_64`) with Docker/NVIDIA build tools.
 `ARCH` / `ZIG_TARGET` / `ZIG_CPU` are auto-derived from `TARGETARCH` / `uname -m` (`aarch64-linux-gnu`
-with `baseline+sha2+aes` on ARM64; `x86_64-linux-gnu` with `baseline` on x86_64; override with
-`--build-arg ZIG_CPU=x86_64_v3` if desired).
+with `baseline+sha2+aes` on ARM64; `x86_64-linux-gnu` with portable `baseline` on x86_64 so pre-Ice-Lake
+CPUs stay supported). On AMD Zen 1+ or Intel Ice Lake+ `x86_64` hosts, pass `ZIG_CPU=baseline+sha+aes`
+(via env to `scripts/build-native.sh` or `--build-arg ZIG_CPU=baseline+sha+aes`) to enable SHA-NI/AES-NI,
+which cuts the `~370 s` single-threaded pack SHA-256 hash during boot when `TF_DSV41_SESSION_DISK` is set
+without `TF_DSV41_PREPARED` (you can also pass `x86_64_v3` or a custom target if desired).
 `--build-arg CUDA_SM=<80|89|90|120|121>` (or env `CUDA_SM=...`, default `121` for DGX Spark) sets
 the target SM for both `tp_mailbox.fatbin` and `-Dsm=...` (DeepSeek-V4.1's native CUDA kernels
 require `sm >= 90` — `90`, `120`, `121`; `sm_80`/`sm_89` are refused at runtime with
-`DeepSeekRequiresSm90`, and `release_fp8` checkpoints require `sm_121a`).
+`DeepSeekRequiresSm90`, and `release_fp8` checkpoints require `sm_121a`). Note that `zig build dsv41-serve`
+also compiles shared CUDA fatbins for other model families into Zig's build cache; only `tensorfold-dsv41`
+and `tf-dsv41` are installed.
 `--build-arg ZIG_URL=<compiler-url>` (and optional `ZIG_SHA256=<hex>`) selects an exact compiler
 archive if the default pinned `0.17.0` URL is unavailable.
-The runtime verifies `libcublas.so.13.6.0.2` and `libcublasLt.so.13.6.0.2` against pinned
-per-architecture SHA-256 digests (`aarch64` and `x86_64`), plus the full NEEDED-chain and
-userspace `mlx5` provider check; that check must also pass on a loaded image.
+The runtime pins `libnccl2=2.28.9-1+cuda13.0` (`NCCL_VERSION`, matching the `cuda:13.0.1` base on both
+`amd64` and `arm64`/`sbsa` so `apt-get` does not drift to newer `+cuda13.5` packages) and installs
+[`scripts/libproof.sh`](../scripts/libproof.sh) at `/opt/tensorfold/share/libproof.sh`, verifying
+`libcublas.so.13.6.0.2` and `libcublasLt.so.13.6.0.2` against pinned per-architecture SHA-256 digests
+(`aarch64` and `x86_64`, parameterized by `CUBLAS_VERSION`), plus the full NEEDED-chain and userspace
+`mlx5` provider check; that check must also pass on a loaded image.
 
 ```bash
-# Example: build on x86_64 for RTX PRO 6000 Blackwell (sm_120)
-CUDA_SM=120 scripts/build-native.sh -t tensorfold-dsv41:sm120
-# (equivalently: scripts/build-native.sh --build-arg CUDA_SM=120 -t tensorfold-dsv41:sm120)
+# Example: build on x86_64 for RTX PRO 6000 Blackwell (sm_120) with SHA-NI enabled
+CUDA_SM=120 ZIG_CPU=baseline+sha+aes scripts/build-native.sh -t tensorfold-dsv41:sm120
+# (equivalently: scripts/build-native.sh --build-arg CUDA_SM=120 --build-arg ZIG_CPU=baseline+sha+aes -t tensorfold-dsv41:sm120)
 scripts/check-zig-image.sh tensorfold-dsv41:sm120
 ```
 
@@ -131,6 +139,9 @@ Enumerate with the actual native image and serving environment. `scripts/run-zig
 `tf-dsv41 aot-needs SIGS OUT` with no GPU exposed, then checks every specialization against the local AOT manifest
 and required cubins. The native tool takes two file arguments; the old optional third-argument coverage behavior
 is not assumed. Regenerate after changing context, slots, prefill, drafting, images or any engine control.
+A clean-room compile with `TF_DSV41_KV_SPLIT=0` and `TF_DSV41_IMAGES=native` emits **139** Triton AOT
+cubins; a combined bundle that holds the union of `KV_SPLIT=0` and `KV_SPLIT=1` profiles contains **161**
+cubins (both satisfy `KV_SPLIT=0` `--check-aot`).
 
 After generating the complete assets, on each node:
 
@@ -198,8 +209,9 @@ See [OPERATIONS](OPERATIONS.md) for supervisor and optional guard behavior.
 
 Copy `config/prod-zig-rtx-pro6000-tp2.env.example` to ignored `config/prod-zig.env` for single-host
 RTX deployments without InfiniBand (default example: 2x RTX PRO 6000 Blackwell `sm_120`, `x86_64`,
-`TP=2`, PCIe, `1M` context, `TF_COMM_BACKEND=mailbox` over pinned host `/dev/shm` via `--ipc=host`
-with `TF_TP_INBOX=host`, or `TF_COMM_BACKEND=nccl`).
+`TP=2`, PCIe, `1M` context, `TF_COMM_BACKEND=mailbox` with `TF_TP_INBOX=auto` — card-memory CUDA IPC P2P
+when supported, falling back to pinned host `/dev/shm` via `--ipc=host` — or `TF_TP_INBOX=host` /
+`TF_COMM_BACKEND=nccl`).
 
 - **GPU subset selection:** set `GPU_DEVICES=0,1` (or `CUDA_VISIBLE_DEVICES`; default `all`) to
   pass `--gpus '"device=0,1"'` and leave busy GPUs untouched. Inside Docker the selected subset is
@@ -218,7 +230,18 @@ with `TF_TP_INBOX=host`, or `TF_COMM_BACKEND=nccl`).
   and `TF_DSV41_KV_SPLIT=0`.
 - **SM-specific Triton AOT cubins:** on first run for a new SM (e.g. `CUDA_SM=120`), compile cubins
   into a fresh `ASSETS_DIR` with `triton_fill.py compile --arch "${CUDA_SM:-121}"` (do not reuse
-  `sm_121` cubins on `sm_120`).
+  `sm_121` cubins on `sm_120`). Expect **139** cubins for a clean-room `KV_SPLIT=0` +
+  `TF_DSV41_IMAGES=native` compile (vs **161** in a `KV_SPLIT=0` + `KV_SPLIT=1` union bundle).
+- **`calib-zig-*.json` when switching transports:** `calib-zig-*.json`'s `meta.shape` omits
+  `TF_COMM_BACKEND` and `TF_TP_INBOX`. Clear or move `$STATE_DIR/calib-zig` before changing
+  transports or inbox modes so stale timings from one transport are not reused on another.
+- **Bootstrap plan port (`TF_TP_PORT + 7`):** rank 0 also listens on `TF_TP_PLAN_PORT` (default
+  `TF_TP_PORT + 7`, i.e. `29578` when `TF_TP_PORT=29571`) for the follower bootstrap link alongside
+  `TF_TP_PORT`. Keep both ports free (and open across hosts in multi-host setups).
+- **`sm_120` dense table and shared-memory notes:** the shipped `sm_121`-tuned
+  `config/pfdense-table.json` runs cleanly on `sm_120`. At startup on `sm_120`, 7 `dsv41_x3gm`
+  `gm_kernel` variants are expected to be refused for exceeding `sm_120`'s `101,376`-byte
+  shared-memory limit (`shared > 101376` B); the engine selects eligible variants automatically.
 
 ```bash
 # Single-host TP=X lifecycle (shared CONFIG, MODEL_DIR, ENGRAM_DIR, ASSETS_DIR, STATE_DIR, CACHE_DIR)
@@ -238,6 +261,48 @@ data directories (name it without credential labels such as `key`/`secret`, e.g.
 `scripts/run-zig.sh` validates it and bind-mounts it read-only at `/run/tensorfold/rank-key` on
 every rank; required by `1ce28b9630` for non-loopback bootstrap, not needed for single-host
 loopback).
+
+## Bare-metal (rootless, without Docker)
+
+On hosts without `docker` group access, build into a user-writable `NATIVE_PREFIX` (default
+`/opt/tensorfold`) using a local CUDA toolkit (e.g. 13.0+), Zig `0.17.0`, `cmake`, `make`, `python3`,
+and `nasm` (on `x86_64`), following the build commands in [`docker/zig/Dockerfile`](../docker/zig/Dockerfile):
+
+1. Fetch and verify the pinned patched source with `docker/zig/fetch-source.sh`.
+2. Compile `tp_mailbox.fatbin` into `"$NATIVE_PREFIX/share/tp_mailbox.fatbin"`, build
+   `zig build dsv41-serve -Dsm="$CUDA_SM" -Dcpu="$ZIG_CPU" -Doptimize=ReleaseSafe --prefix "$NATIVE_PREFIX"`,
+   and install `libtfgrammar.so`, `libturbojpeg.so.0`, and `libwebpdecoder.so.3` into `"$NATIVE_PREFIX/lib"`.
+3. Verify shared libraries with the standalone [`scripts/libproof.sh`](../scripts/libproof.sh) (it
+   accepts an install prefix, honors `LD_LIBRARY_PATH` in addition to `ldconfig -p`, and checks the
+   pinned `CUBLAS_VERSION` SHA-256 digests):
+
+```bash
+export NATIVE_PREFIX=/absolute/tensorfold-prefix
+export LD_LIBRARY_PATH="$NATIVE_PREFIX/lib:/path/to/cuda-13.3-cublas-and-nccl-lib:${LD_LIBRARY_PATH:-}"
+scripts/libproof.sh "$NATIVE_PREFIX"
+```
+
+4. Reuse the same `config/prod-zig.env` with [`scripts/run-zig-native.sh`](../scripts/run-zig-native.sh).
+   It does not require `IMAGE` (or `PREPARED_DIR` when `TF_DSV41_PREPARED` is unset), maps container mount
+   paths (`/model`, `/engram`, `/assets`, `/prepared`, `/sessions`, `/state`, `/cache`) to their host
+   directories, exports `CUDA_VISIBLE_DEVICES` from `GPU_DEVICES`, prepends `"$NATIVE_PREFIX/lib"` to
+   `LD_LIBRARY_PATH`, defaults `TF_EXPERIMENTAL=deepseek`, `NCCL_CUMEM_ENABLE=0`, and
+   `NCCL_CUMEM_HOST_ENABLE=0`, and forwards all pinned engine settings from `config/tensorfold-settings.txt`
+   (including `TF_DSV41_ENGRAM_CACHE`):
+
+```bash
+# Single-host TP=2 without Docker
+NATIVE_PREFIX="$NATIVE_PREFIX" TF_TP_DEVICE=1 scripts/run-zig-native.sh 1 --dry-run
+NATIVE_PREFIX="$NATIVE_PREFIX" TF_TP_DEVICE=0 scripts/run-zig-native.sh 0 --check-aot
+NATIVE_PREFIX="$NATIVE_PREFIX" TF_TP_DEVICE=1 scripts/run-zig-native.sh 1 &
+NATIVE_PREFIX="$NATIVE_PREFIX" TF_TP_DEVICE=0 scripts/run-zig-native.sh 0
+```
+
+If you invoke `tensorfold-dsv41` or `tf-dsv41` directly without `scripts/run-zig.sh` or
+`scripts/run-zig-native.sh`, export `TF_EXPERIMENTAL=deepseek`, `NCCL_CUMEM_ENABLE=0`,
+`NCCL_CUMEM_HOST_ENABLE=0`, `TF_TP_KERNEL_IMAGE="$NATIVE_PREFIX/share/tp_mailbox.fatbin"`, and every
+profile setting you rely on (including `TF_DSV41_ENGRAM_CACHE`) yourself — otherwise the engine
+refuses to start (`TF_EXPERIMENTAL`) or silently falls back to defaults.
 
 ## Optional preflight
 
