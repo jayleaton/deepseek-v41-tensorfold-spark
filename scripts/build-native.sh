@@ -64,5 +64,6 @@ build_args=(--build-arg "TENSORFOLD_REV=$rev" --build-arg "TENSORFOLD_REPO=$repo
 [[ -z "${CUDA_SM:-}" ]] || build_args+=(--build-arg "CUDA_SM=$CUDA_SM")
 [[ -z "${ARCH:-}" ]] || build_args+=(--build-arg "ARCH=$ARCH")
 [[ -z "${ZIG_CPU:-}" ]] || build_args+=(--build-arg "ZIG_CPU=$ZIG_CPU")
+[[ -z "${ZIG_OPT:-}" ]] || build_args+=(--build-arg "ZIG_OPT=$ZIG_OPT")
 [[ -z "${NCCL_VERSION:-}" ]] || build_args+=(--build-arg "NCCL_VERSION=$NCCL_VERSION")
 safe_command docker build -f docker/zig/Dockerfile "${build_args[@]}" "$@" "$context"

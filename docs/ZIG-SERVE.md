@@ -36,10 +36,14 @@ baked-in `ENV` or entrypoint is refused; only the digest is printed. The image I
 overlay2 the config digest, so one loaded image has two IDs on a mixed pair. Build on the target architecture (`aarch64` or `x86_64`) with Docker/NVIDIA build tools.
 `ARCH` / `ZIG_TARGET` / `ZIG_CPU` are auto-derived from `TARGETARCH` / `uname -m` (`aarch64-linux-gnu`
 with `baseline+sha2+aes` on ARM64; `x86_64-linux-gnu` with portable `baseline` on x86_64 so pre-Ice-Lake
-CPUs stay supported). On AMD Zen 1+ or Intel Ice Lake+ `x86_64` hosts, pass `ZIG_CPU=baseline+sha+aes`
-(via env to `scripts/build-native.sh` or `--build-arg ZIG_CPU=baseline+sha+aes`) to enable SHA-NI/AES-NI,
-which cuts the `~370 s` single-threaded pack SHA-256 hash during boot when `TF_DSV41_SESSION_DISK` is set
-without `TF_DSV41_PREPARED` (you can also pass `x86_64_v3` or a custom target if desired).
+CPUs stay supported). Zig `0.17.0`'s `std.crypto.hash.sha2` (`sha2.zig`) gates `x86_64` SHA-NI on
+**both** `.sha` and `.avx2`, so `baseline+sha+aes` silently compiles software SHA-256. On AMD Zen 1+ /
+EPYC or Intel Ice Lake+ / Alder Lake+ / Xeon hosts with AVX2+SHA-NI, pass `ZIG_CPU=x86_64_v3+sha+aes`
+(or `baseline+sha+avx2+aes`, or single-host `native`, via env to `scripts/build-native.sh` or
+`--build-arg ZIG_CPU=...`) to enable hardware SHA-NI/AES-NI, which cuts the `~370 s` single-threaded
+pack SHA-256 hash during boot when `TF_DSV41_SESSION_DISK` is set without `TF_DSV41_PREPARED` (and when
+`TF_DSV41_PREPARED` hashes the pack on boot). `ZIG_OPT` defaults to `ReleaseSafe`; pass
+`ZIG_OPT=ReleaseFast` (via env or `--build-arg ZIG_OPT=ReleaseFast`) to build without runtime safety checks.
 `--build-arg CUDA_SM=<80|89|90|120|121>` (or env `CUDA_SM=...`, default `121` for DGX Spark) sets
 the target SM for both `tp_mailbox.fatbin` and `-Dsm=...` (DeepSeek-V4.1's native CUDA kernels
 require `sm >= 90` — `90`, `120`, `121`; `sm_80`/`sm_89` are refused at runtime with
@@ -56,9 +60,10 @@ The runtime pins `libnccl2=2.28.9-1+cuda13.0` (`NCCL_VERSION`, matching the `cud
 `mlx5` provider check; that check must also pass on a loaded image.
 
 ```bash
-# Example: build on x86_64 for RTX PRO 6000 Blackwell (sm_120) with SHA-NI enabled
-CUDA_SM=120 ZIG_CPU=baseline+sha+aes scripts/build-native.sh -t tensorfold-dsv41:sm120
-# (equivalently: scripts/build-native.sh --build-arg CUDA_SM=120 --build-arg ZIG_CPU=baseline+sha+aes -t tensorfold-dsv41:sm120)
+# Example: build on x86_64 for RTX PRO 6000 Blackwell (sm_120) with hardware SHA-NI enabled
+CUDA_SM=120 ZIG_CPU=x86_64_v3+sha+aes scripts/build-native.sh -t tensorfold-dsv41:sm120
+# (equivalently: scripts/build-native.sh --build-arg CUDA_SM=120 --build-arg ZIG_CPU=x86_64_v3+sha+aes -t tensorfold-dsv41:sm120;
+#  add ZIG_OPT=ReleaseFast to drop runtime safety checks, or ZIG_CPU=native for single-host builds)
 scripts/check-zig-image.sh tensorfold-dsv41:sm120
 ```
 
@@ -270,7 +275,9 @@ and `nasm` (on `x86_64`), following the build commands in [`docker/zig/Dockerfil
 
 1. Fetch and verify the pinned patched source with `docker/zig/fetch-source.sh`.
 2. Compile `tp_mailbox.fatbin` into `"$NATIVE_PREFIX/share/tp_mailbox.fatbin"`, build
-   `zig build dsv41-serve -Dsm="$CUDA_SM" -Dcpu="$ZIG_CPU" -Doptimize=ReleaseSafe --prefix "$NATIVE_PREFIX"`,
+   `zig build dsv41-serve -Dsm="$CUDA_SM" -Dcpu="$ZIG_CPU" -Doptimize="${ZIG_OPT:-ReleaseSafe}" --prefix "$NATIVE_PREFIX"`
+   (use `ZIG_CPU=x86_64_v3+sha+aes`, `baseline+sha+avx2+aes`, or `native` on `x86_64` for hardware SHA-NI;
+   optional `ZIG_OPT=ReleaseFast`),
    and install `libtfgrammar.so`, `libturbojpeg.so.0`, and `libwebpdecoder.so.3` into `"$NATIVE_PREFIX/lib"`.
 3. Verify shared libraries with the standalone [`scripts/libproof.sh`](../scripts/libproof.sh) (it
    accepts an install prefix, honors `LD_LIBRARY_PATH` in addition to `ldconfig -p`, and checks the

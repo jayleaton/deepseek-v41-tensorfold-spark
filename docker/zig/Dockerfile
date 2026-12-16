@@ -15,6 +15,7 @@ ARG ZIG_URL=
 ARG ZIG_SHA256=
 ARG ZIG_TARGET=
 ARG ZIG_CPU=
+ARG ZIG_OPT=ReleaseSafe
 ARG XGRAMMAR_TAG=v0.2.8
 ARG XGRAMMAR_COMMIT=97787376faee5ed8466cfad57c99855e4ce2f6aa
 ARG JPEG_TURBO_VERSION=3.1.4.1
@@ -30,9 +31,12 @@ COPY docker/zig/source/ /engine-source/
 COPY patches/ /ctx/recipe/patches/
 RUN set -eu; if [ -n "$TENSORFOLD_TREE" ]; then set -- /ctx/recipe/patches "$TENSORFOLD_PATCHES" "$TENSORFOLD_TREE"; fi; \
     bash /ctx/recipe/docker/zig/fetch-source.sh "$TENSORFOLD_REV" /ctx/src /engine-source/engine.bundle "$TENSORFOLD_REPO" "$@"
-# Keep x86_64 ZIG_CPU portable (pre-Ice-Lake CPUs lack SHA-NI). Pass ZIG_CPU=baseline+sha+aes on AMD Zen 1+ /
-# Intel Ice Lake+ to cut ~370 s single-threaded pack SHA-256 boot hashing when TF_DSV41_SESSION_DISK
-# is set without TF_DSV41_PREPARED.
+# Keep x86_64 ZIG_CPU portable (pre-Ice-Lake CPUs lack SHA-NI). Zig 0.17.0's std.crypto.hash.sha2
+# (sha2.zig) gates x86_64 SHA-NI on both .sha and .avx2, so baseline+sha+aes silently compiles
+# software SHA-256. Pass ZIG_CPU=x86_64_v3+sha+aes (portable across AMD Zen 1+ / Intel Ice Lake+ /
+# Alder Lake+ / EPYC / Xeon with AVX2+SHA-NI), baseline+sha+avx2+aes, or native (single-host) to
+# cut ~370 s single-threaded pack SHA-256 boot hashing when TF_DSV41_SESSION_DISK is set without
+# TF_DSV41_PREPARED. Set ZIG_OPT=ReleaseFast (default ReleaseSafe) to drop runtime safety checks.
 RUN set -eu; \
     raw_arch="${ARCH:-${TARGETARCH:-$(uname -m)}}"; \
     case "$raw_arch" in \
@@ -66,12 +70,16 @@ RUN set -eu; . /opt/zig-target.env; \
     if [ "$CUDA_SM" -lt 90 ]; then \
         echo "note: CUDA_SM=$CUDA_SM builds, but DeepSeek-V4.1 native CUDA kernels require sm >= 90 at runtime (DeepSeekRequiresSm90)" >&2; \
     fi; \
+    case "$ZIG_OPT" in \
+        Debug|ReleaseSafe|ReleaseFast|ReleaseSmall|debug|safe|fast|small) ;; \
+        *) echo "unsupported ZIG_OPT=$ZIG_OPT (expected Debug, ReleaseSafe, ReleaseFast, or ReleaseSmall)" >&2; exit 2 ;; \
+    esac; \
     test "$(cat .zig-version)" = "$ZIG_VERSION"; \
     nvcc -fatbin -O3 -std=c++17 -gencode="arch=compute_${CUDA_SM},code=sm_${CUDA_SM}" \
         -o /tp_mailbox.fatbin zig/src/fabric/tp/mailbox.cu; \
     zig build dsv41-serve -Dtarget="$ZIG_TARGET" -Dcpu="$ZIG_CPU" \
         -Dnvcc=/usr/local/cuda/bin/nvcc -Ddsv41-nvcc=/usr/local/cuda/bin/nvcc \
-        -Dtp-fatbin=/tp_mailbox.fatbin -Dsm="$CUDA_SM" -Doptimize=ReleaseSafe -j2 --prefix /out; \
+        -Dtp-fatbin=/tp_mailbox.fatbin -Dsm="$CUDA_SM" -Doptimize="$ZIG_OPT" -j2 --prefix /out; \
     test -x /out/bin/tensorfold-dsv41 && test -x /out/bin/tf-dsv41
 # The engine loads these from lib/ beside bin/ (packaging/RUNTIME.md): libtfgrammar for structured output and required
 # tool calls (HTTP 400 without it), over the xgrammar release the engine pins; the pinned JPEG and WebP decoders for

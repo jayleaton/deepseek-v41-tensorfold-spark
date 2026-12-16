@@ -259,18 +259,22 @@ def test_runtime_image_carries_the_compute_lane_interpreter():
     assert 'COPY scripts/libproof.sh /opt/tensorfold/share/libproof.sh' in runtime
 
 
-def test_build_forwards_zig_cpu_and_nccl_version(tmp_path):
+def test_build_forwards_zig_cpu_opt_and_nccl_version(tmp_path):
     recipe, tools = _build_recipe(tmp_path, 'b' * 40)
     argv = tmp_path / 'argv.json'
     env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'], DOCKER_ARGV=str(argv),
-               ZIG_CPU='baseline+sha+aes', NCCL_VERSION='2.28.9-1+cuda13.0')
+               ZIG_CPU='x86_64_v3+sha+aes', ZIG_OPT='ReleaseFast', NCCL_VERSION='2.28.9-1+cuda13.0')
     env.pop('TENSORFOLD_SOURCE', None)
     result = subprocess.run(['bash', 'scripts/build-native.sh', '-t', 'fixture:local'], cwd=recipe, env=env,
                             capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stderr
     call = json.loads(argv.read_text())
-    assert 'ZIG_CPU=baseline+sha+aes' in call
+    assert 'ZIG_CPU=x86_64_v3+sha+aes' in call
+    assert 'ZIG_OPT=ReleaseFast' in call
     assert 'NCCL_VERSION=2.28.9-1+cuda13.0' in call
+    dockerfile = (ROOT / 'docker/zig/Dockerfile').read_text()
+    assert 'ARG ZIG_OPT=ReleaseSafe' in dockerfile
+    assert '-Doptimize="$ZIG_OPT"' in dockerfile
 
 
 def test_libproof_rejects_unpinned_cublas_and_honors_prefix_and_ld_library_path(tmp_path):
