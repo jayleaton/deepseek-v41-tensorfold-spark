@@ -322,6 +322,11 @@ refuses to start (`TF_EXPERIMENTAL`) or silently falls back to defaults.
   (64 MiB/req), and `TF_DSV41_VISION_MAX_ROWS=51200` (plus `--max-rows 51200` on the sidecar) above
   the default `16 MiP` / `40000`, because `image_share=request` divides the request budget by
   `n_images`.
+- **Sidecar LRU cache:** `scripts/vision/vision_encoder.py` caches encoded BF16 spans in host RAM
+  (zero GPU VRAM; ~10 MiB per 1,024-token page), defaulting to `128` entries / `1024` MiB. Override
+  via `TF_VISION_CACHE_ENTRIES` / `TF_VISION_CACHE_MIB` or `--cache-entries` / `--cache-mib` (CLI
+  flags override env; `0` disables). `config/prod-zig-rtx-pro6000-tp2.env.example` sets `512` /
+  `4096` (~409 pages) for discrete-GPU hosts with ample host RAM.
 - **Engram lazy-init logs with cached calibration:** when booting with an existing cached
   `calib-zig-*.json`, Engram lazy-init log lines (`engram: rows from ...` / `engram gate: on`)
   appear on the first incoming request rather than during startup.

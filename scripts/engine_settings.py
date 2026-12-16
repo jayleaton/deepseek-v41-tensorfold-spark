@@ -79,9 +79,10 @@ RANK_LOCAL = frozenset({
 })
 # Recipe settings that become engine flags or host behaviour, never forwarded by name. TF_CUDA_COMPAT is the image's
 # own (docker/compat/tf-compat-entry reads it, the engine does not); scripts/run-zig.sh checks it and passes its value.
+# TF_VISION_CACHE_ENTRIES and TF_VISION_CACHE_MIB configure the standalone vision sidecar (scripts/vision/vision_encoder.py).
 RECIPE_NAMES = frozenset({"TF_DSV41_THINKING", "TF_DSV41_DEFAULT_EFFORT", "TF_DSV41_LAUNCH_T0",
                           "TF_NATIVE_REQUIRE_FILE", "TENSORFOLD_SOURCE", "TENSORFOLD_REV", "TF_SRC",
-                          "TF_CUDA_COMPAT"})
+                          "TF_CUDA_COMPAT", "TF_VISION_CACHE_ENTRIES", "TF_VISION_CACHE_MIB"})
 RECIPE_PREFIXES = ("TF_SAFE_",)
 # Profile names the pinned engine no longer reads: the replacement, or why the line goes.
 LEGACY = {

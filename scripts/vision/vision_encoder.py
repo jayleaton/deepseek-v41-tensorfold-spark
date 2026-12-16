@@ -48,6 +48,21 @@ import torch
 from PIL import Image
 
 Image.MAX_IMAGE_PIXELS = 40_000_000
+DEFAULT_CACHE_ENTRIES = 128
+DEFAULT_CACHE_MIB = 1024
+
+
+def _env_cache_int(parser: argparse.ArgumentParser, name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        parser.error(f"invalid {name}: expected a non-negative integer")
+    if val < 0:
+        parser.error(f"invalid {name}: expected a non-negative integer")
+    return val
 
 
 def parse_args(argv=None):
@@ -60,10 +75,25 @@ def parse_args(argv=None):
     p.add_argument("--max-rows", type=int, default=40000, help="Max total visual rows per RPC request")
     p.add_argument("--max-bytes", type=int, default=32 << 20, help="Max decoded bytes per image")
     p.add_argument("--idle-unload-s", type=float, default=0, help="Unload weights after N idle seconds (0: keep)")
-    p.add_argument("--cache-entries", type=int, default=64, help="Max encoded images kept in LRU cache (0: disable)")
-    p.add_argument("--cache-mib", type=int, default=512, help="Max total BF16 MiB kept in LRU cache (0: disable)")
+    p.add_argument(
+        "--cache-entries",
+        type=int,
+        default=None,
+        help=f"Max encoded images kept in LRU cache (0: disable; default: {DEFAULT_CACHE_ENTRIES}, env: TF_VISION_CACHE_ENTRIES)",
+    )
+    p.add_argument(
+        "--cache-mib",
+        type=int,
+        default=None,
+        help=f"Max total BF16 MiB kept in LRU cache (0: disable; default: {DEFAULT_CACHE_MIB}, env: TF_VISION_CACHE_MIB)",
+    )
     p.add_argument("--preload", action="store_true", help="Load weights before accepting connections")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.cache_entries is None:
+        args.cache_entries = _env_cache_int(p, "TF_VISION_CACHE_ENTRIES", DEFAULT_CACHE_ENTRIES)
+    if args.cache_mib is None:
+        args.cache_mib = _env_cache_int(p, "TF_VISION_CACHE_MIB", DEFAULT_CACHE_MIB)
+    return args
 
 
 def load_vision_args(model_dir: str, inf_dir: str) -> SimpleNamespace:
@@ -181,8 +211,10 @@ class EncoderService:
         # worker threads otherwise retain per-thread cuBLAS workspaces across concurrent requests.
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vision-gpu")
         # Bounded in-memory LRU cache, accessed exclusively on the single persistent worker thread.
-        self.cache_max_entries = max(0, int(getattr(opts, "cache_entries", 64)))
-        self.cache_max_bytes = max(0, int(getattr(opts, "cache_mib", 512))) << 20
+        entries = getattr(opts, "cache_entries", DEFAULT_CACHE_ENTRIES)
+        mib = getattr(opts, "cache_mib", DEFAULT_CACHE_MIB)
+        self.cache_max_entries = max(0, int(DEFAULT_CACHE_ENTRIES if entries is None else entries))
+        self.cache_max_bytes = max(0, int(DEFAULT_CACHE_MIB if mib is None else mib)) << 20
         self._cache: OrderedDict[tuple[bytes, int, bool], tuple[int, list[int], int, bytes]] = OrderedDict()
         self._cache_bytes = 0
         self.last = time.time()
