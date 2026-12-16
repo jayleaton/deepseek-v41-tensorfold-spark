@@ -598,3 +598,61 @@ def test_run_zig_local_dry_run_and_gpu_count(launcher, tmp_path):
     bad = subprocess.run(["bash", "scripts/run-zig-local.sh", "--dry-run"],
                          cwd=ROOT, env=local_env, text=True, capture_output=True)
     assert bad.returncode == 2 and "need at least TF_TP_WORLD=2" in bad.stderr
+    # Explicitly empty CUDA_VISIBLE_DEVICES="" is refused rather than treated as all.
+    vals.pop("GPU_DEVICES")
+    cfg.write_text("".join(f"{k}={v}\n" for k, v in vals.items()))
+    empty_env = dict(local_env, CUDA_VISIBLE_DEVICES="")
+    e_single = subprocess.run(["bash", "scripts/run-zig.sh", "0", "--dry-run"],
+                              cwd=ROOT, env=empty_env, text=True, capture_output=True)
+    assert e_single.returncode == 2 and "GPU_DEVICES must be" in e_single.stderr
+    e_local = subprocess.run(["bash", "scripts/run-zig-local.sh", "--dry-run"],
+                             cwd=ROOT, env=empty_env, text=True, capture_output=True)
+    assert e_local.returncode == 2 and "need at least TF_TP_WORLD=2" in e_local.stderr
+
+
+def test_rank_group_file_bind_mounted_and_validated(launcher, tmp_path):
+    env, argv_file, values = launcher
+    key_file = tmp_path / "rank-group"
+    key_file.write_text("shared-bootstrap-material\n")
+    key_file.chmod(0o600)
+    with Path(env["CONFIG"]).open("a") as stream:
+        stream.write(f"TF_RANK_SECRET_FILE={key_file}\n")
+    for rank in ("0", "1"):
+        res = subprocess.run(["bash", "scripts/run-zig.sh", rank, "--dry-run"],
+                             cwd=ROOT, env=env, text=True, capture_output=True)
+        assert res.returncode == 0, res.stderr
+        argv = shlex.split(res.stdout)
+        assert f"{key_file}:/run/tensorfold/rank-key:ro" in argv
+        assert "TF_RANK_SECRET_FILE=/run/tensorfold/rank-key" in argv
+    # Omitted on --check-aot (host-only, no container mount of secret file).
+    (Path(values["ASSETS_DIR"]) / "sigs.json").write_text("{}")
+    aot = subprocess.run(["bash", "scripts/run-zig.sh", "0", "--check-aot"],
+                         cwd=ROOT, env=env, text=True, capture_output=True)
+    assert aot.returncode == 44, aot.stderr
+    assert "rank-key" not in argv_file.read_text()
+    # Loose permissions rejected.
+    key_file.chmod(0o644)
+    bad_mode = subprocess.run(["bash", "scripts/run-zig.sh", "0", "--dry-run"],
+                              cwd=ROOT, env=env, text=True, capture_output=True)
+    assert bad_mode.returncode == 2 and "mode 0600" in bad_mode.stderr
+    key_file.chmod(0o600)
+    # Credential-labeled filename rejected.
+    labeled = tmp_path / "rank.key"
+    labeled.write_text("shared-bootstrap-material\n")
+    labeled.chmod(0o600)
+    with Path(env["CONFIG"]).open("a") as stream:
+        stream.write(f"TF_RANK_SECRET_FILE={labeled}\n")
+    bad_name = subprocess.run(["bash", "scripts/run-zig.sh", "0", "--dry-run"],
+                              cwd=ROOT, env=env, text=True, capture_output=True)
+    assert bad_name.returncode == 2 and "credential label" in bad_name.stderr
+    # File inside a mounted data directory rejected.
+    state_dir = Path(values["STATE_DIR"])
+    state_dir.mkdir(exist_ok=True)
+    inside = state_dir / "rank-group"
+    inside.write_text("shared-bootstrap-material\n")
+    inside.chmod(0o600)
+    with Path(env["CONFIG"]).open("a") as stream:
+        stream.write(f"TF_RANK_SECRET_FILE={inside}\n")
+    bad_loc = subprocess.run(["bash", "scripts/run-zig.sh", "0", "--dry-run"],
+                             cwd=ROOT, env=env, text=True, capture_output=True)
+    assert bad_loc.returncode == 2 and "outside the checkout" in bad_loc.stderr

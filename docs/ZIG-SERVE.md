@@ -233,8 +233,11 @@ scripts/run-zig-local.sh stop         # stops rank 0 first (graceful drain), the
 For multi-host RTX rigs (Ethernet/RoCE), run `scripts/run-zig.sh <rank>` on each host with the
 rank-0 IP in `TF_TP_MASTER`, `TF_TP_LISTEN` set to rank 0's bind IP, `NCCL_SOCKET_IFNAME` set to
 the link interface, `TF_COMM_BACKEND=nccl` (or `roce` with `NCCL_IB_HCA` and `/dev/infiniband`),
-and a shared owner-only `TF_RANK_SECRET_FILE` mounted into each container (required by `1ce28b9630`
-for non-loopback bootstrap; single-host loopback needs none).
+and `TF_RANK_SECRET_FILE` pointing to a shared owner-only mode-`0600` file outside the checkout and
+data directories (name it without credential labels such as `key`/`secret`, e.g. `rank-group`;
+`scripts/run-zig.sh` validates it and bind-mounts it read-only at `/run/tensorfold/rank-key` on
+every rank; required by `1ce28b9630` for non-loopback bootstrap, not needed for single-host
+loopback).
 
 ## Optional preflight
 

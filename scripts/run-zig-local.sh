@@ -30,7 +30,7 @@ if ! [[ "$world" =~ ^[1-9][0-9]*$ ]] || (( world < 1 || world > 64 )); then
 fi
 prefix=${CONTAINER_PREFIX:-tensorfold-zig}
 [[ "$prefix" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || { echo 'invalid CONTAINER_PREFIX' >&2; exit 2; }
-gpu_devices=${GPU_DEVICES:-${CUDA_VISIBLE_DEVICES:-all}}
+gpu_devices=${GPU_DEVICES:-${CUDA_VISIBLE_DEVICES-all}}
 if [[ "$gpu_devices" != all ]]; then
     IFS=',' read -r -a gpu_list <<< "$gpu_devices"
     if (( ${#gpu_list[@]} < world )); then

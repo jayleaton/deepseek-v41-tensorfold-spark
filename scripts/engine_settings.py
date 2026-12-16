@@ -38,7 +38,7 @@ CALLER_EXPECTED = frozenset({"TF_EXPERIMENTAL", "NCCL_CUMEM_ENABLE", "NCCL_CUMEM
 LAUNCHER_OWNED = frozenset({
     "TF_TP_WORLD", "TF_TP_RANK", "TF_TP_DEVICE", "TF_TP_MASTER", "TF_TP_PORT", "TF_COMM_BACKEND",
     "TF_DSV41_ASSETS", "TF_DSV41_ENGRAM_DIR", "TF_TP_KERNEL_IMAGE",
-    "TF_CUDA_HOST_WFE", "TF_DSV41_L2PF_PACE_GBPS",
+    "TF_CUDA_HOST_WFE", "TF_DSV41_L2PF_PACE_GBPS", "TF_RANK_SECRET_FILE",
 })
 # The pair identity holds everything both ranks must agree on to start. The engine's
 # Config.digest (fabric/tp/config.zig) is only the minimum it checks after connecting;
@@ -52,7 +52,7 @@ DIGEST_FIELDS = frozenset({"world", "backend", "mailbox_max_bytes", "mailbox_ran
 # Config fields Bootstrap.open reads (bootstrap.zig:34-53): world, rank and master/port are
 # launcher-owned (master and port are hashed as transport); link_port is TF_TP_PLAN_PORT;
 # listen is rank 0's local bind address; connect_timeout_ns is this rank's own deadline (bootstrap.zig:26-30).
-BOOTSTRAP_FIELDS = frozenset({"world", "rank", "master", "listen", "link_port", "connect_timeout_ns"})
+BOOTSTRAP_FIELDS = frozenset({"world", "rank", "master", "listen", "link_port", "connect_timeout_ns", "secret"})
 TRANSPORT_COMMON = frozenset({
     # Config.digest / mailbox agreement inputs (world and backend are launcher-owned)
     "TF_TP_MAILBOX_MAX_KB", "TF_TP_MAILBOX_LL_KB", "TF_TP_MAILBOX_CE_KB", "TF_TP_INBOX",
@@ -68,7 +68,6 @@ TRANSPORT_COMMON = frozenset({
 # Per-rank settings, forwarded but not hashed, each shown per-rank by the engine source.
 RANK_LOCAL = frozenset({
     "TF_TP_LISTEN", "TF_TP_LINK",  # rank 0 bind address (config.zig:36); benchmark link label (config.zig:68)
-    "TF_RANK_SECRET_FILE",  # per-host path to the shared bootstrap key file (config.zig:200); bytes verified on connect
     "TF_TP_ROCE_CPU", "TF_TP_PLAN_PIN",  # thread placement on this host (tp.zig:80-81, roce opts .cpu)
     "TF_TP_PLAN_LINK", "TF_TP_PLAN_SPIN_US",  # only the follower's poll spin (config.zig plan_spin_ns)
     "TF_TP_ROCE_FAST", "TF_TP_ROCE_POLLERS", "TF_TP_ROCE_STAGGER_NS",  # config.zig: roce_fast is local

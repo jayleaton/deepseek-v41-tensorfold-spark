@@ -34,7 +34,7 @@ tp_device=${caller_tp_device:-${TF_TP_DEVICE:-0}}
 if ! [[ "$tp_device" =~ ^(0|[1-9][0-9]*)$ ]] || (( tp_device > 63 )); then
     echo 'TF_TP_DEVICE must be an integer in 0..63' >&2; exit 2
 fi
-gpu_devices=${GPU_DEVICES:-${CUDA_VISIBLE_DEVICES:-all}}
+gpu_devices=${GPU_DEVICES:-${CUDA_VISIBLE_DEVICES-all}}
 if [[ "$gpu_devices" == all ]]; then
     gpu_arg=all
 elif [[ "$gpu_devices" =~ ^[0-9]+(,[0-9]+)*$ || "$gpu_devices" =~ ^(GPU|MIG)-[0-9a-fA-F-]+(,(GPU|MIG)-[0-9a-fA-F-]+)*$ ]]; then
@@ -100,8 +100,11 @@ if [[ -n "${TF_CUDA_HOST_WFE:-}" ]]; then
     if [[ "$host_arch" == aarch64 || "$host_arch" == arm64 ]]; then
         export TF_CUDA_HOST_WFE
         envs+=(-e TF_CUDA_HOST_WFE)
-    elif [[ "$TF_CUDA_HOST_WFE" != 0 ]]; then
-        echo "note: omitting TF_CUDA_HOST_WFE on $host_arch (aarch64 only)" >&2
+    else
+        export -n TF_CUDA_HOST_WFE
+        if [[ "$TF_CUDA_HOST_WFE" != 0 ]]; then
+            echo "note: omitting TF_CUDA_HOST_WFE on $host_arch (aarch64 only)" >&2
+        fi
     fi
 fi
 if [[ -n "${TF_DSV41_L2PF_PACE_GBPS:-}" ]]; then
@@ -110,6 +113,7 @@ if [[ -n "${TF_DSV41_L2PF_PACE_GBPS:-}" ]]; then
         export TF_DSV41_L2PF_PACE_GBPS
         envs+=(-e TF_DSV41_L2PF_PACE_GBPS)
     else
+        export -n TF_DSV41_L2PF_PACE_GBPS
         echo "note: omitting GB10 TF_DSV41_L2PF_PACE_GBPS=150 on non-SM-121 host ($host_arch, CUDA_SM=${CUDA_SM:-unset})" >&2
     fi
 fi
@@ -143,14 +147,14 @@ args+=(--ulimit memlock=-1 --cap-add IPC_LOCK
        -e TF_TP_KERNEL_IMAGE=/opt/tensorfold/share/tp_mailbox.fatbin)
 [[ -z "${CPUSET_CPUS:-}" ]] || args+=(--cpuset-cpus "$CPUSET_CPUS")
 [[ -z "${TF_CUDA_COMPAT:-}" ]] || args+=(-e "TF_CUDA_COMPAT=$TF_CUDA_COMPAT")
-# Authentication belongs to the head server alone. The native engine reads the
-# restricted file itself; neither Docker environment nor argv carries its keys.
-if [[ "$serving" == 1 && -n "${NATIVE_AUTH_FILE:-}" ]]; then
-    # Its last check: a file named like a credential label (api-key, secret) makes the mount argument
+check_secret_mount() {
+    local var=$1 path=$2 dest=$3 example=$4
+    # A file named like a credential label (api-key, secret) makes the mount argument
     # "<path>:/run/...:ro" read as "name: value", which the argument check refuses; name it here instead.
     safe_command python3 -c '
 import os, stat, sys
-path, shared = sys.argv[1], [os.path.realpath(d) for d in sys.argv[2:] if d]
+var, path, dest, example = sys.argv[1:5]
+shared = [os.path.realpath(d) for d in sys.argv[5:] if d]
 try:
     if (not os.path.isabs(path) or any(c in path for c in ":\r\n")
             or os.path.realpath(path) != os.path.normpath(path)):
@@ -164,14 +168,24 @@ try:
     if any(os.path.commonpath([path, d]) == d for d in shared):
         raise ValueError
 except (OSError, ValueError):
-    raise SystemExit("NATIVE_AUTH_FILE must be a nonempty regular file with mode 0600, owned by you or root, at an absolute symlink-free path outside the checkout and the model, engram, assets, prepared, state and cache directories")
+    raise SystemExit(f"{var} must be a nonempty regular file with mode 0600, owned by you or root, at an absolute symlink-free path outside the checkout and the model, engram, assets, prepared, state and cache directories")
 sys.path.insert(0, "scripts")
 from redact import redact_argv
-mount = "%s:/run/tensorfold/auth-keys:ro" % path
+mount = f"{path}:{dest}:ro"
 if redact_argv(["-v", mount]) != ["-v", mount]:
-    raise SystemExit("NATIVE_AUTH_FILE has a file name that reads as a credential label, so its mount argument would be refused; rename the file, for example to keys")
-' "$NATIVE_AUTH_FILE" "$PWD" "$MODEL_DIR" "$ENGRAM_DIR" "$ASSETS_DIR" "$PREPARED_DIR" "$STATE_DIR" "$CACHE_DIR" || exit 2
+    raise SystemExit(f"{var} has a file name that reads as a credential label, so its mount argument would be refused; rename the file, for example to {example}")
+' "$var" "$path" "$dest" "$example" "$PWD" "$MODEL_DIR" "$ENGRAM_DIR" "$ASSETS_DIR" "$PREPARED_DIR" "$STATE_DIR" "$CACHE_DIR" || exit 2
+}
+# Authentication belongs to the head server alone. The native engine reads the
+# restricted file itself; neither Docker environment nor argv carries its keys.
+if [[ "$serving" == 1 && -n "${NATIVE_AUTH_FILE:-}" ]]; then
+    check_secret_mount NATIVE_AUTH_FILE "$NATIVE_AUTH_FILE" /run/tensorfold/auth-keys keys
     args+=(-v "$NATIVE_AUTH_FILE:/run/tensorfold/auth-keys:ro")
+fi
+# Multi-host TP bootstrap key (read by every rank; mounted read-only, never inside a shared data dir).
+if [[ "$mode" != --check-aot && "$mode" != --identity && -n "${TF_RANK_SECRET_FILE:-}" ]]; then
+    check_secret_mount TF_RANK_SECRET_FILE "$TF_RANK_SECRET_FILE" /run/tensorfold/rank-key rank-group
+    args+=(-v "$TF_RANK_SECRET_FILE:/run/tensorfold/rank-key:ro" -e TF_RANK_SECRET_FILE=/run/tensorfold/rank-key)
 fi
 args+=("$IMAGE")
 if [[ "$rank" == 0 ]]; then

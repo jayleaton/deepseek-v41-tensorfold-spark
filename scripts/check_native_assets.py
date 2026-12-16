@@ -101,6 +101,11 @@ def identity(args):
     profile = {k: os.environ[k] for k in engine_settings.forwarded(os.environ, settings)
                if not k.startswith('NCCL_') and k not in engine_settings.RANK_LOCAL
                and (backend == 'roce' or not k.startswith(('TF_TP_ROCE_', 'TF_ROCE')))}
+    # Launcher-gated knobs: run-zig.sh unexports them when omitted (e.g. non-aarch64 / non-GB10),
+    # so hashing exported non-empty values still catches pair drift on 2x DGX Spark.
+    for key in ('TF_CUDA_HOST_WFE', 'TF_DSV41_L2PF_PACE_GBPS'):
+        if key in settings and os.environ.get(key):
+            profile[key] = os.environ[key]
     transport = {key: os.environ.get(key, default) for key, default in
                  [('TF_COMM_BACKEND', 'roce'), ('TF_TP_MASTER', ''), ('TF_TP_PORT', '29571'),
                   ('TF_TP_WORLD', str(world))]}

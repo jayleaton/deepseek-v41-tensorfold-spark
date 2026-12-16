@@ -160,3 +160,14 @@ def test_identity_supports_arbitrary_valid_world(rank, monkeypatch):
     rank.rank = 0
     with pytest.raises(ValueError, match='invalid rank/world'):
         assets.identity(rank)
+
+
+def test_identity_hashes_exported_wfe_and_l2pf_pace(rank, monkeypatch):
+    monkeypatch.delenv('TF_CUDA_HOST_WFE', raising=False)
+    monkeypatch.delenv('TF_DSV41_L2PF_PACE_GBPS', raising=False)
+    base = assets.identity(rank)
+    monkeypatch.setenv('TF_CUDA_HOST_WFE', '1')
+    with_wfe = assets.identity(rank)
+    assert with_wfe != base
+    monkeypatch.setenv('TF_DSV41_L2PF_PACE_GBPS', '150')
+    assert assets.identity(rank) != with_wfe

@@ -74,6 +74,7 @@ def child_environment(env=None, secrets=()):
                                 'LIFECYCLE_LOCK', 'READY_TIMEOUT', 'OPS_COMMAND_TIMEOUT',
                                 'STOP_TIMEOUT', 'HTTP_TIMEOUT', 'HEALTH_URL', 'PORT', 'HOST',
                                 'CPUSET_CPUS', 'GPU_DEVICES', 'CUDA_VISIBLE_DEVICES',
+                                'CUDA_SM', 'ARCH',
                                 'TENSORFOLD_SOURCE', 'HOME', 'XDG_STATE_HOME'}):
                 raise ChildEnvironmentError('credential value refused in child configuration')
             continue

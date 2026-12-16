@@ -101,7 +101,10 @@ the 2.25 bpw EXL3 pack (`154.58 GiB`) plus packed Engram (`~188.8 GiB`), steady-
 **`~343.4 GiB`** (excluding optional prepared weights). Downloading one raw Engram shard at a time
 (`~94.4 GiB` each), packing all ranks for that layer, and passing `--remove-source` keeps peak
 temporary overhead to **1 raw shard (`~94.4 GiB`)** instead of both (`~188.8 GiB`) — peak Engram
-usage is `~283.3 GiB` while packing layer 14 (layer 1 packed + layer 14 raw + layer 14 packed):
+usage is `~283.3 GiB` while packing layer 14 (layer 1 packed + layer 14 raw + layer 14 packed).
+A single `320 GiB` free volume cannot hold both `MODEL_DIR` and `ENGRAM_DIR` together (`~343.4 GiB`
+steady-state, `~437.8 GiB` peak if combined); place them on separate volumes (or keep only
+`ENGRAM_DIR`'s `~283.3 GiB` peak on that volume):
 
 ```bash
 WORLD=2

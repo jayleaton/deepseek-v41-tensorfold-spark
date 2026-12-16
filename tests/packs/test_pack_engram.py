@@ -139,3 +139,13 @@ def test_pack_layer_and_remove_source(tmp_path):
     assert not (tmp_path / 'shard-l1.safetensors').exists()
     assert (tmp_path / 'shard-l14.safetensors').exists()
     assert sorted(p.name for p in out.iterdir()) == ['engram-l1-r0of2.bin', 'engram-l1-r1of2.bin']
+    # Intra-src symlink: unlinks the symlink itself without deleting its target.
+    real_l14 = tmp_path / 'blob-l14.safetensors'
+    (tmp_path / 'shard-l14.safetensors').rename(real_l14)
+    (tmp_path / 'shard-l14.safetensors').symlink_to(real_l14)
+    ok14 = subprocess.run([sys.executable, str(SCRIPT), '--src', str(tmp_path), '--config', str(cfg_path),
+                           '--out', str(out), '--world', '2', '--all-ranks', '--layer', '14', '--remove-source'],
+                          capture_output=True, text=True)
+    assert ok14.returncode == 0, ok14.stderr
+    assert not (tmp_path / 'shard-l14.safetensors').is_symlink()
+    assert real_l14.is_file()

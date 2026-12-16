@@ -179,11 +179,14 @@ def _remove_unneeded_shards(src: Path, wmap: dict, layer: int, remaining_layers:
     for rel in layer_shards(wmap, layer):
         if rel in still_needed:
             continue
-        target = (src / rel).resolve()
-        if os.path.commonpath([str(src_root), str(target)]) != str(src_root) or not target.is_file():
+        link = src / rel
+        target = link.resolve()
+        if any(os.path.commonpath([str(src_root), str(p)]) != str(src_root)
+               for p in (link.parent.resolve(), target)):
             continue
-        target.unlink()
-        print(f"  removed source: {rel}")
+        if link.is_symlink() or link.is_file():
+            link.unlink()
+            print(f"  removed source: {rel}")
 
 
 def pack(
