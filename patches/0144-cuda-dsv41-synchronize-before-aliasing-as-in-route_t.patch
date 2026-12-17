@@ -1,0 +1,23 @@
+From be96bbf3bf83e55af4b41d85ad66bd7a468b3068 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 03:50:55 +0700
+Subject: [PATCH 144/145] cuda(dsv41): synchronize before aliasing as in
+ route_tc_kernel
+
+Add __syncthreads() inside the CTA-uniform if (a.select) guard immediately before calling tail_body in route_tc_kernel (router_tc.cuh), making the SMEM barrier explicit before aliasing as into tail_body's sh and last_sh even if TC_KS were odd or KMAX >= 31 (zero cost when a.select == 0; 107r / 1 bar / 49,152 B SMEM / 0-0-0 spills unchanged).
+---
+ zig/kernels/cuda/deepseek_v41/router_tc.cuh | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/router_tc.cuh b/zig/kernels/cuda/deepseek_v41/router_tc.cuh
+index 18ad77a63f..ef0e2c4d80 100644
+--- a/zig/kernels/cuda/deepseek_v41/router_tc.cuh
++++ b/zig/kernels/cuda/deepseek_v41/router_tc.cuh
+@@ -138,6 +138,7 @@ __global__ void __launch_bounds__(TC_NT, 2) route_tc_kernel(const Args a) {
+     }
+     static_assert(sizeof(as) >= (TC_BM * (KMAX + 1) + 1) * sizeof(int), "the tail's picks fit the staged x");
+     if (a.select) {
++        __syncthreads();
+         int* sh = reinterpret_cast<int*>(&as[0][0][0]);
+         tail_body<TC_NT / 32, false>(a, r0, nr, tid, sh, sh[TC_BM * (KMAX + 1)]);
+     }

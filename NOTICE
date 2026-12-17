@@ -437,6 +437,36 @@ MiaAI-Lab DeepSeek-V4.1-Flash-1214 2x DGX Sparks recipe (patches/0021, patches/0
       deterministic multi-CTA (G <= 48) 3-launch tf_dsv41_x3gm_plan_{hist,scan,scatter} (100,352 B
       lazy scratch for pairs > 4096) plus warp-shuffle/SWAR 1-CTA plan_kernel fallback (0138).
 
+  Wave 14 Unified GPU-free engine patches (patches/0139..0145):
+    All 7 patches are 100% original clean-room Apache License 2.0 work in this repository (zero
+    third-party code and zero AGPL-3.0-only code; no new third-party notices required; zero new
+    environment variables; zero mailbox.cu changes — patch 0126 stays in 0001..0145, so
+    pre-Wave-12 bare-metal builds must rebuild tp_mailbox.fatbin while Wave 12/12.1/13 hosts can
+    reuse it; C10 wo_a -> wo_b pfd_rot_quant_e4m3 was intentionally skipped after exact DRAM
+    byte-math proof; all live GPU metrics/timings/KL remain UNVERIFIED pending Spark and sm_120
+    runs):
+    - patches/0139..0141 (Wave 14A): store shared-expert output L.sh.y as BF16 under existing
+      TF_DSV41_PF_DENSE_FP8 on eligible non-overlap (k == 1) FP8-combine shapes via
+      tf_dsv41_x3gm_combine_add_bf16_sy (0139, C7a, KL-gated, reusing pfdense_fp8.cuh OUT_BF16);
+      store shared-expert L.sh.g and L.sh.u as BF16 under existing TF_DSV41_PF_DENSE_FP8 when w1,
+      w2, and w3 are all FP8-eligible (k == 1) via tf_dsv41_pfd_swiglu_rot_quant_e4m3_bf16 (0140,
+      C7b, KL-gated); validate g/u/x8 strides and suh dtype/stride in pfdenseSwigluRotQuant and
+      2D row shapes in Seg.swigluProj (0141, Wave 13 polish, 0-ULP).
+    - patches/0142..0144 (Wave 14B): add shared plain FP8 m16n8k32 MMA helpers (common/fp8_mma.cuh)
+      and switch tf_dsv41_stream_topk_rb4 to FP8 MMA with per-(row, head) E4M3 QI quantization and
+      XOR-swizzled direct FP8 key staging under existing TF_DSV41_ATTN_PF_CUDA +
+      TF_DSV41_STREAM_RB=4 (0142, C8, KL-gated, 87,296 B dyn SMEM unchanged, BF16 #else preserved);
+      optimize attn_pf.cuh pf_store_rot_quant epilogue via cp16/cp8 suh prefetch into dead
+      PF_SM_KVBF, pf_swz512 XOR-swizzled PF_SM_Q, paired pf_rot128x2 sign-XOR butterflies, register
+      h_reg[16] cache with max.f16x2 reduction, and hoisted evict_pol store loop (0143, C1-opt,
+      0-ULP, inner K/V loop and 88,832 B dyn SMEM unchanged); add explicit __syncthreads() inside
+      CTA-uniform if (a.select) before aliasing as into tail_body in router_tc.cuh (0144, Wave 13
+      polish, 0-ULP).
+    - patch/0145 (Wave 14C): warp-specialize 2-tile ping-pong dsv41_mhc_pf::site_finish_kernel in
+      mhc_pf_fused.cuh (C9, 0-ULP, NB_PAIR=20 cutting dynamic barriers 42 -> 22 at 1 HW barrier,
+      rotating fw[2][3] mix warps 0..3, ping-pong DRAM loaders 4..7/8..11, collapse/sq_sum 12..15,
+      98,144 B <= 98,752 B contract SMEM, zero Zig/ABI changes).
+
 MMLU (bench/data/mmlu200.jsonl)
   200 questions of the MMLU test set (Hendrycks et al., https://github.com/hendrycks/test), MIT License.
 

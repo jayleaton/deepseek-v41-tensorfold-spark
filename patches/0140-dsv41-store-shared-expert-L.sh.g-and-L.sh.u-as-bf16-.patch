@@ -1,0 +1,334 @@
+From 9a091b28a60b73a40e84486e674cb9f01adc832d Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 03:10:28 +0700
+Subject: [PATCH 140/145] dsv41: store shared-expert L.sh.g and L.sh.u as bf16
+ under PF_DENSE_FP8
+
+Templatize dsv41_pfd::swiglu_rot_quant_body on BF16 in pfdense_swiglu_rot.cuh (reading 4 BF16/lane via tf_common::ld_nc2 = 256 B/warp coalesced and promoting to FP32 via rot_quant_unpack16 / __bfloat1622float2, then running the identical IEEE-RN swiglu_elem, rot_quant_block, and rot_quant_finish) and export tf_dsv41_pfd_swiglu_rot_quant_e4m3_bf16 from pfdense_k10.cu, leaving the FP32 entry unchanged.
+
+Add Seg.fp8K2 in block_prefill.zig and allocate L.sh.g and L.sh.u as .bf16 in block_prefill_moe.zig on the non-overlap path only when shared w1, w2, and w3 all take TF_DSV41_PF_DENSE_FP8 (so sh.w1/w3 write OUT_BF16 and Seg.swigluProj is guaranteed to fuse into swiglu_rot_quant). Keeps L.sh.g and L.sh.u FP32 on non-FP8, pfd=null, n < 128, k2 not in {10, 12}, plain, and PF_OVERLAP (k > 1) paths, and rejects non-FP32 inputs before the glue.swiglu fallback. Dispatch on g.dtype == .bf16 in kernels_replay.zig (8-byte g/u alignment in kernels_pfd_fp8.zig), and register symbol/geometry/contract in kernels_shapes.zig, catalog_geometry.zig, and dsv41_pending_2.zig.
+
+Halves L.sh.g + L.sh.u VRAM at 8064x1152 (-37,158,912 B / -35.44 MiB) and cuts 26.47 GB of 131K DRAM traffic (13.24 GB sh.w1/w3 write + 13.24 GB swiglu_rot_quant read). KL-gated, 0 new env flags.
+---
+ zig/kernels/cuda/exl3_block/pfdense_k10.cu    |  5 ++
+ .../cuda/exl3_block/pfdense_swiglu_rot.cuh    | 31 +++++---
+ zig/src/core/contract/dsv41_pending_2.zig     |  1 +
+ .../families/deepseek_v41/block_prefill.zig   | 73 +++++++++++++++----
+ .../deepseek_v41/block_prefill_moe.zig        | 12 ++-
+ zig/src/families/deepseek_v41/block_test.zig  |  6 +-
+ .../deepseek_v41/catalog_geometry.zig         |  1 +
+ .../families/deepseek_v41/kernels_pfd_fp8.zig | 13 +++-
+ .../families/deepseek_v41/kernels_replay.zig  |  4 +-
+ .../families/deepseek_v41/kernels_shapes.zig  |  1 +
+ 10 files changed, 110 insertions(+), 37 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_k10.cu b/zig/kernels/cuda/exl3_block/pfdense_k10.cu
+index 27bb8c9f84..595a30a748 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_k10.cu
++++ b/zig/kernels/cuda/exl3_block/pfdense_k10.cu
+@@ -37,3 +37,8 @@ extern "C" __global__ void __launch_bounds__(dsv41_pfd::fp8::ROT_THREADS) tf_dsv
+     float* __restrict__ xsc, int M, int K, float limit) {
+     dsv41_pfd::swiglu_rot_quant_body(g, u, suh, x8, xsc, M, K, limit);
+ }
++extern "C" __global__ void __launch_bounds__(dsv41_pfd::fp8::ROT_THREADS) tf_dsv41_pfd_swiglu_rot_quant_e4m3_bf16(
++    const __nv_bfloat16* __restrict__ g, const __nv_bfloat16* __restrict__ u, const half* __restrict__ suh,
++    uint8_t* __restrict__ x8, float* __restrict__ xsc, int M, int K, float limit) {
++    dsv41_pfd::swiglu_rot_quant_body<true>(g, u, suh, x8, xsc, M, K, limit);
++}
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_swiglu_rot.cuh b/zig/kernels/cuda/exl3_block/pfdense_swiglu_rot.cuh
+index d5f94c35ab..0721a68879 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_swiglu_rot.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense_swiglu_rot.cuh
+@@ -1,4 +1,4 @@
+-// Fused FP32 SwiGLU + suh + FWHT-128 + E4M3 quantization for shared-expert w2 (bit-exact, 0 env flags).
++// Fused FP32/BF16 SwiGLU + suh + FWHT-128 + E4M3 quantization for shared-expert w2 (0 env flags).
+ 
+ // Matches dsv41_pointwise::swiglu_kernel (built with --fmad=false) via explicit IEEE-RN intrinsics and NaN clamps.
+ #pragma once
+@@ -16,8 +16,9 @@ __device__ __forceinline__ float swiglu_elem(float g, float u, float lim) {
+     return __fmul_rn(tf_common::silu_rn(swiglu_clamp_max(g, lim)), swiglu_clamp(u, -lim, lim));
+ }
+ 
+-// g, u [M, K] contiguous fp32 -> act = silu(clamp_max(g, limit)) * clamp(u, -limit, limit) -> x8 e4m3 + xsc [M] fp32.
+-__device__ __forceinline__ void swiglu_rot_quant_body(const float* __restrict__ g, const float* __restrict__ u,
++// g, u [M, K] contiguous fp32/bf16 -> act = silu(clamp_max(g, limit)) * clamp(u, -limit, limit) -> x8 e4m3 + xsc [M].
++template <bool BF16 = false>
++__device__ __forceinline__ void swiglu_rot_quant_body(const void* __restrict__ g, const void* __restrict__ u,
+                                                       const half* __restrict__ suh, uint8_t* __restrict__ x8,
+                                                       float* __restrict__ xsc, int M, int K, float limit) {
+     extern __shared__ __align__(128) unsigned char smem[];
+@@ -31,13 +32,25 @@ __device__ __forceinline__ void swiglu_rot_quant_body(const float* __restrict__
+     for (int blk = warp; blk < (K >> 7); blk += NWR) {
+         const int col = blk * 128 + 4 * lane;
+         const size_t xi = (size_t)row * K + col;
+-        const uint4 gu = tf_common::ld_nc(reinterpret_cast<const uint4*>(g + xi));
+-        const uint4 uu = tf_common::ld_nc(reinterpret_cast<const uint4*>(u + xi));
++        float gf[4], uf[4];
++        if constexpr (BF16) {
++            const uint2 gu = tf_common::ld_nc2(static_cast<const uint16_t*>(g) + xi);
++            const uint2 uu = tf_common::ld_nc2(static_cast<const uint16_t*>(u) + xi);
++            rot_quant_unpack16(gu, 1, gf);
++            rot_quant_unpack16(uu, 1, uf);
++        } else {
++            const uint4 gu = tf_common::ld_nc(reinterpret_cast<const uint4*>(static_cast<const float*>(g) + xi));
++            const uint4 uu = tf_common::ld_nc(reinterpret_cast<const uint4*>(static_cast<const float*>(u) + xi));
++            gf[0] = __uint_as_float(gu.x); gf[1] = __uint_as_float(gu.y);
++            gf[2] = __uint_as_float(gu.z); gf[3] = __uint_as_float(gu.w);
++            uf[0] = __uint_as_float(uu.x); uf[1] = __uint_as_float(uu.y);
++            uf[2] = __uint_as_float(uu.z); uf[3] = __uint_as_float(uu.w);
++        }
+         float v[4] = {
+-            swiglu_elem(__uint_as_float(gu.x), __uint_as_float(uu.x), limit),
+-            swiglu_elem(__uint_as_float(gu.y), __uint_as_float(uu.y), limit),
+-            swiglu_elem(__uint_as_float(gu.z), __uint_as_float(uu.z), limit),
+-            swiglu_elem(__uint_as_float(gu.w), __uint_as_float(uu.w), limit),
++            swiglu_elem(gf[0], uf[0], limit),
++            swiglu_elem(gf[1], uf[1], limit),
++            swiglu_elem(gf[2], uf[2], limit),
++            swiglu_elem(gf[3], uf[3], limit),
+         };
+         rot_quant_block(v, suh, col, xh, lane, amax);
+     }
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index d86709c7df..c9aaf94dba 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -282,6 +282,7 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_rot_quant_e4m3", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_rot_quant_e4m3", .threads = 256, .dynamic = 32768, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 32, .static = 128, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_rot_quant2_e4m3", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_rot_quant2_e4m3", .threads = 256, .dynamic = 65536, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_swiglu_rot_quant_e4m3", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_swiglu_rot_quant_e4m3", .threads = 256, .dynamic = 32768, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_swiglu_rot_quant_e4m3_bf16", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_swiglu_rot_quant_e4m3_bf16", .threads = 256, .dynamic = 32768, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_fp8_k10", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_fp8_k10", .threads = 256, .dynamic = 43008, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_fp8_lanes_k10", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_fp8_lanes_k10", .threads = 256, .dynamic = 43008, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 122, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_fp8_256_k10", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_fp8_256_k10", .threads = 512, .dynamic = 80896, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index 2a83242590..89e21b4d67 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -58,7 +58,7 @@ pub fn cdiv(a: i64, b: i64) i64 {
+ }
+ 
+ /// How a matrix's words are kept: dense3's lanes, upstream's strips, or the checkpoint's tiles (the shared expert).
+-const Form = enum { lanes, strips, stored };
++pub const Form = enum { lanes, strips, stored };
+ 
+ /// Where a matmul's [m, N] result goes: `role`'s rows of `stride` elements from byte `offset`.
+ pub const Out = struct { role: calls.Role, dt: Dt, stride: i64, offset: i64 = 0 };
+@@ -297,24 +297,29 @@ pub const Seg = struct {
+         return s.proj(w1, form, x, k, n1, y1);
+     }
+ 
+-    /// Fuses fp32 swiglu(g, u, lim) into rot_quant before `w` when TF_DSV41_PF_DENSE_FP8 applies, else L.sh.act.
++    /// Returns `w`'s EXL3 `k2` when `TF_DSV41_PF_DENSE_FP8` handles `[m, k] @ [k, n]`, else null.
++    pub fn fp8K2(s: *const Seg, w: []const u8, form: Form, m: i64, k: i64, n: i64) !?u32 {
++        const e = s.e;
++        if (!e.o.pf_dense_fp8 or e.o.format == .release_fp8 or e.o.pfd == null or e.w.plain(w)) return null;
++        const k2: u32 = try e.w.k2(w);
++        return if (PfDense.eligible(k, n, k2, form == .lanes) and dk.ops.pfd.fp8Fits(m, k, n, k2)) k2 else null;
++    }
++
++    /// Fuses fp32/bf16 swiglu(g, u, lim) into rot_quant before `w` when TF_DSV41_PF_DENSE_FP8 applies, else L.sh.act.
+     pub fn swigluProj(s: *Seg, w: []const u8, form: Form, g: Arg, u: Arg, lim: f64, k: i64, n: i64, y: Arg) !void {
+         const e = s.e;
+         const m = e.n;
+-        const pfd = dk.ops.pfd;
+-        if (e.o.pf_dense_fp8 and e.o.format != .release_fp8 and g.t.dt == .f32 and u.t.dt == .f32) {
+-            if (e.o.pfd) |p| if (!e.w.plain(w)) {
+-                const k2: u32 = try e.w.k2(w);
+-                if (PfDense.eligible(k, n, k2, form == .lanes) and pfd.fp8Fits(m, k, n, k2)) {
+-                    const x8 = try e.buf("s.pf.xh8", .{}, .u8, &.{ m, k });
+-                    const xsc = try e.buf("s.pf.xhsc", .{}, .f32, &.{m});
+-                    try e.ext("tf_dsv41_pfdense_v1.swiglu_rot_quant", &.{
+-                        g, u, try e.weight("{s}.suh", .{w}, .f16, &.{k}), x8, xsc, .{ .f = lim },
+-                    });
+-                    return s.fp8Pre(p, w, form, k, n, k2, x8, xsc, y);
+-                }
+-            };
++        if (g.t.dt == u.t.dt and (g.t.dt == .f32 or g.t.dt == .bf16)) {
++            if (try s.fp8K2(w, form, m, k, n)) |k2| {
++                const x8 = try e.buf("s.pf.xh8", .{}, .u8, &.{ m, k });
++                const xsc = try e.buf("s.pf.xhsc", .{}, .f32, &.{m});
++                try e.ext("tf_dsv41_pfdense_v1.swiglu_rot_quant", &.{
++                    g, u, try e.weight("{s}.suh", .{w}, .f16, &.{k}), x8, xsc, .{ .f = lim },
++                });
++                return s.fp8Pre(e.o.pfd.?, w, form, k, n, k2, x8, xsc, y);
++            }
+         }
++        if (g.t.dt != .f32 or u.t.dt != .f32) return error.Unsupported;
+         const act = try e.buf("L.sh.act", .{}, .f32, &.{ m, k });
+         try e.glue("swiglu", &.{ g, u, act, .{ .f = lim } });
+         return s.proj(w, form, act, k, n, y);
+@@ -549,3 +554,41 @@ test "prefill overlap keeps main rank eligibility and opt-in PDL defaults off" {
+         try std.testing.expect(seg.pdlEnabled());
+     }
+ }
++
++test "C7b: L.sh.g and L.sh.u are BF16 only when shared w1/w2/w3 all run FP8 dense non-overlap" {
++    const t = std.testing;
++    const buffers = @import("buffers.zig");
++    const listing = @import("widths_listing.zig");
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const c: Config = .{};
++    const pfd_cfg: PfDense = .{};
++    const base_o: block.Options = .{ .pf_dense_fp8 = true, .pfd = &pfd_cfg };
++    const cases = [_]struct { o: block.Options, n: i64, bad_w: ?[]const u8 = null, bad_k2: u32 = 8, bf16: bool }{
++        .{ .o = base_o, .n = 256, .bf16 = true },
++        .{ .o = .{ .pf_dense_fp8 = false, .pfd = &pfd_cfg }, .n = 256, .bf16 = false },
++        .{ .o = .{ .pf_dense_fp8 = true, .pfd = null }, .n = 256, .bf16 = false },
++        .{ .o = base_o, .n = 64, .bf16 = false },
++        .{ .o = .{ .pf_dense_fp8 = true, .pfd = &pfd_cfg, .branches = true, .pf_overlap = 2, .world = 2 }, .n = 1024, .bf16 = false },
++        .{ .o = base_o, .n = 256, .bad_w = "L2.moe.shared.0.w1", .bad_k2 = 8, .bf16 = false },
++        .{ .o = base_o, .n = 256, .bad_w = "L2.moe.shared.0.w2", .bad_k2 = 8, .bf16 = false },
++        .{ .o = base_o, .n = 256, .bad_w = "L2.moe.shared.0.w3", .bad_k2 = 16, .bf16 = false },
++    };
++    for (cases) |tc| {
++        var w: block.Widths = .{};
++        try listing.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++        try w.gm.put(a, 2, .{ 1 << 4, 1 << 4 });
++        if (tc.bad_w) |bw| try w.dense.put(a, bw, tc.bad_k2);
++        const cs = try emitPrefill(a, &c, &w, tc.o, &.{2}, tc.n, 0, true);
++        const want_dt: Dt = if (tc.bf16) .bf16 else .f32;
++        var plan: buffers.Plan = .{ .a = a };
++        try plan.add(cs);
++        const iw: i64 = (try @import("partition.zig").expertShare(&c, 0, tc.o.world)).len;
++        const want_bytes: u64 = @intCast(tc.n * iw * @as(i64, if (tc.bf16) 2 else 4));
++        try t.expectEqual(want_bytes, plan.sizes.get("L.sh.g").?);
++        try t.expectEqual(want_bytes, plan.sizes.get("L.sh.u").?);
++        for (cs) |call| if (std.mem.eql(u8, call.name, "tf_dsv41_pfdense_v1.swiglu_rot_quant") or std.mem.eql(u8, call.name, "glue.swiglu"))
++            try t.expect(call.args[0].arg.t.dt == want_dt and call.args[1].arg.t.dt == want_dt);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index 273e356427..43760c7809 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -239,11 +239,15 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+     }
+     if (e.cfg.shared_experts > 0) {
+         const sh = try e.fmt("{s}.shared.0", .{pre});
+-        const g = try e.buf("L.sh.g", .{}, .f32, &.{ n, I });
+-        const u = try e.buf("L.sh.u", .{}, .f32, &.{ n, I });
++        const w1 = try e.fmt("{s}.w1", .{sh});
++        const w3 = try e.fmt("{s}.w3", .{sh});
++        const w2 = try e.fmt("{s}.w2", .{sh});
++        const gu_dt: calls.Dt = if (try s.fp8K2(w1, .stored, n, D, I) != null and try s.fp8K2(w3, .stored, n, D, I) != null and try s.fp8K2(w2, .stored, n, I, D) != null) .bf16 else .f32;
++        const g = try e.buf("L.sh.g", .{}, gu_dt, &.{ n, I });
++        const u = try e.buf("L.sh.u", .{}, gu_dt, &.{ n, I });
+         const sy = try e.buf("L.sh.y", .{}, try sharedOutDt(e, routed, y, sh, n, I, D), &.{ n, D });
+-        try s.projPair(.stored, x, D, try e.fmt("{s}.w1", .{sh}), I, g, try e.fmt("{s}.w3", .{sh}), I, u);
+-        try s.swigluProj(try e.fmt("{s}.w2", .{sh}), .stored, g, u, lim, I, D, sy);
++        try s.projPair(.stored, x, D, w1, I, g, w3, I, u);
++        try s.swigluProj(w2, .stored, g, u, lim, I, D, sy);
+         try finishMoeOutput(e, routed, y, w6, sy, part, n, D, topk);
+     } else try e.glue("moe_sum", &.{ routed.?, part });
+ }
+diff --git a/zig/src/families/deepseek_v41/block_test.zig b/zig/src/families/deepseek_v41/block_test.zig
+index 17e1e2bc61..eebd4e2883 100644
+--- a/zig/src/families/deepseek_v41/block_test.zig
++++ b/zig/src/families/deepseek_v41/block_test.zig
+@@ -489,7 +489,7 @@ test "TF_DSV41_PF_DENSE_FP8: off emits the fp16 pfdense calls unchanged; on, K2
+         for (base, off) |x, y| try t.expectEqualStrings(x.name, y.name);
+         var off_c: struct { gemms: usize = 0, rots: usize = 0, sw: usize = 0 } = .{};
+         for (off) |call| {
+-            try t.expect(!std.mem.eql(u8, call.name, "tf_dsv41_pfdense_v1.gemm_fp8") and !std.mem.eql(u8, call.name, "tf_dsv41_pfdense_v1.rot_quant2") and !std.mem.eql(u8, call.name, "tf_dsv41_pfdense_v1.swiglu_rot_quant") and !std.mem.eql(u8, call.name, "tf_dsv41_pfdense_v1.gemm_fp8_pre"));
++            try t.expect(!std.mem.eql(u8, call.name, "tf_dsv41_pfdense_v1.gemm_fp8") and !std.mem.eql(u8, call.name, "tf_dsv41_pfdense_v1.rot_quant2") and !std.mem.eql(u8, call.name, "tf_dsv41_pfdense_v1.swiglu_rot_quant") and !std.mem.eql(u8, call.name, "tf_dsv41_pfdense_v1.gemm_fp8_pre") and (!std.mem.eql(u8, call.name, "glue.swiglu") or (call.args[0].arg.t.dt == .f32 and call.args[1].arg.t.dt == .f32)));
+             off_c.gemms += @intFromBool(std.mem.eql(u8, call.name, "tf_dsv41_pfdense_v1.gemm"));
+             off_c.rots += @intFromBool(std.mem.eql(u8, call.name, "tensorfold_exl3_linear_v4.rot_in"));
+             off_c.sw += @intFromBool(std.mem.eql(u8, call.name, "glue.swiglu"));
+@@ -508,8 +508,8 @@ test "TF_DSV41_PF_DENSE_FP8: off emits the fp16 pfdense calls unchanged; on, K2
+                 try t.expectEqualSlices(i64, &.{ n, call.args[0].arg.t.shape[1] }, call.args[5].arg.t.shape);
+             } else if (std.mem.eql(u8, call.name, "tf_dsv41_pfdense_v1.swiglu_rot_quant")) {
+                 on_c.srq += 1;
+-                try t.expectEqualStrings("s.pf.xh8", call.args[3].arg.t.role.buf);
+-                try t.expectEqualStrings("s.pf.xhsc", call.args[4].arg.t.role.buf);
++                try t.expect(std.mem.eql(u8, "s.pf.xh8", call.args[3].arg.t.role.buf) and call.args[0].arg.t.dt == .bf16);
++                try t.expect(std.mem.eql(u8, "s.pf.xhsc", call.args[4].arg.t.role.buf) and call.args[1].arg.t.dt == .bf16);
+             } else if (std.mem.eql(u8, call.name, "tf_dsv41_pfdense_v1.gemm_fp8_pre")) {
+                 on_c.pre += 1;
+                 try t.expect(pfd.fp8Fits(n, call.args[0].arg.t.shape[1], call.args[7].arg.t.shape[1], call.args[8].arg.i));
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 8ece2ae054..05ca69a491 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -143,6 +143,7 @@ pub fn pfdFp8(f: dk.pfd_fp8.Set) void {
+     note(f.rot_quant, p.rot_threads, p.rotSmem(p.rot_max_k), 1);
+     note(f.rot_quant2, p.rot_threads, p.rot2Smem(p.rot_max_k), 1);
+     note(f.swiglu_rot_quant, p.rot_threads, p.rotSmem(p.rot_max_k), 1);
++    note(f.swiglu_rot_quant_bf16, p.rot_threads, p.rotSmem(p.rot_max_k), 1);
+     for (f.gemm, f.gemm256, p.fp8_k2s) |row, row2, k2| {
+         for (row) |fun| note(fun, p.fp8_threads, p.fp8Smem(k2), 1);
+         for (row2) |fun| note(fun, p.fp8_threads256, p.fp8Smem256(k2), 1);
+diff --git a/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig b/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig
+index c36019e0ab..2eaa871f2d 100644
+--- a/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig
++++ b/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig
+@@ -23,6 +23,7 @@ pub const Set = struct {
+     rot_quant: cuda.Function,
+     rot_quant2: cuda.Function,
+     swiglu_rot_quant: cuda.Function,
++    swiglu_rot_quant_bf16: cuda.Function,
+     gemm: [pfd.fp8_k2s.len][2]cuda.Function, // [K2 10, 12][lanes]
+     gemm256: [pfd.fp8_k2s.len][2]cuda.Function, // [K2 10, 12][lanes], BM=256 / NST=3
+     gemm256_acc16: ?[pfd.fp8_k2s.len][2]cuda.Function = null,
+@@ -37,6 +38,8 @@ pub const Set = struct {
+         if (!try fitShared(s.rot_quant2, pfd.rot2_symbol, pfd.rot2Smem(pfd.rot_max_k), optin)) return error.SharedMemoryTooSmall;
+         s.swiglu_rot_quant = try pf[1].function(pfd.swiglu_rot_symbol);
+         if (!try fitShared(s.swiglu_rot_quant, pfd.swiglu_rot_symbol, pfd.rotSmem(pfd.rot_max_k), optin)) return error.SharedMemoryTooSmall;
++        s.swiglu_rot_quant_bf16 = try pf[1].function(pfd.swiglu_rot_bf16_symbol);
++        if (!try fitShared(s.swiglu_rot_quant_bf16, pfd.swiglu_rot_bf16_symbol, pfd.rotSmem(pfd.rot_max_k), optin)) return error.SharedMemoryTooSmall;
+         var a16: [pfd.fp8_k2s.len][2]cuda.Function = undefined;
+         inline for (pfd.fp8_k2s, 0..) |k2, ki| inline for (.{ false, true }, 0..) |lanes, li| {
+             const mod = pf[comptime std.mem.indexOfScalar(u32, &pfd.k2s, k2).?];
+@@ -94,14 +97,16 @@ pub fn rotQuant2(o: Ops, x: u64, x_dtype: c_int, suh0: u64, suh1: u64, x8_0: u64
+     try o.go(s.rot_quant2, .{ @intCast(m), 1, 1 }, pfd.rot_threads, pfd.rot2Smem(k), null, &q);
+ }
+ 
+-/// Fused fp32 SwiGLU + rot_in + e4m3 quantize for contiguous g, u [M, K] (shared-expert w2).
+-pub fn swigluRotQuant(o: Ops, g: u64, u: u64, suh: u64, x8: u64, xsc: u64, m: c_int, k: c_int, limit: f32) !void {
++/// Fused fp32/bf16 SwiGLU + rot_in + e4m3 quantize for contiguous g, u [M, K] (shared-expert w2).
++pub fn swigluRotQuant(o: Ops, g: u64, u: u64, suh: u64, x8: u64, xsc: u64, m: c_int, k: c_int, limit: f32, bf16: bool) !void {
+     const s = o.f.pfd_fp8 orelse return error.Unsupported;
+     if (m < 1 or k < 128 or @rem(k, 128) != 0 or k > pfd.rot_max_k) return error.Shape;
+-    if (g % 16 != 0 or u % 16 != 0 or suh % 8 != 0 or x8 % 16 != 0 or xsc % 4 != 0) return error.Shape;
++    const vec: u64 = if (bf16) 8 else 16;
++    if (g % vec != 0 or u % vec != 0 or suh % 8 != 0 or x8 % 16 != 0 or xsc % 4 != 0) return error.Shape;
+     var q: cuda.Args = .{};
+     inline for (.{ g, u, suh, x8, xsc, m, k, limit }) |v| q.add(v);
+-    try o.go(s.swiglu_rot_quant, .{ @intCast(m), 1, 1 }, pfd.rot_threads, pfd.rotSmem(k), null, &q);
++    const fun = if (bf16) s.swiglu_rot_quant_bf16 else s.swiglu_rot_quant;
++    try o.go(fun, .{ @intCast(m), 1, 1 }, pfd.rot_threads, pfd.rotSmem(k), null, &q);
+ }
+ 
+ /// out [M, N] from pre-quantized contiguous x8 (a.xh) and xsc [M] (from rotQuant2; pfd.fp8Fits only).
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index 9f4980bd09..629630ac67 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -238,11 +238,11 @@ fn pfdenseSwigluRotQuant(o: @import("kernels_ops.zig").Ops, args: []const Arg, k
+     const xsc = try c.tensor(4);
+     const M = try dim(g, 0);
+     const K = try dim(g, 1);
+-    if (g.dtype != .f32 or u.dtype != .f32 or g.stride[0] != K or u.stride[0] != K) return error.WrongArgument;
++    if (g.dtype != u.dtype or (g.dtype != .f32 and g.dtype != .bf16) or g.stride[0] != K or u.stride[0] != K) return error.WrongArgument;
+     if (try dim(u, 0) != M or try dim(u, 1) != K or numel(try c.tensor(2)) < K) return error.WrongArgument;
+     if (x8.dtype != .u8 or try dim(x8, 0) != M or try dim(x8, 1) != K or x8.stride[0] != K) return error.WrongArgument;
+     if (xsc.dtype != .f32 or numel(xsc) < M) return error.WrongArgument;
+-    try @import("kernels_pfd_fp8.zig").swigluRotQuant(o, g.ptr, u.ptr, try c.ptr(2), x8.ptr, xsc.ptr, @intCast(M), @intCast(K), @floatCast(try c.float(5)));
++    try @import("kernels_pfd_fp8.zig").swigluRotQuant(o, g.ptr, u.ptr, try c.ptr(2), x8.ptr, xsc.ptr, @intCast(M), @intCast(K), @floatCast(try c.float(5)), g.dtype == .bf16);
+     return true;
+ }
+ const paced = replay_ops.paced;
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index a6489daded..40fce1b88d 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -508,6 +508,7 @@ pub const pfd = struct {
+     pub const rot_symbol = "tf_dsv41_pfd_rot_quant_e4m3";
+     pub const rot2_symbol = "tf_dsv41_pfd_rot_quant2_e4m3";
+     pub const swiglu_rot_symbol = "tf_dsv41_pfd_swiglu_rot_quant_e4m3";
++    pub const swiglu_rot_bf16_symbol = "tf_dsv41_pfd_swiglu_rot_quant_e4m3_bf16";
+     /// Segments below this many rows keep the fp16 GEMM (a 128-row tile mostly empty).
+     pub const fp8_min_rows: i64 = 128;
+ 
