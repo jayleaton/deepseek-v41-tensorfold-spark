@@ -1,0 +1,236 @@
+From 0e2abdb138a835a40dc61ad7a3dfb4bbfe25eda9 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 12:49:50 +0700
+Subject: [PATCH 107/108] tp(roce_bulk): avoid plan_pin CPU collision when
+ selecting bulk proxy core
+
+Add bestCpuAvoiding and bestCpuFrom in planlink and pass the already-resolved
+roce_cpu into roce_bulk_session.open. selectBulkCpu excludes both roce_cpu
+and the resolved TF_TP_PLAN_PIN CPU (explicit or auto via bestCpu(roce_cpu)),
+yielding three distinct high-capacity cores under auto/auto and returning
+null (unpinned) when fewer distinct or higher-capacity CPUs are available.
+
+Add host unit tests covering auto/auto, explicit/auto, explicit/explicit,
+duplicate explicit, 3/2/1-CPU, and homogeneous topologies.
+---
+ zig/src/fabric/tp/planlink.zig             | 21 ++++++-
+ zig/src/fabric/tp/roce_bulk_route_test.zig | 72 +++++++++++++++++++++-
+ zig/src/fabric/tp/roce_bulk_session.zig    | 27 +++++++-
+ zig/src/fabric/tp/roce_multi_session.zig   |  2 +-
+ zig/src/fabric/tp/tp.zig                   |  2 +-
+ 5 files changed, 117 insertions(+), 7 deletions(-)
+
+diff --git a/zig/src/fabric/tp/planlink.zig b/zig/src/fabric/tp/planlink.zig
+index 77cb9ccfbe..e2069fb759 100644
+--- a/zig/src/fabric/tp/planlink.zig
++++ b/zig/src/fabric/tp/planlink.zig
+@@ -289,17 +289,29 @@ pub fn pinProxy(rank: u32, cpu: u32) void {
+ 
+ /// Auto pin: the allowed CPU (not `avoid`) with the highest cpu_capacity, lowest on ties; null when all are equal.
+ pub fn bestCpu(avoid: ?u32) ?u32 {
++    return if (avoid) |c| bestCpuAvoiding(&.{c}) else bestCpuAvoiding(&.{});
++}
++
++/// Auto pin excluding every CPU in `avoid`; null when too few allowed CPUs remain or capacities are all equal.
++pub fn bestCpuAvoiding(avoid: []const u32) ?u32 {
+     var set: linux.cpu_set_t = undefined;
+     if (linux.errno(linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &set)) != .SUCCESS) return null;
++    return bestCpuFrom(set, avoid, capacity);
++}
++
++/// Pure selector behind `bestCpuAvoiding`: highest `cap_fn` CPU in `set` outside `avoid` (null on ties or starvation).
++pub fn bestCpuFrom(set: linux.cpu_set_t, avoid: []const u32, comptime cap_fn: fn (u32) ?u32) ?u32 {
++    var allowed: usize = 0;
+     var best: ?u32 = null;
+     var best_cap: u32 = 0;
+     var low_cap: u32 = std.math.maxInt(u32);
+     for (set, 0..) |word, wi| {
++        allowed += @popCount(word);
+         var bits = word;
+         while (bits != 0) : (bits &= bits - 1) {
+             const cpu: u32 = @intCast(wi * @bitSizeOf(usize) + @ctz(bits));
+-            if (avoid == cpu) continue;
+-            const c = capacity(cpu) orelse continue;
++            if (std.mem.indexOfScalar(u32, avoid, cpu) != null) continue;
++            const c = cap_fn(cpu) orelse continue;
+             low_cap = @min(low_cap, c);
+             if (best == null or c > best_cap) {
+                 best = cpu;
+@@ -307,6 +319,11 @@ pub fn bestCpu(avoid: ?u32) ?u32 {
+             }
+         }
+     }
++    var unique_avoid: usize = 0;
++    for (avoid, 0..) |c, i| {
++        if (std.mem.indexOfScalar(u32, avoid[0..i], c) == null) unique_avoid += 1;
++    }
++    if (allowed <= unique_avoid) return null;
+     return if (best != null and best_cap > low_cap) best else null;
+ }
+ 
+diff --git a/zig/src/fabric/tp/roce_bulk_route_test.zig b/zig/src/fabric/tp/roce_bulk_route_test.zig
+index ea07b8df48..77a9cc2cb7 100644
+--- a/zig/src/fabric/tp/roce_bulk_route_test.zig
++++ b/zig/src/fabric/tp/roce_bulk_route_test.zig
+@@ -302,7 +302,7 @@ test "roce bulk session: clean fail-closed fallback over real bootstrap when ker
+                 route: struct { bulk: ?*BulkChannel = null } = .{},
+                 nccl: Nccl = undefined,
+             } = .{ .cfg = cfg };
+-            bulk_session.open(&sess, &d, &b, &.{}) catch |e| return e;
++            bulk_session.open(&sess, &d, &b, &.{}, null) catch |e| return e;
+             self.bulk_active[rank] = sess.roce_bulk != null or sess.route.bulk != null;
+             return null;
+         }
+@@ -314,3 +314,73 @@ test "roce bulk session: clean fail-closed fallback over real bootstrap when ker
+     for (r.errs) |e| try t.expectEqual(@as(?anyerror, null), e);
+     for (r.bulk_active) |active| try t.expect(!active);
+ }
++
++test "roce bulk session: selectBulkCpu avoids roce_cpu and plan_pin and returns null when too few CPUs" {
++    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
++    const planlink = @import("planlink.zig");
++    const linux = std.os.linux;
++    const Sim = struct {
++        var mask: linux.cpu_set_t = @splat(0);
++        var caps: [32]?u32 = @splat(null);
++        fn reset() void {
++            mask = @splat(0);
++            caps = @splat(null);
++        }
++        fn add(cpu: u32, cap: u32) void {
++            mask[cpu / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(cpu % @bitSizeOf(usize));
++            caps[cpu] = cap;
++        }
++        fn capOf(cpu: u32) ?u32 {
++            return if (cpu < caps.len) caps[cpu] else null;
++        }
++        fn pick(avoid: []const u32) ?u32 {
++            return planlink.bestCpuFrom(mask, avoid, capOf);
++        }
++    };
++
++    // 20-core hybrid (0..9 little, 10..19 big): auto/auto yields 10 / 11 / 12.
++    Sim.reset();
++    for (0..10) |c| Sim.add(@intCast(c), 512);
++    for (10..20) |c| Sim.add(@intCast(c), 1024);
++    const roce_auto = Sim.pick(&.{}).?;
++    const plan_auto = Sim.pick(&.{roce_auto}).?;
++    const bulk_auto = bulk_session.selectBulkCpu(.{ .roce_cpu = .auto, .plan_pin = .auto }, roce_auto, Sim.pick).?;
++    try t.expectEqual(@as(u32, 10), roce_auto);
++    try t.expectEqual(@as(u32, 11), plan_auto);
++    try t.expectEqual(@as(u32, 12), bulk_auto);
++    try t.expectEqual(@as(?u32, 12), bulk_session.selectBulkCpu(.{ .roce_cpu = .{ .cpu = 10 }, .plan_pin = .{ .cpu = 11 } }, 10, Sim.pick));
++    try t.expectEqual(@as(?u32, 11), bulk_session.selectBulkCpu(.{ .roce_cpu = .{ .cpu = 10 }, .plan_pin = .{ .cpu = 12 } }, 10, Sim.pick));
++    const roce_avoid10 = Sim.pick(&.{10}).?;
++    try t.expectEqual(@as(u32, 11), roce_avoid10);
++    try t.expectEqual(@as(?u32, 12), bulk_session.selectBulkCpu(.{ .roce_cpu = .auto, .plan_pin = .{ .cpu = 10 } }, roce_avoid10, Sim.pick));
++    try t.expectEqual(@as(?u32, 12), bulk_session.selectBulkCpu(.{ .roce_cpu = .{ .cpu = 10 }, .plan_pin = .auto }, 10, Sim.pick));
++    try t.expectEqual(@as(?u32, 11), bulk_session.selectBulkCpu(.{ .roce_cpu = .auto, .plan_pin = null }, roce_auto, Sim.pick));
++    try t.expectEqual(@as(?u32, null), bulk_session.selectBulkCpu(.{ .roce_cpu = null, .plan_pin = .auto }, null, Sim.pick));
++
++    // 4-CPU hybrid (1 little + 3 big) picks 3 distinct big cores; 3-CPU (1 little + 2 big) leaves bulk unpinned.
++    Sim.reset();
++    Sim.add(0, 512);
++    for (1..4) |c| Sim.add(@intCast(c), 1024);
++    try t.expectEqual(@as(?u32, 3), bulk_session.selectBulkCpu(.{ .roce_cpu = .auto, .plan_pin = .auto }, 1, Sim.pick));
++    try t.expectEqual(@as(?u32, 2), bulk_session.selectBulkCpu(.{ .roce_cpu = .{ .cpu = 1 }, .plan_pin = .{ .cpu = 1 } }, 1, Sim.pick));
++    Sim.reset();
++    Sim.add(0, 512);
++    Sim.add(1, 1024);
++    Sim.add(2, 1024);
++    try t.expectEqual(@as(?u32, null), bulk_session.selectBulkCpu(.{ .roce_cpu = .auto, .plan_pin = .auto }, 1, Sim.pick));
++
++    // 2-CPU, 1-CPU, and homogeneous hosts return null rather than colliding.
++    Sim.reset();
++    Sim.add(0, 512);
++    Sim.add(1, 1024);
++    try t.expectEqual(@as(?u32, null), bulk_session.selectBulkCpu(.{ .roce_cpu = .auto, .plan_pin = .auto }, 1, Sim.pick));
++    try t.expectEqual(@as(?u32, null), bulk_session.selectBulkCpu(.{ .roce_cpu = .{ .cpu = 0 }, .plan_pin = .{ .cpu = 1 } }, 0, Sim.pick));
++    try t.expectEqual(@as(?u32, null), bulk_session.selectBulkCpu(.{ .roce_cpu = .{ .cpu = 10 }, .plan_pin = .{ .cpu = 11 } }, 10, Sim.pick));
++    Sim.reset();
++    Sim.add(0, 1024);
++    try t.expectEqual(@as(?u32, null), bulk_session.selectBulkCpu(.{ .roce_cpu = .auto, .plan_pin = .auto }, null, Sim.pick));
++    try t.expectEqual(@as(?u32, null), bulk_session.selectBulkCpu(.{ .roce_cpu = .{ .cpu = 0 }, .plan_pin = .auto }, 0, Sim.pick));
++    Sim.reset();
++    for (0..8) |c| Sim.add(@intCast(c), 1024);
++    try t.expectEqual(@as(?u32, null), bulk_session.selectBulkCpu(.{ .roce_cpu = .auto, .plan_pin = .auto }, null, Sim.pick));
++}
+diff --git a/zig/src/fabric/tp/roce_bulk_session.zig b/zig/src/fabric/tp/roce_bulk_session.zig
+index d68d16744b..e272ded902 100644
+--- a/zig/src/fabric/tp/roce_bulk_session.zig
++++ b/zig/src/fabric/tp/roce_bulk_session.zig
+@@ -59,8 +59,30 @@ pub fn allAgreed(blobs: []const []const u8) bool {
+     return true;
+ }
+ 
++/// Selects the bulk proxy CPU when `roce_cpu` pinning is enabled, excluding both `roce_cpu` and resolved `plan_pin`.
++pub fn selectBulkCpu(cfg: Config, roce_cpu: ?u32, comptime pick: fn ([]const u32) ?u32) ?u32 {
++    if (cfg.roce_cpu == null) return null;
++    const plan_cpu: ?u32 = if (cfg.plan_pin) |pp| switch (pp) {
++        .cpu => |c| c,
++        .auto => if (roce_cpu) |rc| pick(&.{rc}) else pick(&.{}),
++    } else null;
++    var avoid: [2]u32 = undefined;
++    var n: usize = 0;
++    if (roce_cpu) |c| {
++        avoid[n] = c;
++        n += 1;
++    }
++    if (plan_cpu) |c| {
++        if (n == 0 or avoid[0] != c) {
++            avoid[n] = c;
++            n += 1;
++        }
++    }
++    return pick(avoid[0..n]);
++}
++
+ /// Brings up `BulkChannel` beside `roce` / `roce_multi`; any init or probe failure cleanly falls back to NCCL.
+-pub fn open(s: anytype, d: *const cuda.Driver, b: *Bootstrap, specs: []const rv.HcaSpec) !void {
++pub fn open(s: anytype, d: *const cuda.Driver, b: *Bootstrap, specs: []const rv.HcaSpec, roce_cpu: ?u32) !void {
+     const cfg = s.cfg;
+     if (!cfg.roce_bulk or cfg.roce_wire != .verbs) return;
+     if (cfg.world < 2 or cfg.world > cuda.roce_bulk.max_world) {
+@@ -71,7 +93,7 @@ pub fn open(s: anytype, d: *const cuda.Driver, b: *Bootstrap, specs: []const rv.
+     const chosen = selectHcas(cfg, specs, hasRoceEnv(), &hcas);
+     const ex: BootstrapExchange = .{ .b = b, .rank = cfg.rank, .world = cfg.world };
+     const bulk_cpu: ?u32 = if (comptime @import("builtin").os.tag == .linux)
+-        if (cfg.roce_cpu != null) @import("planlink.zig").bestCpu(cfg.resolvedRoceCpu()) else null
++        selectBulkCpu(cfg, roce_cpu, @import("planlink.zig").bestCpuAvoiding)
+     else
+         null;
+     const bulk = (try BulkChannel.initOver(std.heap.page_allocator, null, d, ex, .{
+@@ -94,6 +116,7 @@ pub fn open(s: anytype, d: *const cuda.Driver, b: *Bootstrap, specs: []const rv.
+     s.roce_bulk = bulk;
+     s.route.bulk = bulk;
+     if (cfg.rank == 0) log.info("[tensorfold] tp roce bulk: active ({d} ranks, {d} HCA(s), {d} stripe(s), {d}x{d} KiB slots; shards > {d} KiB)", .{ cfg.world, bulk.n_hca, bulk.plan.stripes, cuda.roce_bulk.slots, bulk.layout.slot_bytes / 1024, cfg.mailbox_max_bytes / 1024 });
++    if (bulk_cpu) |cpu| log.info("[tensorfold] tp: roce bulk proxy rank {d} target CPU {d}", .{ cfg.rank, cpu });
+ }
+ 
+ /// Multi-piece bulk all-gather probed byte-for-byte against NCCL across a full slot-ring wrap.
+diff --git a/zig/src/fabric/tp/roce_multi_session.zig b/zig/src/fabric/tp/roce_multi_session.zig
+index 3bdf730eb6..5ba76ee368 100644
+--- a/zig/src/fabric/tp/roce_multi_session.zig
++++ b/zig/src/fabric/tp/roce_multi_session.zig
+@@ -31,7 +31,7 @@ pub fn open(s: anytype, d: *const cuda.Driver, b: *Bootstrap, image: []const u8,
+     }
+     s.route = .{ .small = .{ .roce_multi = r }, .nccl = &s.nccl, .max_bytes = cfg.mailbox_max_bytes, .chunked_bytes = cfg.roce_chunked_bytes };
+     try keepIfAll(s, b, r, probe(s, d) catch false);
+-    if (s.roce_multi != null) try @import("roce_bulk_session.zig").open(s, d, b, specs[0..n]);
++    if (s.roce_multi != null) try @import("roce_bulk_session.zig").open(s, d, b, specs[0..n], roce_cpu);
+ }
+ 
+ /// The wire stays only when every rank's probe matched NCCL's bytes: one rank's mismatch drops it on every rank.
+diff --git a/zig/src/fabric/tp/tp.zig b/zig/src/fabric/tp/tp.zig
+index e34611acf8..2ed028e6b0 100644
+--- a/zig/src/fabric/tp/tp.zig
++++ b/zig/src/fabric/tp/tp.zig
+@@ -123,7 +123,7 @@ pub const Session = struct {
+             s.roce = null;
+             return s.roceFallback(error.ProbeMismatch);
+         };
+-        try @import("roce_bulk_session.zig").open(s, d, b, specs[0..n_specs]);
++        try @import("roce_bulk_session.zig").open(s, d, b, specs[0..n_specs], roce_cpu);
+     }
+ 
+     /// `Collective.varAgreed`: whether every rank's transport moves device lengths, agreed once a session.

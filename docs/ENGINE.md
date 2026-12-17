@@ -2,7 +2,7 @@
 
 The recipe builds unmodified upstream [TensorFold](https://github.com/ashhart/TensorFold) at the exact commit in
 [`config/tensorfold.rev`](../config/tensorfold.rev) (`1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`, tree
-`f3252f25c7768925eeb06348bb0ce1878ee96b11` after patches `0001`–`0106`, including Wave 4B `0033`–`0035`, patch `0036`
+`4c90f5e42ba3259c407f47678530de6bcef27402` after patches `0001`–`0108`, including Wave 4B `0033`–`0035`, patch `0036`
 forwarding `-Dsm` into `dsv41_images.zig`, Wave 5A `0037`–`0038`, Wave 5D `0039`–`0045`, Wave 6A–6E `0046`–`0067`,
 clean-room Apache-2.0 Wave 7A–7C `0068`–`0075` (routed-MoE `x3gm_fp8` BF16 down/combine, fused `1x128` gateup E4M3
 quant, pipelined decode + opt-in `BM=128` `TF_DSV41_GM_FP8_V2`, opt-in bit-exact fused/row-sharded prefill mHC
@@ -19,7 +19,7 @@ Engram current-layer-first + deferred prefill read-ahead via `shardIndexAll` and
 `uids`/`members` `__ldcg` guard behind `u < cnt`, opt-in `M <= 8` `dense3` `WK=4` 4-CTA/SM kernels
 `TF_DSV41_DENSE3_MINB4`, bounded 8-thread Linux Engram LUT decode across dedup and non-dedup paths, and skipping
 redundant `issueEngramFirst` when `Ahead` already prefetched the next in-slice segment — dropping Wave 9's regressed
-`router_gemv` fallback trims), and clean-room Apache-2.0 Wave 10A–10D `0092`–`0106` (`x3gm_fp8_dn_v2` balanced `WM=2` +
+`router_gemv` fallback trims), clean-room Apache-2.0 Wave 10A–10D `0092`–`0106` (`x3gm_fp8_dn_v2` balanced `WM=2` +
 decoupled pipeline + L2-cached `w2`, `pfdense_fp8`/`rot_quant` K-loop `cvta` removal + 32-bit `FastLanes` unpack +
 packed `e4m3x2.f32`, opt-in FP16-accum FP8 MMA kernels `TF_DSV41_FP8_ACC16`, `roce_bulk` 4-slot 1 MiB pipeline +
 16-CTA grid + overlapped self-copy + pinned proxy, 512-thread `mhc_pf::site_finish_kernel` at `98,752 B` dynamic SMEM,
@@ -27,7 +27,11 @@ opt-in per-row FP8 E4M3FN split mHC collectives `TF_DSV41_MHC_PF_FP8_COMM`, inte
 `FastMod` hashing + lazy persistent `WorkerPool`/radix sort/SIMD decode/fused settle + `io_uring` `4096` depth probe +
 async bulk `Gate.issue`, and decode `x3ld` LPT reverse-ID dispatch + `PD=2` at `R=1` on `sms >= 128` + `x3ld_epi`
 parity fixes + explicit `TF_DSV41_DENSE3_MINB4` precedence over `LIN2_CLUSTER` at `M <= 8` + bounded `mhc_cuda` parallel
-tail waiters + adaptive non-fused `x3ld` gate/up `SK` at `R >= 8` on `sms >= 128`; historical notes below
+tail waiters + adaptive non-fused `x3ld` gate/up `SK` at `R >= 8` on `sms >= 128`), and clean-room Apache-2.0 Wave 10.1
+Zig-only CPU-affinity fixes `0107`–`0108` (`roce_bulk` proxy CPU selection avoids both `roce_cpu` and resolved
+`TF_TP_PLAN_PIN` with unpinned fallback when fewer cores remain, and Linux Engram `WorkerPool` restores the saved
+pre-pin allowed CPU mask minus recorded `plan`/`roce`/`bulk` pinned cores when at least 2 CPUs remain; zero new env
+flags; historical notes below
 describe the earlier `f212eeabd` pin), fetched from
 [`config/tensorfold.repo`](../config/tensorfold.repo), and applies this recipe's patch series over it:
 [`patches/`](../patches/) `0001` to the number in [`config/tensorfold.patches`](../config/tensorfold.patches), in

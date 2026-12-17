@@ -1,0 +1,410 @@
+From 465077d3e3f4fe194c518395300c00e0af73671c Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 12:59:19 +0700
+Subject: [PATCH 108/108] dsv41(engram): restore WorkerPool CPU affinity off
+ pinned TP cores
+
+Add platform cpu_affinity (via sys) to capture the pre-pin Linux allowed CPU
+mask once before PlanLink.pinOnce narrows the main thread, and record/clear
+successfully pinned CPUs for the plan, roce, and bulk proxy roles.
+
+At Engram WorkerPool thread entry on Linux, best-effort restore the saved
+pre-pin mask (or current mask when only proxy roles were pinned) minus any
+recorded plan/roce/bulk cores, leaving affinity unchanged when fewer than
+two CPUs remain. All operations are no-ops off Linux.
+
+Add host unit tests covering workerMask exclusion, duplicate/out-of-range
+inputs, < 2 CPU fallback, and live WorkerPool restoration from a pinned thread.
+---
+ zig/src/cuda/roce_bulk_bounds.zig             |   3 +-
+ zig/src/fabric/tp/planlink.zig                |   4 +
+ zig/src/fabric/tp/roce_bulk_session.zig       |   4 +
+ zig/src/fabric/tp/roce_multi_session.zig      |   2 +
+ zig/src/fabric/tp/tp.zig                      |  13 ++-
+ .../deepseek_v41/engram_affinity_test.zig     |  93 +++++++++++++++
+ zig/src/families/deepseek_v41/engram_work.zig |   1 +
+ zig/src/families/deepseek_v41/shared_test.zig |   1 +
+ zig/src/platform/cpu_affinity.zig             | 110 ++++++++++++++++++
+ zig/src/platform/sys.zig                      |   1 +
+ 10 files changed, 229 insertions(+), 3 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/engram_affinity_test.zig
+ create mode 100644 zig/src/platform/cpu_affinity.zig
+
+diff --git a/zig/src/cuda/roce_bulk_bounds.zig b/zig/src/cuda/roce_bulk_bounds.zig
+index b91c73aaec..73bf55b564 100644
+--- a/zig/src/cuda/roce_bulk_bounds.zig
++++ b/zig/src/cuda/roce_bulk_bounds.zig
+@@ -37,5 +37,6 @@ pub fn pinCpu(cpu: u32) void {
+     if (cpu >= @sizeOf(linux.cpu_set_t) * 8) return;
+     var set: linux.cpu_set_t = @splat(0);
+     set[cpu / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(cpu % @bitSizeOf(usize));
+-    _ = linux.syscall3(.sched_setaffinity, 0, @sizeOf(linux.cpu_set_t), @intFromPtr(&set));
++    const rc = linux.syscall3(.sched_setaffinity, 0, @sizeOf(linux.cpu_set_t), @intFromPtr(&set));
++    if (linux.errno(rc) == .SUCCESS) @import("sys").cpu_affinity.recordPinned(.bulk, cpu);
+ }
+diff --git a/zig/src/fabric/tp/planlink.zig b/zig/src/fabric/tp/planlink.zig
+index e2069fb759..b14de5ea28 100644
+--- a/zig/src/fabric/tp/planlink.zig
++++ b/zig/src/fabric/tp/planlink.zig
+@@ -241,11 +241,14 @@ pub const PlanLink = struct {
+                 return;
+             },
+         };
++        const cpu_affinity = @import("sys").cpu_affinity;
++        cpu_affinity.captureAllowedOnce();
+         pinTo(cpu) catch |e| {
+             log.warn("[tensorfold] tp: TF_TP_PLAN_PIN: CPU {d} refused ({t}); the plan thread stays unpinned", .{ cpu, e });
+             return;
+         };
+         pinned_cpu.store(@intCast(cpu), .release);
++        cpu_affinity.recordPinned(.plan, cpu);
+         log.info("[tensorfold] tp: plan link rank {d} pinned to CPU {d}", .{ p.rank, cpu });
+     }
+ 
+@@ -284,6 +287,7 @@ pub fn pinProxy(rank: u32, cpu: u32) void {
+         log.warn("tp roce: could not pin the proxy to CPU {d} (rank {d}, {t})", .{ cpu, rank, err });
+         return;
+     }
++    @import("sys").cpu_affinity.recordPinned(.roce, cpu);
+     log.info("[tensorfold] tp: roce proxy rank {d} pinned to CPU {d}", .{ rank, cpu });
+ }
+ 
+diff --git a/zig/src/fabric/tp/roce_bulk_session.zig b/zig/src/fabric/tp/roce_bulk_session.zig
+index e272ded902..e8e2a9e7ee 100644
+--- a/zig/src/fabric/tp/roce_bulk_session.zig
++++ b/zig/src/fabric/tp/roce_bulk_session.zig
+@@ -96,12 +96,15 @@ pub fn open(s: anytype, d: *const cuda.Driver, b: *Bootstrap, specs: []const rv.
+         selectBulkCpu(cfg, roce_cpu, @import("planlink.zig").bestCpuAvoiding)
+     else
+         null;
++    const cpu_affinity = @import("sys").cpu_affinity;
++    errdefer cpu_affinity.clearPinned(.bulk);
+     const bulk = (try BulkChannel.initOver(std.heap.page_allocator, null, d, ex, .{
+         .slot_bytes = cuda.roce_bulk.default_slot_bytes,
+         .hcas = chosen,
+         .traffic_class = cfg.roce_tc,
+         .cpu = bulk_cpu,
+     })) orelse {
++        cpu_affinity.clearPinned(.bulk);
+         if (cfg.rank == 0) log.warn("[tensorfold] tp roce bulk: unavailable; large all-gathers stay on NCCL", .{});
+         return;
+     };
+@@ -110,6 +113,7 @@ pub fn open(s: anytype, d: *const cuda.Driver, b: *Bootstrap, specs: []const rv.
+     var buf: [bootstrap.max_ranks]u8 = undefined;
+     if (!allAgreed(try b.allGather(&.{@intFromBool(good)}, &buf, &blobs))) {
+         bulk.deinit();
++        cpu_affinity.clearPinned(.bulk);
+         if (cfg.rank == 0) log.warn("[tensorfold] tp roce bulk: probe mismatch against NCCL; large all-gathers stay on NCCL", .{});
+         return;
+     }
+diff --git a/zig/src/fabric/tp/roce_multi_session.zig b/zig/src/fabric/tp/roce_multi_session.zig
+index 5ba76ee368..799d7e5c66 100644
+--- a/zig/src/fabric/tp/roce_multi_session.zig
++++ b/zig/src/fabric/tp/roce_multi_session.zig
+@@ -26,6 +26,7 @@ pub fn open(s: anytype, d: *const cuda.Driver, b: *Bootstrap, image: []const u8,
+     s.roce_multi = r;
+     if (cfg.roce_chunked_bytes > 0 and !r.chunk_abi) {
+         r.deinit();
++        @import("sys").cpu_affinity.clearPinned(.roce);
+         s.roce_multi = null;
+         return error.ChunkAbiMissing;
+     }
+@@ -40,6 +41,7 @@ fn keepIfAll(s: anytype, b: *Bootstrap, r: *roce.Roce, good: bool) !void {
+     var buf: [bootstrap.max_ranks]u8 = undefined;
+     if (!allProbeMatches(try b.allGather(&.{@intFromBool(good)}, &buf, &blobs))) {
+         r.deinit();
++        @import("sys").cpu_affinity.clearPinned(.roce);
+         s.roce_multi = null;
+         return fallback(s, error.ProbeMismatch);
+     }
+diff --git a/zig/src/fabric/tp/tp.zig b/zig/src/fabric/tp/tp.zig
+index 2ed028e6b0..7260b81fcd 100644
+--- a/zig/src/fabric/tp/tp.zig
++++ b/zig/src/fabric/tp/tp.zig
+@@ -110,6 +110,7 @@ pub const Session = struct {
+         if (cfg.roce_chunked_bytes > 0 and !r.chunk_abi) {
+             log.warn("TF_TP_ROCE_CHUNKED_KB={d}: the RoCE kernel image has no chunked ABI (tp_roce_chunk_abi); refusing to start", .{cfg.roce_chunked_bytes / 1024});
+             r.deinit();
++            @import("sys").cpu_affinity.clearPinned(.roce);
+             s.roce = null;
+             return error.ChunkAbiMissing;
+         }
+@@ -120,6 +121,7 @@ pub const Session = struct {
+         const all = try b.allGather(&.{@intFromBool(good)}, &buf, &blobs);
+         for (all) |x| if (x[0] != 1) {
+             r.deinit();
++            @import("sys").cpu_affinity.clearPinned(.roce);
+             s.roce = null;
+             return s.roceFallback(error.ProbeMismatch);
+         };
+@@ -213,10 +215,17 @@ pub const Session = struct {
+         if (s.roce_bulk) |b| {
+             s.route.bulk = null;
+             b.deinit();
++            @import("sys").cpu_affinity.clearPinned(.bulk);
+             s.roce_bulk = null;
+         }
+-        if (s.roce) |r| r.deinit();
+-        if (s.roce_multi) |r| r.deinit();
++        if (s.roce) |r| {
++            r.deinit();
++            @import("sys").cpu_affinity.clearPinned(.roce);
++        }
++        if (s.roce_multi) |r| {
++            r.deinit();
++            @import("sys").cpu_affinity.clearPinned(.roce);
++        }
+         if (s.mail) |*m| m.deinit();
+         s.nccl.deinit();
+         s.lib.close();
+diff --git a/zig/src/families/deepseek_v41/engram_affinity_test.zig b/zig/src/families/deepseek_v41/engram_affinity_test.zig
+new file mode 100644
+index 0000000000..c4447daffd
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_affinity_test.zig
+@@ -0,0 +1,93 @@
++//! Unit tests for Linux Engram WorkerPool CPU-affinity restoration and pinned-core exclusion.
++const std = @import("std");
++const t = std.testing;
++const linux = std.os.linux;
++const aff = @import("sys").cpu_affinity;
++const work = @import("engram_work.zig");
++
++const wb = @bitSizeOf(usize);
++
++fn setBit(m: *linux.cpu_set_t, c: u32) void {
++    m[c / wb] |= @as(usize, 1) << @intCast(c % wb);
++}
++
++fn hasBit(m: linux.cpu_set_t, c: u32) bool {
++    return (m[c / wb] >> @intCast(c % wb)) & 1 == 1;
++}
++
++fn countBits(m: linux.cpu_set_t) usize {
++    var n: usize = 0;
++    for (m) |w| n += @popCount(w);
++    return n;
++}
++
++test "engram_work: cpu_affinity.workerMask excludes pinned CPUs and guards empty/single-CPU fallback" {
++    var base: linux.cpu_set_t = @splat(0);
++    for (0..20) |c| setBit(&base, @intCast(c));
++    const m = aff.workerMask(base, &.{ 10, 11, 12, null, 10, 4095 }).?;
++    try t.expectEqual(@as(usize, 17), countBits(m));
++    try t.expect(!hasBit(m, 10) and !hasBit(m, 11) and !hasBit(m, 12));
++    try t.expect(hasBit(m, 0) and hasBit(m, 9) and hasBit(m, 13) and hasBit(m, 19));
++
++    var four: linux.cpu_set_t = @splat(0);
++    for ([_]u32{ 0, 1, 10, 11 }) |c| setBit(&four, c);
++    const two = aff.workerMask(four, &.{ 10, 11 }).?;
++    try t.expectEqual(@as(usize, 2), countBits(two));
++    try t.expect(hasBit(two, 0) and hasBit(two, 1));
++    try t.expectEqual(@as(?linux.cpu_set_t, null), aff.workerMask(four, &.{ 1, 10, 11 }));
++    try t.expectEqual(@as(?linux.cpu_set_t, null), aff.workerMask(four, &.{ 0, 1, 10, 11 }));
++    try t.expectEqual(@as(?linux.cpu_set_t, null), aff.workerMask(@splat(0), &.{}));
++
++    aff.recordPinned(.roce, 4095);
++    try t.expectEqual(@as(?u32, null), aff.pinnedCpus()[@backingInt(aff.Role.roce)]);
++}
++
++test "engram_work: WorkerPool restores pre-pin affinity minus pinned plan/roce/bulk cores" {
++    var host: linux.cpu_set_t = @splat(0);
++    if (linux.errno(linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &host)) != .SUCCESS or countBits(host) < 3) {
++        return error.SkipZigTest;
++    }
++    var first: u32 = 0;
++    for (host, 0..) |w, i| if (w != 0) {
++        first = @intCast(i * wb + @ctz(w));
++        break;
++    };
++    aff.captureAllowedOnce();
++    aff.recordPinned(.plan, first);
++    defer aff.clearPinned(.plan);
++
++    const Probe = struct {
++        cpu: u32,
++        w_cnt: std.atomic.Value(usize) = .init(0),
++        w_has: std.atomic.Value(bool) = .init(true),
++        c_cnt: std.atomic.Value(usize) = .init(0),
++
++        fn job(ptr: *const anyopaque, p0: usize, _: usize) void {
++            const s: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
++            var cur: linux.cpu_set_t = @splat(0);
++            _ = linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &cur);
++            if (p0 == 0) {
++                s.c_cnt.store(countBits(cur), .release);
++            } else {
++                s.w_cnt.store(countBits(cur), .release);
++                s.w_has.store(hasBit(cur, s.cpu), .release);
++            }
++        }
++
++        fn run(s: *@This(), a: std.mem.Allocator) void {
++            var one: linux.cpu_set_t = @splat(0);
++            setBit(&one, s.cpu);
++            linux.sched_setaffinity(0, &one) catch return;
++            var slot: ?*work.WorkerPool = null;
++            var tried = false;
++            const wp = work.WorkerPool.ensure(&slot, &tried, a) orelse return;
++            defer wp.deinit(a);
++            work.WorkerPool.run(wp, 2 * work.decode_share, work.decode_share, job, s);
++        }
++    };
++    var p: Probe = .{ .cpu = first };
++    const th = try std.Thread.spawn(.{}, Probe.run, .{ &p, t.allocator });
++    th.join();
++    try t.expectEqual(@as(usize, 1), p.c_cnt.load(.acquire));
++    try t.expect(p.w_cnt.load(.acquire) >= 2 and !p.w_has.load(.acquire));
++}
+diff --git a/zig/src/families/deepseek_v41/engram_work.zig b/zig/src/families/deepseek_v41/engram_work.zig
+index a2019d7265..2a98bcd2f6 100644
+--- a/zig/src/families/deepseek_v41/engram_work.zig
++++ b/zig/src/families/deepseek_v41/engram_work.zig
+@@ -57,6 +57,7 @@ pub const WorkerPool = struct {
+     }
+ 
+     fn worker(p: *WorkerPool, tid: usize) void {
++        if (comptime @import("builtin").os.tag == .linux) @import("sys").cpu_affinity.restoreWorker();
+         var seen: u64 = 0;
+         while (true) {
+             _ = std.c.pthread_mutex_lock(&p.mu);
+diff --git a/zig/src/families/deepseek_v41/shared_test.zig b/zig/src/families/deepseek_v41/shared_test.zig
+index 3148ff9554..faacd498aa 100644
+--- a/zig/src/families/deepseek_v41/shared_test.zig
++++ b/zig/src/families/deepseek_v41/shared_test.zig
+@@ -7,6 +7,7 @@ test {
+     if (@import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) _ = @import("engram_rows_test.zig");
+     if (@import("builtin").os.tag == .macos) _ = @import("engram_rows_darwin_test.zig");
+     if (@import("builtin").os.tag == .linux) _ = @import("engram_dio_test.zig");
++    if (@import("builtin").os.tag == .linux) _ = @import("engram_affinity_test.zig");
+     if (@import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) _ = @import("engram_pack_test.zig");
+     if (@import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) _ = @import("engram_manifest_test.zig");
+     std.testing.refAllDecls(@import("engram_rows.zig").Rows);
+diff --git a/zig/src/platform/cpu_affinity.zig b/zig/src/platform/cpu_affinity.zig
+new file mode 100644
+index 0000000000..10fa3466ab
+--- /dev/null
++++ b/zig/src/platform/cpu_affinity.zig
+@@ -0,0 +1,110 @@
++//! Process-wide Linux pre-pin CPU affinity mask and pinned-core slots for worker-pool restoration.
++const std = @import("std");
++const builtin = @import("builtin");
++
++const is_linux = builtin.os.tag == .linux;
++const linux = if (is_linux) std.os.linux else struct {};
++
++pub const Role = enum(u8) { plan, roce, bulk };
++
++const role_count = @typeInfo(Role).@"enum".field_names.len;
++
++const State = if (is_linux) struct {
++    const CpuSet = linux.cpu_set_t;
++    const word_bits = @bitSizeOf(usize);
++    const cpu_bits: usize = @sizeOf(CpuSet) * 8;
++    const empty: u8 = 0;
++    const capturing: u8 = 1;
++    const ready: u8 = 2;
++
++    var saved_state: std.atomic.Value(u8) = .init(empty);
++    var saved_mask: CpuSet = @splat(0);
++    var pinned: [role_count]std.atomic.Value(i32) = .{ .init(-1), .init(-1), .init(-1) };
++
++    fn current() ?CpuSet {
++        var set: CpuSet = @splat(0);
++        if (linux.errno(linux.sched_getaffinity(0, @sizeOf(CpuSet), &set)) != .SUCCESS) return null;
++        return set;
++    }
++
++    fn countBits(mask: CpuSet) usize {
++        var n: usize = 0;
++        for (mask) |w| n += @popCount(w);
++        return n;
++    }
++} else struct {};
++
++pub const Mask = if (is_linux) State.CpuSet else void;
++
++/// Captures the calling thread's allowed CPU mask once, prior to single-core pinning (no-op off Linux).
++pub fn captureAllowedOnce() void {
++    if (comptime !is_linux) return;
++    if (State.saved_state.load(.acquire) == State.ready) return;
++    if (State.saved_state.cmpxchgStrong(State.empty, State.capturing, .acq_rel, .acquire) != null) {
++        while (State.saved_state.load(.acquire) == State.capturing) std.atomic.spinLoopHint();
++        return;
++    }
++    if (State.current()) |set| {
++        State.saved_mask = set;
++        State.saved_state.store(State.ready, .release);
++    } else {
++        State.saved_state.store(State.empty, .release);
++    }
++}
++
++/// Records the CPU that `role` successfully pinned itself to (no-op off Linux or out of range).
++pub fn recordPinned(role: Role, cpu: u32) void {
++    if (comptime !is_linux) return;
++    if (cpu >= State.cpu_bits) return;
++    State.pinned[@backingInt(role)].store(@intCast(cpu), .release);
++}
++
++/// Clears `role`'s recorded pinned CPU after its thread stops or setup rolls back (no-op off Linux).
++pub fn clearPinned(role: Role) void {
++    if (comptime !is_linux) return;
++    State.pinned[@backingInt(role)].store(-1, .release);
++}
++
++/// Returns the recorded pinned CPU for each role, or null when unpinned.
++pub fn pinnedCpus() [role_count]?u32 {
++    var out: [role_count]?u32 = @splat(null);
++    if (comptime !is_linux) return out;
++    for (0..role_count) |i| {
++        const v = State.pinned[i].load(.acquire);
++        if (v >= 0) out[i] = @intCast(v);
++    }
++    return out;
++}
++
++/// Returns the saved pre-pin mask if captured, otherwise null (always null off Linux).
++pub fn savedMask() ?Mask {
++    if (comptime !is_linux) return null;
++    return if (State.saved_state.load(.acquire) == State.ready) State.saved_mask else null;
++}
++
++/// Returns `base` minus `exclude`, or null when fewer than 2 CPUs remain.
++pub fn workerMask(base: Mask, exclude: []const ?u32) ?Mask {
++    if (comptime !is_linux) return null;
++    var out = base;
++    for (exclude) |maybe| {
++        const cpu = maybe orelse continue;
++        if (cpu < State.cpu_bits) out[cpu / State.word_bits] &= ~(@as(usize, 1) << @intCast(cpu % State.word_bits));
++    }
++    return if (State.countBits(out) >= 2) out else null;
++}
++
++/// Best-effort restores a worker thread's allowed CPUs minus pinned roles when >= 2 remain (no-op off Linux).
++pub fn restoreWorker() void {
++    if (comptime !is_linux) return;
++    const saved = savedMask();
++    const excl = pinnedCpus();
++    var any_excl = false;
++    for (excl) |c| if (c != null) {
++        any_excl = true;
++        break;
++    };
++    if (saved == null and !any_excl) return;
++    const base = saved orelse (State.current() orelse return);
++    const next = workerMask(base, &excl) orelse return;
++    _ = linux.syscall3(.sched_setaffinity, 0, @sizeOf(Mask), @intFromPtr(&next));
++}
+diff --git a/zig/src/platform/sys.zig b/zig/src/platform/sys.zig
+index 410d0a6140..d73563e817 100644
+--- a/zig/src/platform/sys.zig
++++ b/zig/src/platform/sys.zig
+@@ -32,6 +32,7 @@ pub const process_resident = @import("process_resident.zig");
+ pub const memory_policy = @import("memory_policy.zig");
+ pub const machine = @import("machine.zig");
+ pub const working_set = @import("working_set.zig");
++pub const cpu_affinity = @import("cpu_affinity.zig");
+ pub const optional_libraries = @import("optional_libraries.zig");
+ pub const picture_limits = @import("picture_limits.zig");
+ 
