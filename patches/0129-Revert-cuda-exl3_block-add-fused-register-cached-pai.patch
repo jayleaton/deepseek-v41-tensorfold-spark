@@ -1,0 +1,83 @@
+From 155d707a365b6422d221a642ca85358b5254a33d Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 21:11:39 +0700
+Subject: [PATCH 129/129] Revert "cuda(exl3_block): add fused register-cached
+ pair rot_quant fast path (K <= 5120)" in x3gm_fp8_decode
+
+Partially reverts commit b877f3427f47deec75d10234294d7c996547f428 by
+removing the rot_quant_fast.cuh hook in
+zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh only, leaving
+rot_quant_fast.cuh and zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
+intact.
+
+Why:
+- Exact 1:1 143,624-token nsys profiling on sm_121 showed
+  tf_dsv41_x3gm_rot_quant_e4m3_bf16 regressed by +330.13 ms (+30.56%,
+  1080.14 -> 1410.27 ms) under rot_quant_fast.cuh because register usage
+  rose from 40 to 48 (static SMEM 32 -> 64 B), dropping register
+  occupancy from 6 to 5 CTAs/SM at 256 threads.
+- By contrast, tf_dsv41_pfd_rot_quant2_e4m3 improved (561.88 ->
+  551.88 ms, -10.00 ms), so pfdense_fp8.cuh keeps rot_quant_fast.cuh.
+
+Changes:
+- Revert only the zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh hunks
+  from b877f3427f47deec75d10234294d7c996547f428 (0 diff vs
+  b877f3427f~1; 585 lines). Strictly bit-exact, zero new env flags,
+  zero .zig changes.
+- Local nvcc 13.0.88 -Xptxas=-v on sm_121a:
+  tf_dsv41_x3gm_rot_quant_e4m3_bf16 returns to 40 regs / 1 barrier /
+  32 B static SMEM / 0-0-0 spills (6 CTAs/SM at 256 threads);
+  tf_dsv41_x3gm_fp8_dn_v2 stays 128 regs / 1568 B SMEM / 8-4-4 B spills;
+  tf_dsv41_x3gm_fp8_gu_v2 stays 128 regs / 1056 B SMEM / 0-0-0 spills.
+---
+ .../cuda/exl3_block/x3gm_fp8_decode.cuh       | 19 +++++--------------
+ 1 file changed, 5 insertions(+), 14 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh b/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
+index 50458c21fb..5ae3709e8b 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
++++ b/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
+@@ -2,7 +2,6 @@
+ #pragma once
+ 
+ #include <cuda_fp8.h>
+-#include "rot_quant_fast.cuh"
+ 
+ namespace dsv41_x3gm {
+ namespace fp8 {
+@@ -278,21 +277,13 @@ __device__ __forceinline__ void rot_quant_body(const __nv_bfloat16* __restrict__
+     const int e = pick[p];
+     if (e < 0) return;
+     extern __shared__ __align__(16) unsigned char smem[];
+-    __shared__ float red[2][ROT_THREADS / 32];
++    __shared__ float red[ROT_THREADS / 32];
++    __nv_bfloat16* xs = reinterpret_cast<__nv_bfloat16*>(smem);
++    half* xh = reinterpret_cast<half*>(xs + K);
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, KB = K >> 7;
+     constexpr int NWR = ROT_THREADS / 32;
+     const __nv_bfloat16* xrow = x + (size_t)(p / slots) * (size_t)x_stride;
+     const bool aligned8 = ((reinterpret_cast<size_t>(x) & 7u) == 0u) && ((x_stride & 3) == 0);
+-    if (aligned8 && K <= 5120) {
+-        auto pack = [](float a, float b, float c, float d, float inv, int ln) { return pack_k16_e4m3(a, b, c, d, inv, ln); };
+-        auto store = [](uint32_t* dst, uint32_t v) { st_cs_u32(dst, v); };
+-        dsv41_rot::pair_fast<true, false>(reinterpret_cast<const uint16_t*>(xrow), suh0 + (size_t)e * K,
+-                                          suh1 + (size_t)e * K, out0 + (size_t)p * K, out1 + (size_t)p * K, sc0 + p,
+-                                          sc1 + p, red, K, warp, lane, pack, store);
+-        return;
+-    }
+-    __nv_bfloat16* xs = reinterpret_cast<__nv_bfloat16*>(smem);
+-    half* xh = reinterpret_cast<half*>(xs + K);
+ #pragma unroll
+     for (int m = 0; m < 2; ++m) {
+         if (m > 0) __syncthreads();
+@@ -326,8 +317,8 @@ __device__ __forceinline__ void rot_quant_body(const __nv_bfloat16* __restrict__
+             const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+             amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))));
+         }
+-        const float inv = block_amax_scale(amax, warp, lane, red[0]);
+-        if (threadIdx.x == 0) (m ? sc1 : sc0)[p] = red[0][1];
++        const float inv = block_amax_scale(amax, warp, lane, red);
++        if (threadIdx.x == 0) (m ? sc1 : sc0)[p] = red[1];
+         uint8_t* orow = (m ? out1 : out0) + (size_t)p * K;
+         for (int blk = warp; blk < KB; blk += NWR) {
+             const int col = blk * 128 + 4 * lane;

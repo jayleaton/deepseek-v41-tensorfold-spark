@@ -395,6 +395,21 @@ MiaAI-Lab DeepSeek-V4.1-Flash-1214 2x DGX Sparks recipe (patches/0021, patches/0
       tp_mailbox.fatbin on bare-metal builds), and reuse of common/cp_async.cuh ld_nc /
       ld_nc_evict wrappers in mhc_pf_fused.cuh and roce_bulk_fp8.cuh (0127).
 
+  Wave 12.1 Unified GPU-free engine patches (patches/0128..0129):
+    Both patches are 100% original clean-room Apache License 2.0 surgical reverts in this
+    repository (zero third-party code and zero AGPL-3.0-only code; no new third-party notices
+    required; zero new environment variables; zero .zig or mailbox.cu changes):
+    - patches/0128: revert patch 0113 in zig/kernels/cuda/deepseek_v41/attn_pf.cuh back to
+      pre-0113 256-thread / 88,832 B attn_pf while retaining the seven shared inline PTX helpers
+      (pf_ftid, pf_lds32, pf_ldsf32, pf_sts32, pf_stsf32, pf_sts64, pf_sts128) still called by
+      attn_pf_stream.cuh (0115), gated by existing TF_DSV41_ATTN_PF_CUDA (strictly bit-exact;
+      reclaims +723.98 ms / +18.54% sm_121 tf_dsv41_attn_pf_comp regression).
+    - patches/0129: partially revert patch 0124 in zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
+      only, restoring tf_dsv41_x3gm_rot_quant_e4m3_bf16 to 40 regs / 32 B static SMEM / 0-0-0
+      spills (6 CTAs/SM at 256 threads; strictly bit-exact; reclaims +330.13 ms / +30.56% sm_121
+      regression), while keeping rot_quant_fast.cuh and pfdense_fp8.cuh intact for
+      tf_dsv41_pfd_rot_quant2_e4m3 (-10.00 ms).
+
 MMLU (bench/data/mmlu200.jsonl)
   200 questions of the MMLU test set (Hendrycks et al., https://github.com/hendrycks/test), MIT License.
 
