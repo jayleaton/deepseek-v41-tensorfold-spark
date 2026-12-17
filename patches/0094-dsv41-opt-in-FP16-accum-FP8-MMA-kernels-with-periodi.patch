@@ -1,0 +1,1030 @@
+From c763555bf3e5f8bbeeb0ff31e299535b831c0b60 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 10:03:39 +0700
+Subject: [PATCH 094/106] dsv41: opt-in FP16-accum FP8 MMA kernels with
+ periodic FP32 flush (TF_DSV41_FP8_ACC16)
+
+Add six default-OFF, opt-in E4M3 FP16-accumulate tensor-core kernels (mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16, guarded by __CUDA_ARCH__ >= 890) with periodic FP32 flush, targeting 2x dense FP8 tensor-core issue rate on sm_120/sm_121 behind TF_DSV41_FP8_ACC16=1 for KL-gated evaluation:
+
+- pfdense_fp8 (dsv41_pfdense_k10 / k12): tf_dsv41_pfd_fp8_256_{,lanes_}k{10,12}_acc16 (512t, 80,896 / 83,968 B SMEM unchanged). Loops nt outer, accumulates two k32 MMAs (K_CHUNK=64) in uint32_t t0[2]/t1[2] with zero-init on kq=0, decodes next-stage tiles at nt=0 while tmp/af are dead, and flushes into FP32 acc. PTX peak liveness: 139 (k10/k12) and 127 (lanes k10/k12), 0 .local decls.
+- x3gm_fp8 (dsv41_x3gm3): tf_dsv41_x3gm_fp8_dn_v2_acc16 (512t, 69,632 B SMEM unchanged) stores tmp as uint32_t[8][2] and flushes every K_CHUNK=128 via fold_scales_f16 (PTX peak liveness 136 vs 153 fp32 / 160 baseline, 0 .local decls); tf_dsv41_x3gm_fp8_gu_v2_acc16 (512t, 94,208 B SMEM unchanged) accumulates each k32 MMA (K_CHUNK=32) with pinned add.rn.f32 flush_f16x2 (PTX peak liveness 154 vs 151 fp32, down from 221 when unpinned; default gu_v2 stays untouched at 151).
+- Resolve the 6 symbols lazily in Kernels.load only when TF_DSV41_FP8_ACC16=1 (older fatbins continue loading when off; default paths remain bit-exact). Keep MMA helpers local to pfdense_fp8.cuh and x3gm_fp8_decode.cuh (matching existing f32 e4m3 MMA helpers, avoiding edits to common/).
+- Register TF_DSV41_FP8_ACC16 in environment_dsv41_rules.zig, docs/environment.md, docs/environment-names.md, and env_validate_test.zig (switches 116 -> 117); register all 6 symbols in catalog.zig, catalog_geometry.zig, and dsv41_pending_{1,2}.zig (compiled usage pending GPU ptxas -v).
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/kernels/cuda/exl3_block/pfdense_fp8.cuh   | 186 ++++++++++--------
+ zig/kernels/cuda/exl3_block/x3gm_fp8.cuh      | 145 ++++++--------
+ .../cuda/exl3_block/x3gm_fp8_decode.cuh       | 121 +++++++++---
+ zig/src/core/contract/dsv41_pending_1.zig     |   2 +
+ zig/src/core/contract/dsv41_pending_2.zig     |   4 +
+ zig/src/families/deepseek_v41/catalog.zig     |   4 +-
+ .../deepseek_v41/catalog_geometry.zig         |   5 +
+ .../deepseek_v41/env_validate_test.zig        |   4 +-
+ zig/src/families/deepseek_v41/kernels.zig     |   5 +-
+ .../families/deepseek_v41/kernels_gm_fp8.zig  |  12 +-
+ .../families/deepseek_v41/kernels_pfd_fp8.zig |  27 ++-
+ .../families/deepseek_v41/kernels_shapes.zig  |   4 +
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 15 files changed, 326 insertions(+), 196 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index ef33626b5b..4b8092bc41 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -445,6 +445,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_FLOOR_REFUSE_S` | tool, test | other |
+ | `TF_DSV41_FORESPARK` | tool, test | other |
+ | `TF_DSV41_FORMS_INPLACE` | tool, test | other |
++| `TF_DSV41_FP8_ACC16` | tool, test | other |
+ | `TF_DSV41_FRONT_ONCE` | tool, test | other |
+ | `TF_DSV41_FRONT_STAGE` | tool, test | other |
+ | `TF_DSV41_FRONT_TIMING` | tool, test | logs |
+diff --git a/docs/environment.md b/docs/environment.md
+index 76a772eca1..07a940a9a6 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -689,6 +689,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_DENSE_FP8` | 0 or 1 |
+ | `TF_DSV41_GM_FP8` | 0 or 1 |
+ | `TF_DSV41_GM_FP8_V2` | 0 or 1 |
++| `TF_DSV41_FP8_ACC16` | 0 or 1 (1 uses FP16-accum FP8 MMA with periodic FP32 flush; default 0) |
+ | `TF_DSV41_TOKEN_CACHE` | 0 or 1 (1 enables a 64 MiB LRU cache of post-normalized tokenizer segments between added tokens; default 0) |
+ | `TF_DSV41_GM_V2` | 0 or 1 or split |
+ | `TF_DSV41_PF_DENSE_CFG` | configuration id 0-7, optionally followed by group 1-1024 (default 8) |
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh b/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
+index 657d4b76b1..2232d08683 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
+@@ -1,15 +1,8 @@
+-// TF_DSV41_PF_DENSE_FP8: pfdense's K2 10 / 12 (mul1) GEMM on FP8 tensor cores (mma.m16n8k32 e4m3, fp32 sums).
++// TF_DSV41_PF_DENSE_FP8: pfdense's K2 10 / 12 (mul1) GEMM on FP8 tensor cores (mma.m16n8k32 e4m3, fp32/fp16 sums).
+ 
+ // Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks (Apache-2.0, patches 0026 and 0032).
+-
+-// rot_quant: rot_in's rows (bit for bit), a row's amax / 448 scale, e4m3 values k16-permuted to the B order.
+-
+-// fp8_body: a BM x 128 tile (BM=128/8 warps/NST=2 or BM=256/16 warps/NST=3); trellis -> e4m3 B, x8 via LDGSTS.
+-
+ #pragma once
+-
+ #include <cuda_fp8.h>
+-
+ #include "pfdense.cuh"
+ 
+ namespace dsv41_pfd {
+@@ -52,10 +45,7 @@ __device__ __forceinline__ uint32_t e4m3x4(uint32_t h01, uint32_t h23) {
+     asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(hi) : "r"(h23));
+     return (uint32_t)lo | ((uint32_t)hi << 16);
+ #else
+-    (void)h01;
+-    (void)h23;
+-    __trap();
+-    return 0u;
++    (void)h01; (void)h23; __trap(); return 0u;
+ #endif
+ }
+ 
+@@ -90,20 +80,42 @@ __device__ __forceinline__ uint2 e4m3_frag(const uint32_t (&s)[8]) {
+ 
+ // d += a @ b over k32: a [16 x 32] e4m3 row-major, b [32 x 8] e4m3 col-major
+ __device__ __forceinline__ void mma16832_e4m3(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+-#if __CUDA_ARCH__ >= 890
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+     asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+ #else
+-    (void)d;
+-    (void)a;
+-    (void)b0;
+-    (void)b1;
+-    __trap();
++    (void)d; (void)a; (void)b0; (void)b1; __trap();
++#endif
++}
++
++template <bool ZERO>
++__device__ __forceinline__ void mma16832_e4m3_f16(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++    if constexpr (ZERO) {
++        const uint32_t z = 0u;
++        asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
++                     "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%8};\n"
++                     : "=r"(d[0]), "=r"(d[1])
++                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(z));
++    } else {
++        asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
++                     "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
++                     : "+r"(d[0]), "+r"(d[1])
++                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++    }
++#else
++    (void)d; (void)a; (void)b0; (void)b1; __trap();
+ #endif
+ }
+ 
++__device__ __forceinline__ void flush_f16x2(float (&acc)[4], const uint32_t (&t)[2]) {
++    const float2 p0 = __half22float2(*reinterpret_cast<const half2*>(&t[0]));
++    const float2 p1 = __half22float2(*reinterpret_cast<const half2*>(&t[1]));
++    acc[0] += p0.x; acc[1] += p0.y; acc[2] += p1.x; acc[3] += p1.y;
++}
++
+ template <int K2>
+ struct FastLanes {
+     uint32_t u_off;
+@@ -154,37 +166,22 @@ __device__ __forceinline__ void e4m3_pair(const unsigned char* Wb, int ti0, cons
+     } else if constexpr (K2 == 10 || K2 == 12) {
+         (void)ti0;
+         const uint4 u = *reinterpret_cast<const uint4*>(Wb + fl.u_off);
+-        uint32_t x0, x1, x2;
+-        if (fl.off == 0) {
+-            x0 = u.x; x1 = u.y; x2 = u.z;
+-        } else if (fl.off == 1) {
+-            x0 = u.y; x1 = u.z; x2 = u.w;
+-        } else {
+-            const uint4 v = *reinterpret_cast<const uint4*>(Wb + fl.u_off + 512u);
+-            if (fl.off == 2) {
+-                x0 = u.z; x1 = u.w; x2 = v.x;
+-            } else {
+-                x0 = u.w; x1 = v.x; x2 = v.y;
+-            }
+-        }
++        const uint4 v = fl.off >= 2 ? *reinterpret_cast<const uint4*>(Wb + fl.u_off + 512u) : make_uint4(0u, 0u, 0u, 0u);
++        const uint32_t x0 = fl.off == 0 ? u.x : fl.off == 1 ? u.y : fl.off == 2 ? u.z : u.w;
++        const uint32_t x1 = fl.off == 0 ? u.y : fl.off == 1 ? u.z : fl.off == 2 ? u.w : v.x;
++        const uint32_t x2 = fl.off == 0 ? u.z : fl.off == 1 ? u.w : fl.off == 2 ? v.x : v.y;
+         uint32_t hi0, lo0, hi1, lo1;
+         if constexpr (K2 == 10) {
+             if (fl.bo16) {
+-                hi0 = __byte_perm(x1, x0, 0x5432);
+-                lo0 = __byte_perm(x1, x0, 0x4321);
+-                hi1 = __byte_perm(x2, x1, 0x4321);
+-                lo1 = x2;
++                hi0 = __byte_perm(x1, x0, 0x5432); lo0 = __byte_perm(x1, x0, 0x4321);
++                hi1 = __byte_perm(x2, x1, 0x4321); lo1 = x2;
+             } else {
+-                hi0 = x0;
+-                lo0 = __byte_perm(x1, x0, 0x6543);
+-                hi1 = __byte_perm(x2, x1, 0x6543);
+-                lo1 = __byte_perm(x2, x1, 0x5432);
++                hi0 = x0; lo0 = __byte_perm(x1, x0, 0x6543);
++                hi1 = __byte_perm(x2, x1, 0x6543); lo1 = __byte_perm(x2, x1, 0x5432);
+             }
+         } else {
+-            hi0 = x0;
+-            lo0 = __byte_perm(x1, x0, 0x5432);
+-            hi1 = __byte_perm(x2, x1, 0x5432);
+-            lo1 = x2;
++            hi0 = x0; lo0 = __byte_perm(x1, x0, 0x5432);
++            hi1 = __byte_perm(x2, x1, 0x5432); lo1 = x2;
+         }
+         const uint32_t pre = __shfl_sync(0xffffffffu, __byte_perm(lo0, lo1, 0x5410), (lane + 31) & 31);
+         f0 = e4m3_lanes_tile<K2>(hi0, lo0, __byte_perm(hi0, pre, 0x5432));
+@@ -322,7 +319,8 @@ __device__ __forceinline__ void rot_quant2_body(const void* __restrict__ x, int
+ }
+ 
+ // out [M, N] = (x8 [M, K] * xsc) through the trellis (a.xh: x8); pfd_kernel's raster, ring and decode pipeline.
+-template <int K2, bool LANES, int BM_ = fp8::BM, int WM_ = fp8::WM, int WN_ = fp8::WN, int NST_ = fp8::NST>
++template <int K2, bool LANES, int BM_ = fp8::BM, int WM_ = fp8::WM, int WN_ = fp8::WN, int NST_ = fp8::NST,
++          bool ACC16 = false>
+ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict__ xsc) {
+     using L = fp8::Lay<K2, BM_, WM_, WN_, NST_>;
+     constexpr int BM = L::BM, MT = L::MT, NT = L::NT, NST = L::NST, K_STEP = fp8::K_STEP;
+@@ -431,34 +429,65 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+         const uint2* D = reinterpret_cast<const uint2*>(bdec + (s & 1) * L::BBUF) + wn * NT * 32 + lane;
+         const unsigned char* Wn = smem + cur * L::STAGE + L::A_BYTES;
+         uint2* Dn = reinterpret_cast<uint2*>(bdec + ((s + 1) & 1) * L::BBUF) + ti_base * 32 + lane;
++        if constexpr (ACC16) {
+ #pragma unroll
+-        for (int kq = 0; kq < fp8::KQ; ++kq) {
+-            if (L::TPW == 2 && kq == 1 && s + 1 < S) {
+-                uint2 n0, n1;
+-                e4m3_pair<K2, LANES>(Wn, ti_base, fl[0], lane, n0, n1);
+-                Dn[0] = n0;
+-                Dn[32] = n1;
+-            }
+-            uint32_t af[MT][4];
++            for (int nt = 0; nt < NT; ++nt) {
++                if (nt == 0 && s + 1 < S) {
+ #pragma unroll
+-            for (int mt = 0; mt < MT; ++mt) {
+-                const int r = (wm * MT + mt) * 16 + (lane & 15);
+-                qmm_frag::ldmatrix4(af[mt], st_u32 + (uint32_t)(r * K_STEP + swz<CPR>(r, 2 * kq + (lane >> 4)) * 16));
++                    for (int p = 0; p < L::TPW / 2; ++p) {
++                        uint2 n0, n1;
++                        e4m3_pair<K2, LANES>(Wn, ti_base + 2 * p, fl[p], lane, n0, n1);
++                        Dn[2 * p * 32] = n0;
++                        Dn[(2 * p + 1) * 32] = n1;
++                    }
++                }
++                const uint2 b00 = D[nt * 32], b01 = D[(8 + nt) * 32];
++                const uint2 b10 = D[(16 + nt) * 32], b11 = D[(24 + nt) * 32];
++#pragma unroll
++                for (int mt = 0; mt < MT; ++mt) {
++                    const int r = (wm * MT + mt) * 16 + (lane & 15);
++                    const uint32_t ao = (uint32_t)(r * K_STEP + swz<CPR>(r, lane >> 4) * 16);
++                    uint32_t af[4], t0[2], t1[2];
++                    qmm_frag::ldmatrix4(af, st_u32 + ao);
++                    mma16832_e4m3_f16<true>(t0, af, b00.x, b01.x);
++                    mma16832_e4m3_f16<true>(t1, af, b00.y, b01.y);
++                    qmm_frag::ldmatrix4(af, st_u32 + (ao ^ 32u));
++                    mma16832_e4m3_f16<false>(t0, af, b10.x, b11.x);
++                    mma16832_e4m3_f16<false>(t1, af, b10.y, b11.y);
++                    flush_f16x2(acc[mt][2 * nt], t0);
++                    flush_f16x2(acc[mt][2 * nt + 1], t1);
++                }
+             }
++        } else {
+ #pragma unroll
+-            for (int nt = 0; nt < NT; ++nt) {
+-                if (L::TPW > 2 && 2 * kq < L::TPW && nt == 1 && s + 1 < S) {
++            for (int kq = 0; kq < fp8::KQ; ++kq) {
++                if (L::TPW == 2 && kq == 1 && s + 1 < S) {
+                     uint2 n0, n1;
+-                    e4m3_pair<K2, LANES>(Wn, ti_base + 2 * kq, fl[L::TPW >= 4 ? kq : 0], lane, n0, n1);
+-                    Dn[2 * kq * 32] = n0;
+-                    Dn[(2 * kq + 1) * 32] = n1;
++                    e4m3_pair<K2, LANES>(Wn, ti_base, fl[0], lane, n0, n1);
++                    Dn[0] = n0;
++                    Dn[32] = n1;
+                 }
+-                const uint2 b0 = D[((2 * kq) * 8 + nt) * 32];
+-                const uint2 b1 = D[((2 * kq + 1) * 8 + nt) * 32];
++                uint32_t af[MT][4];
+ #pragma unroll
+                 for (int mt = 0; mt < MT; ++mt) {
+-                    mma16832_e4m3(acc[mt][2 * nt], af[mt], b0.x, b1.x);
+-                    mma16832_e4m3(acc[mt][2 * nt + 1], af[mt], b0.y, b1.y);
++                    const int r = (wm * MT + mt) * 16 + (lane & 15);
++                    qmm_frag::ldmatrix4(af[mt], st_u32 + (uint32_t)(r * K_STEP + swz<CPR>(r, 2 * kq + (lane >> 4)) * 16));
++                }
++#pragma unroll
++                for (int nt = 0; nt < NT; ++nt) {
++                    if (L::TPW > 2 && 2 * kq < L::TPW && nt == 1 && s + 1 < S) {
++                        uint2 n0, n1;
++                        e4m3_pair<K2, LANES>(Wn, ti_base + 2 * kq, fl[L::TPW >= 4 ? kq : 0], lane, n0, n1);
++                        Dn[2 * kq * 32] = n0;
++                        Dn[(2 * kq + 1) * 32] = n1;
++                    }
++                    const uint2 b0 = D[((2 * kq) * 8 + nt) * 32];
++                    const uint2 b1 = D[((2 * kq + 1) * 8 + nt) * 32];
++#pragma unroll
++                    for (int mt = 0; mt < MT; ++mt) {
++                        mma16832_e4m3(acc[mt][2 * nt], af[mt], b0.x, b1.x);
++                        mma16832_e4m3(acc[mt][2 * nt + 1], af[mt], b0.y, b1.y);
++                    }
+                 }
+             }
+         }
+@@ -545,22 +574,15 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+ }  // namespace dsv41_pfd
+ 
+ // the FP8 GEMM of width K2 (strips / stored and lanes): extern "C" twins of kernels_shapes.zig pfd.fp8Symbol
+-#define DSV41_PFD_FP8(K2_)                                                                                          \
+-    extern "C" __global__ void __launch_bounds__(dsv41_pfd::fp8::THREADS, 2)                                        \
+-        tf_dsv41_pfd_fp8_k##K2_(const dsv41_pfd::Args a, const float* __restrict__ xsc) {                           \
+-        dsv41_pfd::fp8_body<K2_, false>(a, xsc);                                                                    \
+-    }                                                                                                               \
+-    extern "C" __global__ void __launch_bounds__(dsv41_pfd::fp8::THREADS, 2)                                        \
+-        tf_dsv41_pfd_fp8_lanes_k##K2_(const dsv41_pfd::Args a, const float* __restrict__ xsc) {                     \
+-        dsv41_pfd::fp8_body<K2_, true>(a, xsc);                                                                     \
+-    }                                                                                                               \
+-    extern "C" __global__ void __launch_bounds__(dsv41_pfd::fp8::THREADS256, 1)                                     \
+-        tf_dsv41_pfd_fp8_256_k##K2_(const dsv41_pfd::Args a, const float* __restrict__ xsc) {                       \
+-        dsv41_pfd::fp8_body<K2_, false, dsv41_pfd::fp8::BM256, dsv41_pfd::fp8::WM256, dsv41_pfd::fp8::WN256,        \
+-                            dsv41_pfd::fp8::NST256>(a, xsc);                                                        \
+-    }                                                                                                               \
+-    extern "C" __global__ void __launch_bounds__(dsv41_pfd::fp8::THREADS256, 1)                                     \
+-        tf_dsv41_pfd_fp8_256_lanes_k##K2_(const dsv41_pfd::Args a, const float* __restrict__ xsc) {                 \
+-        dsv41_pfd::fp8_body<K2_, true, dsv41_pfd::fp8::BM256, dsv41_pfd::fp8::WM256, dsv41_pfd::fp8::WN256,         \
+-                            dsv41_pfd::fp8::NST256>(a, xsc);                                                        \
++#define DSV41_PFD_FP8_ENT(NM_, THR_, MINB_, K2_, LN_, BM_, WM_, WN_, NST_, A16_)                                    \
++    extern "C" __global__ void __launch_bounds__(THR_, MINB_) NM_(const dsv41_pfd::Args a,                          \
++                                                                  const float* __restrict__ xsc) {                  \
++        dsv41_pfd::fp8_body<K2_, LN_, BM_, WM_, WN_, NST_, A16_>(a, xsc);                                           \
+     }
++#define DSV41_PFD_FP8(K2_)                                                                                          \
++    DSV41_PFD_FP8_ENT(tf_dsv41_pfd_fp8_k##K2_, 256, 2, K2_, false, 128, 4, 2, 2, false)                             \
++    DSV41_PFD_FP8_ENT(tf_dsv41_pfd_fp8_lanes_k##K2_, 256, 2, K2_, true, 128, 4, 2, 2, false)                        \
++    DSV41_PFD_FP8_ENT(tf_dsv41_pfd_fp8_256_k##K2_, 512, 1, K2_, false, 256, 8, 2, 3, false)                         \
++    DSV41_PFD_FP8_ENT(tf_dsv41_pfd_fp8_256_lanes_k##K2_, 512, 1, K2_, true, 256, 8, 2, 3, false)                    \
++    DSV41_PFD_FP8_ENT(tf_dsv41_pfd_fp8_256_k##K2_##_acc16, 512, 1, K2_, false, 256, 8, 2, 3, true)                  \
++    DSV41_PFD_FP8_ENT(tf_dsv41_pfd_fp8_256_lanes_k##K2_##_acc16, 512, 1, K2_, true, 256, 8, 2, 3, true)
+diff --git a/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh b/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh
+index d778b3425b..3b15e654b8 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh
++++ b/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh
+@@ -106,19 +106,24 @@ struct LoaderDn128 {
+     }
+ };
+ 
+-template <int N8, int MATS, int BM, int K2, int NGR, bool DBL_B, int NG_W>
++template <bool ACC16>
++struct DnTmp { float v[8][4]; };
++template <>
++struct DnTmp<true> { uint32_t v[8][2]; };
++
++template <int N8, int MATS, int BM, int K2, int NGR, bool DBL_B, bool ACC16 = false, int NG_W>
+ __device__ __forceinline__ void kloop_stage(float (&dst)[NG_W][4], uint32_t (&ae0)[4], uint32_t stage_base,
+                                             uint32_t a_base, const uint32_t* Wd, const uint32_t* Wn, bool has_next,
+                                             const FastMap<K2>& map, int lane) {
+     constexpr int TW = 4 * K2;
+     uint32_t ae1[4] = {};
+     const DecReg<K2, true> d0{Wd + 2 * NB * TW, Wd + 3 * NB * TW, map, lane, true, ae1};
+-    mma_n8<N8, NG_W, DBL_B>(dst, ae0, stage_base + a_base, d0);
++    mma_n8<N8, NG_W, DBL_B, ACC16>(dst, ae0, stage_base + a_base, d0);
+     const DecReg<K2, false> d1{Wn, Wn + NB * TW, map, lane, has_next, ae0};
+-    mma_n8<N8, NG_W, DBL_B>(dst, ae1, stage_base + (a_base ^ 32u), d1);
++    mma_n8<N8, NG_W, DBL_B, ACC16>(dst, ae1, stage_base + (a_base ^ 32u), d1);
+ }
+ 
+-template <int N8, int MATS, int BM, int K2, int NGR, bool BLOCK_SCALE>
++template <int N8, int MATS, int BM, int K2, int NGR, bool BLOCK_SCALE, bool ACC16 = false>
+ __device__ __forceinline__ void kloop(float (&acc)[BM / 8][4], const unsigned char* smem, uint32_t smem_u32,
+                                       float* sc_sh, const float* sc_ptr, int sc_row, int nkb, int t, int S,
+                                       uint32_t a_base, uint32_t w_off, int tid, int lane, const FastMap<K2>& map,
+@@ -163,10 +168,12 @@ __device__ __forceinline__ void kloop(float (&acc)[BM / 8][4], const unsigned ch
+             const uint32_t* Wn = reinterpret_cast<const uint32_t*>(smem + stn_off + w_off);
+             const uint32_t stage_base = smem_u32 + st_off;
+             if constexpr (BLOCK_SCALE) {
+-                kloop_stage<N8, MATS, BM, K2, NGR, DBL_B>(tmp, ae0, stage_base, a_base, Wd, Wn, s + 1 < S, map, lane);
++                kloop_stage<N8, MATS, BM, K2, NGR, DBL_B, ACC16>(tmp, ae0, stage_base, a_base, Wd, Wn, s + 1 < S, map,
++                                                                 lane);
+                 if ((s & 1) != 0) fold_scales<N8, NG>(acc, tmp, sc_sh, 0, t);
+             } else {
+-                kloop_stage<N8, MATS, BM, K2, NGR, DBL_B>(acc, ae0, stage_base, a_base, Wd, Wn, s + 1 < S, map, lane);
++                kloop_stage<N8, MATS, BM, K2, NGR, DBL_B, ACC16>(acc, ae0, stage_base, a_base, Wd, Wn, s + 1 < S, map,
++                                                                 lane);
+             }
+             st_i = st_n;
+             cp_wait<NSA - 3>();
+@@ -176,7 +183,7 @@ __device__ __forceinline__ void kloop(float (&acc)[BM / 8][4], const unsigned ch
+     cp_wait<0>();
+ }
+ 
+-template <int MATS, int BM, int K2, int NGR>
++template <int MATS, int BM, int K2, int NGR, bool ACC16 = false>
+ __device__ __forceinline__ void item(const Fp8Args& a, unsigned char* smem, const int* rows_sh, float* sc_sh, int e,
+                                      int cnt, int nb, ClaimAhead<BM>& side) {
+     using C = Cfg<MATS, BM, K2, NGR>;
+@@ -240,17 +247,12 @@ __device__ __forceinline__ void item(const Fp8Args& a, unsigned char* smem, cons
+     const int sc_row = (MATS == 1 && tid < BM) ? rows_sh[tid] : -1;
+     const int nkb = K >> 7, n8 = (cnt + 7) >> 3;
+ #define X3GM_FP8_K(G)                                                                                                 \
+-    kloop<G, MATS, BM, K2, NGR, MATS == 1>(acc, smem, smem_u32, sc_sh, a.sc0, sc_row, nkb, t, S, a_base, w_off, tid, \
+-                                           lane, map, loader, side)
++    kloop<G, MATS, BM, K2, NGR, MATS == 1, ACC16>(acc, smem, smem_u32, sc_sh, a.sc0, sc_row, nkb, t, S, a_base,       \
++                                                  w_off, tid, lane, map, loader, side)
+     switch (n8 <= 8 ? n8 : (n8 + 1) & ~1) {
+-        case 1: X3GM_FP8_K(1); break;
+-        case 2: X3GM_FP8_K(2); break;
+-        case 3: X3GM_FP8_K(3); break;
+-        case 4: X3GM_FP8_K(4); break;
+-        case 5: X3GM_FP8_K(5); break;
+-        case 6: X3GM_FP8_K(6); break;
+-        case 7: X3GM_FP8_K(7); break;
+-        case 8: X3GM_FP8_K(8); break;
++        case 1: X3GM_FP8_K(1); break;  case 2: X3GM_FP8_K(2); break;  case 3: X3GM_FP8_K(3); break;
++        case 4: X3GM_FP8_K(4); break;  case 5: X3GM_FP8_K(5); break;  case 6: X3GM_FP8_K(6); break;
++        case 7: X3GM_FP8_K(7); break;  case 8: X3GM_FP8_K(8); break;
+         case 10: if constexpr (NG >= 10) X3GM_FP8_K(10); break;
+         case 12: if constexpr (NG >= 12) X3GM_FP8_K(12); break;
+         case 14: if constexpr (NG >= 14) X3GM_FP8_K(14); break;
+@@ -317,7 +319,7 @@ __device__ __forceinline__ void item(const Fp8Args& a, unsigned char* smem, cons
+ }
+ 
+ // Down-projection BM=128 (WM=2, WN=8, 512 threads): balanced G row-groups/warp-row, decoupled G_s = {A(s), W(s+1)}.
+-template <int G, int K2>
++template <int G, int K2, bool ACC16 = false>
+ __device__ __forceinline__ void kloop_dn128(float (&acc)[8][4], unsigned char* smem, uint32_t smem_u32, float* sc_sh,
+                                             const float* sc_ptr, int sc_row, int nkb, int t, int S, int wm,
+                                             uint32_t a_base, uint32_t w_off, uint32_t d_base, int tid, int lane,
+@@ -337,11 +339,12 @@ __device__ __forceinline__ void kloop_dn128(float (&acc)[8][4], unsigned char* s
+     cp_wait<3>();
+     __syncthreads();
+     if (S > 0) {
+-        float tmp[8][4];
+-#pragma unroll
+-        for (int n = 0; n < G; ++n)
++        DnTmp<ACC16> tmp;
+ #pragma unroll
+-            for (int c = 0; c < 4; ++c) tmp[n][c] = 0.f;
++        for (int n = 0; n < G; ++n) {
++            if constexpr (ACC16) { tmp.v[n][0] = 0u; tmp.v[n][1] = 0u; }
++            else { tmp.v[n][0] = 0.f; tmp.v[n][1] = 0.f; tmp.v[n][2] = 0.f; tmp.v[n][3] = 0.f; }
++        }
+         const uint32_t wr_off = (uint32_t)(wm * 2) * D_STRIDE + d_base;
+         const uint32_t* W0 = reinterpret_cast<const uint32_t*>(smem + 3u * (uint32_t)C::STAGE + w_off);
+         uint2* bbuf0 = reinterpret_cast<uint2*>(smem + (uint32_t)C::RING);
+@@ -372,15 +375,20 @@ __device__ __forceinline__ void kloop_dn128(float (&acc)[8][4], unsigned char* s
+                 const uint2 d0 = D0[0], d1 = D0[D_STRIDE];
+                 const uint32_t ae[4] = {d0.x, d0.y, d1.x, d1.y};
+                 const DecBbuf<K2> dec{Wn, Dn0, map, lane, s + 1 < S};
+-                mma_n8<G, 8, false>(tmp, ae, stage_base + a_base, dec);
++                if constexpr (ACC16) mma_n8_f16<G, 8>(tmp.v, ae, stage_base + a_base, dec);
++                else mma_n8<G, 8, false>(tmp.v, ae, stage_base + a_base, dec);
+             }
+             {
+                 const uint2 d0 = D0[2 * D_STRIDE], d1 = D0[3 * D_STRIDE];
+                 const uint32_t ae[4] = {d0.x, d0.y, d1.x, d1.y};
+                 const DecBbuf<K2> dec{Wn + NB * TW, Dn0 + D_STRIDE, map, lane, s + 1 < S};
+-                mma_n8<G, 8, false>(tmp, ae, stage_base + (a_base ^ 32u), dec);
++                if constexpr (ACC16) mma_n8_f16<G, 8>(tmp.v, ae, stage_base + (a_base ^ 32u), dec);
++                else mma_n8<G, 8, false>(tmp.v, ae, stage_base + (a_base ^ 32u), dec);
++            }
++            if ((s & 1) != 0) {
++                if constexpr (ACC16) fold_scales_f16<G, 8>(acc, tmp.v, sc_sh, row_base, t);
++                else fold_scales<G, 8>(acc, tmp.v, sc_sh, row_base, t);
+             }
+-            if ((s & 1) != 0) fold_scales<G, 8>(acc, tmp, sc_sh, row_base, t);
+             fill = cur;
+             cur = (cur + 1u) & 3u;
+         } while (++s < S);
+@@ -389,7 +397,7 @@ __device__ __forceinline__ void kloop_dn128(float (&acc)[8][4], unsigned char* s
+     __syncthreads();
+ }
+ 
+-template <int K2>
++template <int K2, bool ACC16 = false>
+ __device__ __forceinline__ void item_dn128(const Fp8Args& a, unsigned char* smem, const int* rows_sh, float* sc_sh,
+                                            int e, int cnt, int nb, ClaimAhead<128>& side) {
+     using C = CfgDn128<K2>;
+@@ -433,17 +441,12 @@ __device__ __forceinline__ void item_dn128(const Fp8Args& a, unsigned char* smem
+     const int sc_row = tid < 128 ? rows_sh[tid] : -1;
+     const int nkb = K >> 7;
+ #define X3GM_FP8_D(G)                                                                                                 \
+-    kloop_dn128<G, K2>(acc, smem, smem_u32, sc_sh, a.sc0, sc_row, nkb, t, S, wm, a_base, w_off, d_base, tid, lane,   \
+-                       map, loader, side)
++    kloop_dn128<G, K2, ACC16>(acc, smem, smem_u32, sc_sh, a.sc0, sc_row, nkb, t, S, wm, a_base, w_off, d_base, tid,   \
++                              lane, map, loader, side)
+     switch (g_per) {
+-        case 1: X3GM_FP8_D(1); break;
+-        case 2: X3GM_FP8_D(2); break;
+-        case 3: X3GM_FP8_D(3); break;
+-        case 4: X3GM_FP8_D(4); break;
+-        case 5: X3GM_FP8_D(5); break;
+-        case 6: X3GM_FP8_D(6); break;
+-        case 7: X3GM_FP8_D(7); break;
+-        default: X3GM_FP8_D(8); break;
++        case 1: X3GM_FP8_D(1); break;  case 2: X3GM_FP8_D(2); break;  case 3: X3GM_FP8_D(3); break;
++        case 4: X3GM_FP8_D(4); break;  case 5: X3GM_FP8_D(5); break;  case 6: X3GM_FP8_D(6); break;
++        case 7: X3GM_FP8_D(7); break;  default: X3GM_FP8_D(8); break;
+     }
+ #undef X3GM_FP8_D
+ 
+@@ -454,25 +457,14 @@ __device__ __forceinline__ void item_dn128(const Fp8Args& a, unsigned char* smem
+     for (int n = 0; n < 8; ++n) {
+         if (8 * n < rem) {
+             float* E = E0 + n * (8 * LDE);
+-            E[0] = acc[n][0];
+-            E[LDE] = acc[n][1];
+-            E[8] = acc[n][2];
+-            E[LDE + 8] = acc[n][3];
++            E[0] = acc[n][0]; E[LDE] = acc[n][1]; E[8] = acc[n][2]; E[LDE + 8] = acc[n][3];
+         }
+     }
+     __syncthreads();
+     const int c0 = 4 * lane;
+     const size_t col = (size_t)e * N + nb * 128 + c0;
+     float sv[4];
+-    if ((reinterpret_cast<size_t>(a.sv0) & 7u) == 0u) {
+-        const uint2 su = __ldg(reinterpret_cast<const uint2*>(a.sv0 + col));
+-        const float2 s0 = __half22float2(*reinterpret_cast<const half2*>(&su.x));
+-        const float2 s1 = __half22float2(*reinterpret_cast<const half2*>(&su.y));
+-        sv[0] = s0.x; sv[1] = s0.y; sv[2] = s1.x; sv[3] = s1.y;
+-    } else {
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) sv[j] = __half2float(a.sv0[col + j]);
+-    }
++    load_sv4(a.sv0, col, sv);
+     for (int r = warp; r < cnt; r += 16) {
+         const int row = rows_sh[r];
+         float v[4];
+@@ -486,7 +478,7 @@ __device__ __forceinline__ void item_dn128(const Fp8Args& a, unsigned char* smem
+     }
+ }
+ 
+-template <int MATS, int BM, int NGR, bool DN128>
++template <int MATS, int BM, int NGR, bool DN128, bool ACC16 = false>
+ __device__ __forceinline__ void persistent_loop(const Fp8Args& a) {
+     constexpr int AHEAD = 5;
+     extern __shared__ __align__(16) unsigned char smem[];
+@@ -522,8 +514,8 @@ __device__ __forceinline__ void persistent_loop(const Fp8Args& a) {
+             switch (a.k2e[e]) {
+ #define X3GM_FP8_CASE(K)                                                                                              \
+     case K:                                                                                                           \
+-        if constexpr (DN128) item_dn128<K>(a, smem, rows_sh[cur], sc_sh, e, cnt, nb, side);                           \
+-        else item<MATS, BM, K, NGR>(a, smem, rows_sh[cur], sc_sh, e, cnt, nb, side);                                  \
++        if constexpr (DN128) item_dn128<K, ACC16>(a, smem, rows_sh[cur], sc_sh, e, cnt, nb, side);                    \
++        else item<MATS, BM, K, NGR, ACC16>(a, smem, rows_sh[cur], sc_sh, e, cnt, nb, side);                           \
+         ran = true;                                                                                                   \
+         break;
+                 GM2_WIDTHS(X3GM_FP8_CASE)
+@@ -540,14 +532,11 @@ __device__ __forceinline__ void persistent_loop(const Fp8Args& a) {
+     }
+ }
+ 
+-template <int MATS, int BM, int NGR>
+-__device__ __forceinline__ void body(const Fp8Args& a) {
+-    persistent_loop<MATS, BM, NGR, false>(a);
+-}
++template <int MATS, int BM, int NGR, bool ACC16 = false>
++__device__ __forceinline__ void body(const Fp8Args& a) { persistent_loop<MATS, BM, NGR, false, ACC16>(a); }
+ 
+-__device__ __forceinline__ void body_dn128(const Fp8Args& a) {
+-    persistent_loop<1, 128, 8, true>(a);
+-}
++template <bool ACC16 = false>
++__device__ __forceinline__ void body_dn128(const Fp8Args& a) { persistent_loop<1, 128, 8, true, ACC16>(a); }
+ 
+ }  // namespace fp8
+ }  // namespace dsv41_x3gm
+@@ -570,26 +559,18 @@ extern "C" __global__ void __launch_bounds__(dsv41_x3gm::fp8::COMBINE_THREADS) t
+     dsv41_x3gm::fp8::combine_bf16_body<false>(y, wts, nullptr, out, D, slots);
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(dsv41_x3gm::fp8::MaxSmem<2, 64, 8>::THREADS,
+-                                             dsv41_x3gm::fp8::MaxSmem<2, 64, 8>::MINB)
+-    tf_dsv41_x3gm_fp8_gu(const dsv41_x3gm::fp8::Fp8Args a) {
+-    dsv41_x3gm::fp8::body<2, 64, 8>(a);
+-}
+-
+-extern "C" __global__ void __launch_bounds__(dsv41_x3gm::fp8::MaxSmem<1, 64, 8>::THREADS,
+-                                             dsv41_x3gm::fp8::MaxSmem<1, 64, 8>::MINB)
+-    tf_dsv41_x3gm_fp8_dn(const dsv41_x3gm::fp8::Fp8Args a) {
+-    dsv41_x3gm::fp8::body<1, 64, 8>(a);
+-}
+-
+-extern "C" __global__ void __launch_bounds__(dsv41_x3gm::fp8::MaxSmem<2, 128, 8>::THREADS,
+-                                             dsv41_x3gm::fp8::MaxSmem<2, 128, 8>::MINB)
+-    tf_dsv41_x3gm_fp8_gu_v2(const dsv41_x3gm::fp8::Fp8Args a) {
+-    dsv41_x3gm::fp8::body<2, 128, 8>(a);
+-}
+-
+-extern "C" __global__ void __launch_bounds__(dsv41_x3gm::fp8::MaxSmemDn128::THREADS,
+-                                             dsv41_x3gm::fp8::MaxSmemDn128::MINB)
+-    tf_dsv41_x3gm_fp8_dn_v2(const dsv41_x3gm::fp8::Fp8Args a) {
+-    dsv41_x3gm::fp8::body_dn128(a);
+-}
++#define DSV41_X3GM_FP8_ENT(NM_, THR_, MINB_, CALL_)                                                                   \
++    extern "C" __global__ void __launch_bounds__(THR_, MINB_) NM_(const dsv41_x3gm::fp8::Fp8Args a) { CALL_; }
++DSV41_X3GM_FP8_ENT(tf_dsv41_x3gm_fp8_gu, (dsv41_x3gm::fp8::MaxSmem<2, 64, 8>::THREADS),
++                   (dsv41_x3gm::fp8::MaxSmem<2, 64, 8>::MINB), (dsv41_x3gm::fp8::body<2, 64, 8>(a)))
++DSV41_X3GM_FP8_ENT(tf_dsv41_x3gm_fp8_dn, (dsv41_x3gm::fp8::MaxSmem<1, 64, 8>::THREADS),
++                   (dsv41_x3gm::fp8::MaxSmem<1, 64, 8>::MINB), (dsv41_x3gm::fp8::body<1, 64, 8>(a)))
++DSV41_X3GM_FP8_ENT(tf_dsv41_x3gm_fp8_gu_v2, (dsv41_x3gm::fp8::MaxSmem<2, 128, 8>::THREADS),
++                   (dsv41_x3gm::fp8::MaxSmem<2, 128, 8>::MINB), (dsv41_x3gm::fp8::body<2, 128, 8>(a)))
++DSV41_X3GM_FP8_ENT(tf_dsv41_x3gm_fp8_dn_v2, dsv41_x3gm::fp8::MaxSmemDn128::THREADS,
++                   dsv41_x3gm::fp8::MaxSmemDn128::MINB, dsv41_x3gm::fp8::body_dn128(a))
++DSV41_X3GM_FP8_ENT(tf_dsv41_x3gm_fp8_gu_v2_acc16, (dsv41_x3gm::fp8::MaxSmem<2, 128, 8>::THREADS),
++                   (dsv41_x3gm::fp8::MaxSmem<2, 128, 8>::MINB), (dsv41_x3gm::fp8::body<2, 128, 8, true>(a)))
++DSV41_X3GM_FP8_ENT(tf_dsv41_x3gm_fp8_dn_v2_acc16, dsv41_x3gm::fp8::MaxSmemDn128::THREADS,
++                   dsv41_x3gm::fp8::MaxSmemDn128::MINB, dsv41_x3gm::fp8::body_dn128<true>(a))
++#undef DSV41_X3GM_FP8_ENT
+diff --git a/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh b/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
+index 795475366b..2eb9039d1e 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
++++ b/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
+@@ -93,11 +93,39 @@ __device__ __forceinline__ void mma16832(float (&d)[4], const uint32_t (&a)[4],
+                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+ #else
+-    (void)d;
+-    (void)a;
+-    (void)b0;
+-    (void)b1;
+-    __trap();
++    (void)d; (void)a; (void)b0; (void)b1; __trap();
++#endif
++}
++
++template <bool ZERO>
++__device__ __forceinline__ void mma16832_f16(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++    if constexpr (ZERO) {
++        const uint32_t z = 0u;
++        asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
++                     "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%8};\n"
++                     : "=r"(d[0]), "=r"(d[1])
++                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(z));
++    } else {
++        asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
++                     "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
++                     : "+r"(d[0]), "+r"(d[1])
++                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++    }
++#else
++    (void)d; (void)a; (void)b0; (void)b1; __trap();
++#endif
++}
++
++__device__ __forceinline__ void flush_f16x2(float (&acc)[4], const uint32_t (&t)[2]) {
++    const float2 p0 = __half22float2(*reinterpret_cast<const half2*>(&t[0]));
++    const float2 p1 = __half22float2(*reinterpret_cast<const half2*>(&t[1]));
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++    asm volatile("add.rn.f32 %0,%0,%4; add.rn.f32 %1,%1,%5; add.rn.f32 %2,%2,%6; add.rn.f32 %3,%3,%7;\n"
++                 : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
++                 : "f"(p0.x), "f"(p0.y), "f"(p1.x), "f"(p1.y));
++#else
++    acc[0] += p0.x; acc[1] += p0.y; acc[2] += p1.x; acc[3] += p1.y;
+ #endif
+ }
+ 
+@@ -423,9 +451,18 @@ struct DecBbuf {
+ };
+ 
+ // Issue m16n8k32 over N8 row-groups with optional double-buffered ldmatrix4 and interleaved next-tile decode.
+-template <int N8, int NG_W, bool DBL_B, typename Dec>
++template <int N8, int NG_W, bool DBL_B, bool ACC16 = false, typename Dec>
+ __device__ __forceinline__ void mma_n8(float (&dst)[NG_W][4], const uint32_t (&ae)[4], uint32_t a_addr,
+                                        const Dec& dec) {
++    auto step = [&](int idx, uint32_t b0, uint32_t b1) {
++        if constexpr (ACC16) {
++            uint32_t t[2];
++            mma16832_f16<true>(t, ae, b0, b1);
++            flush_f16x2(dst[idx], t);
++        } else {
++            mma16832(dst[idx], ae, b0, b1);
++        }
++    };
+     constexpr int PAIRS = N8 / 2;
+     if constexpr (PAIRS > 0) {
+         if constexpr (DBL_B) {
+@@ -435,8 +472,8 @@ __device__ __forceinline__ void mma_n8(float (&dst)[NG_W][4], const uint32_t (&a
+             for (int np = 0; np < PAIRS; ++np) {
+                 const int cur = np & 1, nxt = cur ^ 1;
+                 if (np + 1 < PAIRS) qmm_frag::ldmatrix4(b[nxt], a_addr + (uint32_t)((np + 1) * 16 * K_STEP));
+-                mma16832(dst[2 * np], ae, b[cur][0], b[cur][1]);
+-                mma16832(dst[2 * np + 1], ae, b[cur][2], b[cur][3]);
++                step(2 * np, b[cur][0], b[cur][1]);
++                step(2 * np + 1, b[cur][2], b[cur][3]);
+                 if (np == 0) dec.d0();
+                 if (np == PAIRS / 2) dec.d1();
+             }
+@@ -445,8 +482,8 @@ __device__ __forceinline__ void mma_n8(float (&dst)[NG_W][4], const uint32_t (&a
+             for (int np = 0; np < PAIRS; ++np) {
+                 uint32_t b[4];
+                 qmm_frag::ldmatrix4(b, a_addr + (uint32_t)(np * 16 * K_STEP));
+-                mma16832(dst[2 * np], ae, b[0], b[1]);
+-                mma16832(dst[2 * np + 1], ae, b[2], b[3]);
++                step(2 * np, b[0], b[1]);
++                step(2 * np + 1, b[2], b[3]);
+                 if (np == 0) dec.d0();
+                 if (np == PAIRS / 2) dec.d1();
+             }
+@@ -455,12 +492,30 @@ __device__ __forceinline__ void mma_n8(float (&dst)[NG_W][4], const uint32_t (&a
+     if constexpr ((N8 & 1) != 0) {
+         uint32_t bt[2];
+         qmm_frag::ldmatrix2(bt, a_addr + (uint32_t)(PAIRS * 16 * K_STEP));
+-        mma16832(dst[2 * PAIRS], ae, bt[0], bt[1]);
++        step(2 * PAIRS, bt[0], bt[1]);
++    }
++    if constexpr (PAIRS == 0) { dec.d0(); dec.d1(); }
++}
++
++template <int N8, int NG_W, typename Dec>
++__device__ __forceinline__ void mma_n8_f16(uint32_t (&dst)[NG_W][2], const uint32_t (&ae)[4], uint32_t a_addr,
++                                           const Dec& dec) {
++    constexpr int PAIRS = N8 / 2;
++#pragma unroll
++    for (int np = 0; np < PAIRS; ++np) {
++        uint32_t b[4];
++        qmm_frag::ldmatrix4(b, a_addr + (uint32_t)(np * 16 * K_STEP));
++        mma16832_f16<false>(dst[2 * np], ae, b[0], b[1]);
++        mma16832_f16<false>(dst[2 * np + 1], ae, b[2], b[3]);
++        if (np == 0) dec.d0();
++        if (np == PAIRS / 2) dec.d1();
+     }
+-    if constexpr (PAIRS == 0) {
+-        dec.d0();
+-        dec.d1();
++    if constexpr ((N8 & 1) != 0) {
++        uint32_t bt[2];
++        qmm_frag::ldmatrix2(bt, a_addr + (uint32_t)(PAIRS * 16 * K_STEP));
++        mma16832_f16<false>(dst[2 * PAIRS], ae, bt[0], bt[1]);
+     }
++    if constexpr (PAIRS == 0) { dec.d0(); dec.d1(); }
+ }
+ 
+ template <int N8, int NG_W>
+@@ -470,14 +525,36 @@ __device__ __forceinline__ void fold_scales(float (&acc)[NG_W][4], float (&tmp)[
+ #pragma unroll
+     for (int n = 0; n < N8; ++n) {
+         const float2 sc = *reinterpret_cast<const float2*>(sc0 + n * 8);
+-        acc[n][0] = fmaf(tmp[n][0], sc.x, acc[n][0]);
+-        acc[n][1] = fmaf(tmp[n][1], sc.y, acc[n][1]);
+-        acc[n][2] = fmaf(tmp[n][2], sc.x, acc[n][2]);
+-        acc[n][3] = fmaf(tmp[n][3], sc.y, acc[n][3]);
+-        tmp[n][0] = 0.f;
+-        tmp[n][1] = 0.f;
+-        tmp[n][2] = 0.f;
+-        tmp[n][3] = 0.f;
++        acc[n][0] = fmaf(tmp[n][0], sc.x, acc[n][0]); acc[n][1] = fmaf(tmp[n][1], sc.y, acc[n][1]);
++        acc[n][2] = fmaf(tmp[n][2], sc.x, acc[n][2]); acc[n][3] = fmaf(tmp[n][3], sc.y, acc[n][3]);
++        tmp[n][0] = 0.f; tmp[n][1] = 0.f; tmp[n][2] = 0.f; tmp[n][3] = 0.f;
++    }
++}
++
++template <int N8, int NG_W>
++__device__ __forceinline__ void fold_scales_f16(float (&acc)[NG_W][4], uint32_t (&tmp)[NG_W][2], const float* sc_sh,
++                                                int base, int t) {
++    const float* sc0 = sc_sh + (base + 2 * t);
++#pragma unroll
++    for (int n = 0; n < N8; ++n) {
++        const float2 sc = *reinterpret_cast<const float2*>(sc0 + n * 8);
++        const float2 p0 = __half22float2(*reinterpret_cast<const half2*>(&tmp[n][0]));
++        const float2 p1 = __half22float2(*reinterpret_cast<const half2*>(&tmp[n][1]));
++        acc[n][0] = fmaf(p0.x, sc.x, acc[n][0]); acc[n][1] = fmaf(p0.y, sc.y, acc[n][1]);
++        acc[n][2] = fmaf(p1.x, sc.x, acc[n][2]); acc[n][3] = fmaf(p1.y, sc.y, acc[n][3]);
++        tmp[n][0] = 0u; tmp[n][1] = 0u;
++    }
++}
++
++__device__ __forceinline__ void load_sv4(const half* sv0, size_t col, float (&sv)[4]) {
++    if ((reinterpret_cast<size_t>(sv0) & 7u) == 0u) {
++        const uint2 su = __ldg(reinterpret_cast<const uint2*>(sv0 + col));
++        const float2 s0 = __half22float2(*reinterpret_cast<const half2*>(&su.x));
++        const float2 s1 = __half22float2(*reinterpret_cast<const half2*>(&su.y));
++        sv[0] = s0.x; sv[1] = s0.y; sv[2] = s1.x; sv[3] = s1.y;
++    } else {
++#pragma unroll
++        for (int j = 0; j < 4; ++j) sv[j] = __half2float(sv0[col + j]);
+     }
+ }
+ 
+diff --git a/zig/src/core/contract/dsv41_pending_1.zig b/zig/src/core/contract/dsv41_pending_1.zig
+index 8ba17f5c64..5c2db8f961 100644
+--- a/zig/src/core/contract/dsv41_pending_1.zig
++++ b/zig/src/core/contract/dsv41_pending_1.zig
+@@ -224,6 +224,8 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_fp8_dn", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_fp8_dn", .threads = 256, .dynamic = 36864, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_fp8_gu_v2", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_fp8_gu_v2", .threads = 512, .dynamic = 94208, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_fp8_dn_v2", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_fp8_dn_v2", .threads = 512, .dynamic = 69632, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_fp8_gu_v2_acc16", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_fp8_gu_v2_acc16", .threads = 512, .dynamic = 94208, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_fp8_dn_v2_acc16", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_fp8_dn_v2_acc16", .threads = 512, .dynamic = 69632, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm_plan _ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_", .image = "dsv41_x3gm_plan", .symbol = "_ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_", .threads = 512, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 53, .static = 38980, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm _ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li1EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .image = "dsv41_x3gm", .symbol = "_ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li1EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 24, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm _ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li2EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .image = "dsv41_x3gm", .symbol = "_ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li2EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 29, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index 7fd54ff93b..a3dca47786 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -280,11 +280,15 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_fp8_k10", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_fp8_k10", .threads = 256, .dynamic = 43008, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_fp8_lanes_k10", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_fp8_lanes_k10", .threads = 256, .dynamic = 43008, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 122, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_fp8_256_k10", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_fp8_256_k10", .threads = 512, .dynamic = 80896, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_fp8_256_k10_acc16", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_fp8_256_k10_acc16", .threads = 512, .dynamic = 80896, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_fp8_256_lanes_k10", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_fp8_256_lanes_k10", .threads = 512, .dynamic = 80896, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_fp8_256_lanes_k10_acc16", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_fp8_256_lanes_k10_acc16", .threads = 512, .dynamic = 80896, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k12 tf_dsv41_pfd_fp8_k12", .image = "dsv41_pfdense_k12", .symbol = "tf_dsv41_pfd_fp8_k12", .threads = 256, .dynamic = 45056, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k12 tf_dsv41_pfd_fp8_lanes_k12", .image = "dsv41_pfdense_k12", .symbol = "tf_dsv41_pfd_fp8_lanes_k12", .threads = 256, .dynamic = 45056, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 123, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k12 tf_dsv41_pfd_fp8_256_k12", .image = "dsv41_pfdense_k12", .symbol = "tf_dsv41_pfd_fp8_256_k12", .threads = 512, .dynamic = 83968, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_pfdense_k12 tf_dsv41_pfd_fp8_256_k12_acc16", .image = "dsv41_pfdense_k12", .symbol = "tf_dsv41_pfd_fp8_256_k12_acc16", .threads = 512, .dynamic = 83968, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k12 tf_dsv41_pfd_fp8_256_lanes_k12", .image = "dsv41_pfdense_k12", .symbol = "tf_dsv41_pfd_fp8_256_lanes_k12", .threads = 512, .dynamic = 83968, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_pfdense_k12 tf_dsv41_pfd_fp8_256_lanes_k12_acc16", .image = "dsv41_pfdense_k12", .symbol = "tf_dsv41_pfd_fp8_256_lanes_k12_acc16", .threads = 512, .dynamic = 83968, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k16 _ZN9dsv41_pfd10pfd_kernelILi16ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi3EEEEEvNS_4ArgsE", .image = "dsv41_pfdense_k16", .symbol = "_ZN9dsv41_pfd10pfd_kernelILi16ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi3EEEEEvNS_4ArgsE", .threads = 256, .dynamic = 53248, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 132, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k16 _ZN9dsv41_pfd10pfd_kernelILi16ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi4EEEEEvNS_4ArgsE", .image = "dsv41_pfdense_k16", .symbol = "_ZN9dsv41_pfd10pfd_kernelILi16ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi4EEEEEvNS_4ArgsE", .threads = 256, .dynamic = 65536, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 130, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k16 _ZN9dsv41_pfd10pfd_kernelILi16ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi3EEEEEvNS_4ArgsE", .image = "dsv41_pfdense_k16", .symbol = "_ZN9dsv41_pfd10pfd_kernelILi16ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi3EEEEEvNS_4ArgsE", .threads = 256, .dynamic = 53248, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/catalog.zig b/zig/src/families/deepseek_v41/catalog.zig
+index b7c0c41b65..8b4278636f 100644
+--- a/zig/src/families/deepseek_v41/catalog.zig
++++ b/zig/src/families/deepseek_v41/catalog.zig
+@@ -108,8 +108,8 @@ pub fn collectWithLimit(optin: u32) !void {
+     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true, .pf = false }));
+     @import("catalog_geometry.zig").attnRot(try dk.attn_rot.Rot.resolve(m[7], 262144));
+     @import("catalog_geometry.zig").attnPf(try dk.attn_pf.Set.resolve(m[7], 262144));
+-    @import("catalog_geometry.zig").pfdFp8(try dk.pfd_fp8.Set.resolve(.{ m[12], m[13], m[14], m[15] }, 262144));
+-    @import("catalog_geometry.zig").gmFp8(try dk.gm_fp8.Set.resolve(m[24], 262144, true));
++    @import("catalog_geometry.zig").pfdFp8(try dk.pfd_fp8.Set.resolve(.{ m[12], m[13], m[14], m[15] }, 262144, true));
++    @import("catalog_geometry.zig").gmFp8(try dk.gm_fp8.Set.resolve(m[24], 262144, true, true));
+     @import("catalog_geometry.zig").operators(try dk.ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], 262144));
+     const kv = try dk.kv_glue.Functions.resolve(m[27]);
+     entries[@intFromPtr(kv.norm_store.handle.?) - 1].threads = 128;
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 443cfde58b..dd48c72a0a 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -140,6 +140,9 @@ pub fn pfdFp8(f: dk.pfd_fp8.Set) void {
+         for (row) |fun| note(fun, p.fp8_threads, p.fp8Smem(k2), 1);
+         for (row2) |fun| note(fun, p.fp8_threads256, p.fp8Smem256(k2), 1);
+     }
++    if (f.gemm256_acc16) |a16| for (a16, p.fp8_k2s) |row, k2| {
++        for (row) |fun| note(fun, p.fp8_threads256, p.fp8Smem256(k2), 1);
++    };
+ }
+ pub fn gmFp8(f: dk.gm_fp8.Set) void {
+     const g = dk.gm_fp8;
+@@ -150,6 +153,8 @@ pub fn gmFp8(f: dk.gm_fp8.Set) void {
+     note(f.dn.f, g.dn_threads, g.dn_smem, 1);
+     if (f.gu_v2) |v| note(v.f, g.gu_v2_threads, g.gu_v2_smem, 1);
+     if (f.dn_v2) |v| note(v.f, g.dn_v2_threads, g.dn_v2_smem, 1);
++    if (f.gu_v2_acc16) |v| note(v.f, g.gu_v2_threads, g.gu_v2_smem, 1);
++    if (f.dn_v2_acc16) |v| note(v.f, g.dn_v2_threads, g.dn_v2_smem, 1);
+ }
+ pub fn lin2(f: dk.dense.Lin2) void {
+     for (f.lanes) |row| for (row, 0..) |fun, i| {
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index b723311ed5..c3ca6e38f5 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 116, 62, 34, 55 }, counts);
++    try t.expectEqual([4]usize{ 117, 62, 34, 55 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -173,6 +173,8 @@ test "DeepSeek strict env: every numeric refusal is named, not defaulted or clam
+     for ([_][]const u8{ "2", "true", "on" }) |raw| try check("TF_DSV41_DENSE_NON_POW2_SK", raw, false);
+     for ([_][]const u8{ "0", " 1 " }) |raw| try check("TF_DSV41_DENSE3_MINB4", raw, true);
+     for ([_][]const u8{ "2", "true", "on" }) |raw| try check("TF_DSV41_DENSE3_MINB4", raw, false);
++    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_FP8_ACC16", raw, true);
++    for ([_][]const u8{ "2", "true", "on" }) |raw| try check("TF_DSV41_FP8_ACC16", raw, false);
+     for ([_][]const u8{ "0", " 4 ", "8", "64" }) |raw| try check("TF_DSV41_DENSE_MIN_TILES", raw, true);
+     for ([_][]const u8{ "65", "-1", "auto" }) |raw| try check("TF_DSV41_DENSE_MIN_TILES", raw, false);
+     for ([_][]const u8{ "TF_DSV41_ATTN_SPLIT_ROWS", "TF_DSV41_ATTN_SPLIT_SWA_ROWS" }) |name| {
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index e9e48f9ba4..4e339130cc 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -153,10 +153,11 @@ pub const Kernels = struct {
+         if (fold & 2 != 0) k.ops.attn_rot = try attn_rot.Rot.resolve(k.mods[7], optin); // bit 1: the folded merge
+         if (try @import("sys").environment.value(bool, "TF_DSV41_DENSE3_MINB4", env("TF_DSV41_DENSE3_MINB4"), false))
+             k.dense.lanes_m8 = try dense.M8.resolve(k.mods[6]);
++        const fp8_acc16 = try pfd_fp8.acc16Knob(env("TF_DSV41_FP8_ACC16"));
+         // TF_DSV41_PF_DENSE_FP8: the e4m3 instances resolved only when set (an older image still loads)
+-        if (try pfd_fp8.knob(env(pfd_fp8.name))) k.ops.pfd_fp8 = try pfd_fp8.Set.resolve(.{ m[12], m[13], m[14], m[15] }, optin);
++        if (try pfd_fp8.knob(env(pfd_fp8.name))) k.ops.pfd_fp8 = try pfd_fp8.Set.resolve(.{ m[12], m[13], m[14], m[15] }, optin, fp8_acc16);
+         // TF_DSV41_GM_FP8[_V2]: E4M3 routed-MoE instances resolved only when set (an older image still loads)
+-        if (try gm_fp8.knob(env(gm_fp8.name))) k.gm_fp8 = try gm_fp8.Set.resolve(m[24], optin, try gm_fp8.v2Knob(env(gm_fp8.v2_name)));
++        if (try gm_fp8.knob(env(gm_fp8.name))) k.gm_fp8 = try gm_fp8.Set.resolve(m[24], optin, try gm_fp8.v2Knob(env(gm_fp8.v2_name)), fp8_acc16);
+         // TF_DSV41_ATTN_PF_CUDA: native CUDA prefill attention resolved only when set (an older image still loads)
+         if (try attn_pf.knob(env(attn_pf.name))) k.attn_pf = try attn_pf.Set.resolve(m[7], optin);
+         return k;
+diff --git a/zig/src/families/deepseek_v41/kernels_gm_fp8.zig b/zig/src/families/deepseek_v41/kernels_gm_fp8.zig
+index 1bd8f4eb10..a86fc394c1 100644
+--- a/zig/src/families/deepseek_v41/kernels_gm_fp8.zig
++++ b/zig/src/families/deepseek_v41/kernels_gm_fp8.zig
+@@ -39,6 +39,8 @@ pub const gu_symbol: [:0]const u8 = "tf_dsv41_x3gm_fp8_gu";
+ pub const dn_symbol: [:0]const u8 = "tf_dsv41_x3gm_fp8_dn";
+ pub const gu_v2_symbol: [:0]const u8 = "tf_dsv41_x3gm_fp8_gu_v2";
+ pub const dn_v2_symbol: [:0]const u8 = "tf_dsv41_x3gm_fp8_dn_v2";
++pub const gu_v2_acc16_symbol: [:0]const u8 = "tf_dsv41_x3gm_fp8_gu_v2_acc16";
++pub const dn_v2_acc16_symbol: [:0]const u8 = "tf_dsv41_x3gm_fp8_dn_v2_acc16";
+ 
+ pub const k2_mask: u32 = blk: {
+     var m: u32 = 0;
+@@ -118,9 +120,11 @@ pub const Set = struct {
+     dn: exl3.Gm,
+     gu_v2: ?exl3.Gm = null,
+     dn_v2: ?exl3.Gm = null,
++    gu_v2_acc16: ?exl3.Gm = null,
++    dn_v2_acc16: ?exl3.Gm = null,
+ 
+     /// Resolve active entrypoints from dsv41_x3gm3 (m[24]) and opt into their dynamic shared memory.
+-    pub fn resolve(x3gm3: cuda.Module, optin: u32, v2: bool) !Set {
++    pub fn resolve(x3gm3: cuda.Module, optin: u32, v2: bool, acc16: bool) !Set {
+         const rq = try x3gm3.function(rot_symbol);
+         if (!try exl3.fitShared(rq, rot_symbol, rotSmem(rot_max_k), optin)) return error.SharedMemoryTooSmall;
+         return .{
+@@ -131,6 +135,8 @@ pub const Set = struct {
+             .dn = try resolveGm(x3gm3, dn_symbol, dn_threads, dn_smem, optin),
+             .gu_v2 = if (v2) try resolveGm(x3gm3, gu_v2_symbol, gu_v2_threads, gu_v2_smem, optin) else null,
+             .dn_v2 = if (v2) try resolveGm(x3gm3, dn_v2_symbol, dn_v2_threads, dn_v2_smem, optin) else null,
++            .gu_v2_acc16 = if (v2 and acc16) try resolveGm(x3gm3, gu_v2_acc16_symbol, gu_v2_threads, gu_v2_smem, optin) else null,
++            .dn_v2_acc16 = if (v2 and acc16) try resolveGm(x3gm3, dn_v2_acc16_symbol, dn_v2_threads, dn_v2_smem, optin) else null,
+         };
+     }
+ };
+@@ -184,7 +190,7 @@ pub fn gateup(o: exl3.Ops, set: Set, args: Fp8Args, use_ticket: bool, v2: bool)
+     if (args.x0 == 0 or args.x1 == 0 or args.sc0 == 0 or args.sc1 == 0 or args.tp0 == 0 or args.tp1 == 0 or args.xd == 0 or args.xsd == 0) return error.Shape;
+     if (args.x0 % 16 != 0 or args.x1 % 16 != 0 or args.sc0 % 4 != 0 or args.sc1 % 4 != 0 or args.xd % 16 != 0 or args.xsd % 4 != 0) return error.Shape;
+     if (args.sv0 % 2 != 0 or args.sv1 % 2 != 0 or args.sd % 2 != 0) return error.Shape;
+-    const g = if (v2) (set.gu_v2 orelse return error.Unsupported) else set.gu;
++    const g = if (v2) ((set.gu_v2_acc16 orelse set.gu_v2) orelse return error.Unsupported) else set.gu;
+     try launchPersistent(o.s, o.sms, g, args, use_ticket);
+ }
+ 
+@@ -192,7 +198,7 @@ pub fn down(o: exl3.Ops, set: Set, args: Fp8Args, use_ticket: bool, v2: bool) !v
+     if (args.K < 128 or args.N < 128 or @rem(args.K, 128) != 0 or @rem(args.N, 128) != 0) return error.Shape;
+     if (args.x0 == 0 or args.sc0 == 0 or args.tp0 == 0 or args.y == 0) return error.Shape;
+     if (args.x0 % 16 != 0 or args.sc0 % 4 != 0 or args.y % 16 != 0 or args.sv0 % 2 != 0) return error.Shape;
+-    const g = if (v2) (set.dn_v2 orelse return error.Unsupported) else set.dn;
++    const g = if (v2) ((set.dn_v2_acc16 orelse set.dn_v2) orelse return error.Unsupported) else set.dn;
+     try launchPersistent(o.s, o.sms, g, args, use_ticket);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig b/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig
+index 29f7549b88..ebc83a4b3e 100644
+--- a/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig
++++ b/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig
+@@ -7,25 +7,34 @@ const Ops = @import("kernels_ops.zig").Ops;
+ const fitShared = @import("cuda").qlinear.block.experts.fitShared;
+ 
+ pub const name = "TF_DSV41_PF_DENSE_FP8";
++pub const acc16_name = "TF_DSV41_FP8_ACC16";
+ 
+ /// TF_DSV41_PF_DENSE_FP8 (unset / 0 off, 1 on, else refused): with TF_DSV41_PF_DENSE=fused, K2 10 / 12 on e4m3.
+ pub fn knob(raw: ?[]const u8) !bool {
+     return @import("sys").environment.value(bool, name, raw, false);
+ }
+ 
++/// TF_DSV41_FP8_ACC16 (unset / 0 off, 1 on, else refused): FP16-accum FP8 MMA with periodic FP32 flush (KL-gated).
++pub fn acc16Knob(raw: ?[]const u8) !bool {
++    return @import("sys").environment.value(bool, acc16_name, raw, false);
++}
++
+ pub const Set = struct {
+     rot_quant: cuda.Function,
+     rot_quant2: cuda.Function,
+     gemm: [pfd.fp8_k2s.len][2]cuda.Function, // [K2 10, 12][lanes]
+     gemm256: [pfd.fp8_k2s.len][2]cuda.Function, // [K2 10, 12][lanes], BM=256 / NST=3
++    gemm256_acc16: ?[pfd.fp8_k2s.len][2]cuda.Function = null,
+ 
+     /// pf: the pfdense images by pfd.k2s; k10's also holds rot_quant and rot_quant2.
+-    pub fn resolve(pf: [pfd.k2s.len]cuda.Module, optin: u32) !Set {
++    pub fn resolve(pf: [pfd.k2s.len]cuda.Module, optin: u32, acc16: bool) !Set {
+         var s: Set = undefined;
++        s.gemm256_acc16 = null;
+         s.rot_quant = try pf[1].function(pfd.rot_symbol);
+         if (!try fitShared(s.rot_quant, pfd.rot_symbol, pfd.rotSmem(pfd.rot_max_k), optin)) return error.SharedMemoryTooSmall;
+         s.rot_quant2 = try pf[1].function(pfd.rot2_symbol);
+         if (!try fitShared(s.rot_quant2, pfd.rot2_symbol, pfd.rot2Smem(pfd.rot_max_k), optin)) return error.SharedMemoryTooSmall;
++        var a16: [pfd.fp8_k2s.len][2]cuda.Function = undefined;
+         inline for (pfd.fp8_k2s, 0..) |k2, ki| inline for (.{ false, true }, 0..) |lanes, li| {
+             const mod = pf[comptime std.mem.indexOfScalar(u32, &pfd.k2s, k2).?];
+             const sym = comptime pfd.fp8Symbol(k2, lanes);
+@@ -36,7 +45,14 @@ pub const Set = struct {
+             const f2 = try mod.function(sym2);
+             if (!try fitShared(f2, sym2, pfd.fp8Smem256(k2), optin)) return error.SharedMemoryTooSmall;
+             s.gemm256[ki][li] = f2;
++            if (acc16) {
++                const syma = comptime pfd.fp8Symbol256Acc16(k2, lanes);
++                const fa = try mod.function(syma);
++                if (!try fitShared(fa, syma, pfd.fp8Smem256(k2), optin)) return error.SharedMemoryTooSmall;
++                a16[ki][li] = fa;
++            }
+         };
++        if (acc16) s.gemm256_acc16 = a16;
+         return s;
+     }
+ };
+@@ -50,7 +66,8 @@ fn launchGemm(o: Ops, s: Set, a: pfd.Args, xsc: u64, k2: u32, lanes: bool, sms:
+     const ki: usize = if (k2 == 10) 0 else 1;
+     const li: usize = @intFromBool(lanes);
+     if (pfd.fp8Use256(M, N, sms)) {
+-        try o.go(s.gemm256[ki][li], .{ ((M + pfd.fp8_bm256 - 1) / pfd.fp8_bm256) * (N >> 7), 1, 1 }, pfd.fp8_threads256, pfd.fp8Smem256(k2), null, &g);
++        const f256 = if (s.gemm256_acc16) |a16| a16[ki][li] else s.gemm256[ki][li];
++        try o.go(f256, .{ ((M + pfd.fp8_bm256 - 1) / pfd.fp8_bm256) * (N >> 7), 1, 1 }, pfd.fp8_threads256, pfd.fp8Smem256(k2), null, &g);
+     } else {
+         try o.go(s.gemm[ki][li], .{ ((M + pfd.fp8_bm - 1) / pfd.fp8_bm) * (N >> 7), 1, 1 }, pfd.fp8_threads, pfd.fp8Smem(k2), null, &g);
+     }
+@@ -98,6 +115,8 @@ test "pfd fp8 256 tile and L2-aware group sizing" {
+     try t.expectEqual(@as(u32, 20480), pfd.rot2Smem(5120));
+     try t.expectEqualStrings("tf_dsv41_pfd_fp8_256_k10", pfd.fp8Symbol256(10, false));
+     try t.expectEqualStrings("tf_dsv41_pfd_fp8_256_lanes_k12", pfd.fp8Symbol256(12, true));
++    try t.expectEqualStrings("tf_dsv41_pfd_fp8_256_k10_acc16", pfd.fp8Symbol256Acc16(10, false));
++    try t.expectEqualStrings("tf_dsv41_pfd_fp8_256_lanes_k12_acc16", pfd.fp8Symbol256Acc16(12, true));
+     try t.expect(!pfd.fp8Use256(300, 25600, 48));
+     try t.expect(!pfd.fp8Use256(2048, 512, 48));
+     try t.expect(pfd.fp8Use256(4096, 512, 48));
+@@ -121,4 +140,8 @@ test "TF_DSV41_PF_DENSE_FP8: unset and 0 keep fp16, 1 turns it on, other text is
+     try t.expect(try knob("1"));
+     try t.expectError(error.InvalidEnvironment, knob("on"));
+     try t.expectError(error.InvalidEnvironment, knob("2"));
++    try t.expect(!try acc16Knob(null));
++    try t.expect(!try acc16Knob("0"));
++    try t.expect(try acc16Knob("1"));
++    try t.expectError(error.InvalidEnvironment, acc16Knob("2"));
+ }
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index 6a5381459b..c00f26ca0c 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -514,6 +514,10 @@ pub const pfd = struct {
+         return std.fmt.comptimePrint("tf_dsv41_pfd_fp8_256_{s}k{d}", .{ if (lanes) "lanes_" else "", k2 });
+     }
+ 
++    pub fn fp8Symbol256Acc16(comptime k2: u32, comptime lanes: bool) [:0]const u8 {
++        return std.fmt.comptimePrint("tf_dsv41_pfd_fp8_256_{s}k{d}_acc16", .{ if (lanes) "lanes_" else "", k2 });
++    }
++
+     /// fp8::Lay<K2>::SMEM: 2 stages of x8 [128][64] and words, then 2 decoded B buffers (43,008 / 45,056 B).
+     pub fn fp8Smem(k2: u32) u32 {
+         return 2 * (128 * 64 + 4 * 8 * (4 * k2) * 4) + 2 * (4 * 8 * 32 * 8);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index f6bb400727..1d5da32fe7 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -20,6 +20,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PF_DENSE_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GM_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GM_FP8_V2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_FP8_ACC16", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 uses FP16-accum FP8 MMA with periodic FP32 flush; default 0)" },
+     .{ .name = "TF_DSV41_ATTN_SWA_DIRECT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ATTN_PF_CUDA", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MHC_PF_FUSED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

@@ -1,0 +1,38 @@
+From fabacd3f2a5340971808d2a9778e0a69a96da1a9 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:25:24 +0700
+Subject: [PATCH 101/106] cuda(exl3_block): schedule x3ld experts in reverse ID
+ order (LPT shared-first)
+
+Grouping kernels emit active experts in ascending ID order, placing the shared expert (e = E, highest bit width K2 = 12, PD = 1, hit by all R rows) last at u = cnt - 1. On mixed-precision checkpoints where routed experts average 2.1-2.4 bpw while the shared expert is 6.0 bpw (2.5-4.0x larger per CTA), launching u = cnt - 1 last leaves a tail-wave straggler on wide GPUs (72 gate/up or 40 down CTAs draining while 116-148 of 188 SMs sit idle) and queues it behind routed CTAs at R = 1.
+
+Keep the CTA-uniform uz >= cnt early exit ahead of uids/members __ldcg loads so unused tail CTAs remain at the end of blockIdx.z, and map active CTAs via u = cnt - 1 - uz. Every (u, mat, split, mtile, nt0) writes strictly disjoint Z outputs with zero atomics, so results are bit-exact across all SM counts with no new symbols or SMEM change.
+---
+ zig/kernels/cuda/exl3_block/x3ld.cu | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/x3ld.cu b/zig/kernels/cuda/exl3_block/x3ld.cu
+index f7518285e8..a7c9bd8be0 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld.cu
+@@ -193,16 +193,17 @@ __device__ __forceinline__ void ld_body(
+     const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
+     float* __restrict__ Z, int K, int N, int P, int SK, int maxm, int slots) {
+     static_assert(PD >= 1 && PD <= 4, "PD 1-4");
+-    const int u = blockIdx.z;
++    const int uz = (int)blockIdx.z;
+     const int MT = (maxm + 15) / 16;
+     const int mtile = blockIdx.y % MT;
+     const int split = (blockIdx.y / MT) % SK;
+     const int mat = blockIdx.y / MT / SK;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+ 
+-    // check ucount first so tail exiting CTAs skip L1-bypassing uids / members loads (CTA-uniform)
++    // check ucount first to skip tail __ldcg loads; iterate active experts in reverse ID order (LPT, shared first)
+     const int cnt = __ldcg(ucount);
+-    if (u >= cnt) return;
++    if (uz >= cnt) return;
++    const int u = cnt - 1 - uz;
+     const int e = __ldcg(uids + u);
+     const int m = mtile * 16 + threadIdx.x;
+     const int code = threadIdx.x < 16 && m < maxm ? __ldcg(members + u * maxm + m) : -1;

@@ -1,0 +1,377 @@
+From ecf001c59b18d0cdf59b5b3d4fa37f67d6d32f7b Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:33:06 +0700
+Subject: [PATCH 095/106] cuda(roce_bulk): 4-slot 1 MiB pipeline, 16-CTA grid,
+ overlap self-copy, pin proxy
+
+---
+ zig/kernels/cuda/roce_bulk.cu           | 72 +++++++++++++++----------
+ zig/src/cuda/roce_bulk.zig              | 32 +++++------
+ zig/src/cuda/roce_bulk_bounds.zig       | 11 ++++
+ zig/src/cuda/roce_bulk_test.zig         |  5 +-
+ zig/src/fabric/tp/roce_bulk_session.zig | 11 ++--
+ 5 files changed, 83 insertions(+), 48 deletions(-)
+
+diff --git a/zig/kernels/cuda/roce_bulk.cu b/zig/kernels/cuda/roce_bulk.cu
+index 389d34da6d..6e6ee64ed0 100644
+--- a/zig/kernels/cuda/roce_bulk.cu
++++ b/zig/kernels/cuda/roce_bulk.cu
+@@ -8,9 +8,10 @@ namespace tf_roce_bulk {
+ constexpr int kMaxWorld = 8;
+ constexpr int kMaxPeers = kMaxWorld - 1;
+ constexpr int kMaxHcas = 2;
+-constexpr int kSlots = 2;
++constexpr int kSlots = 4;
++constexpr uint32_t kSlotMask = static_cast<uint32_t>(kSlots - 1);
+ constexpr int kFlagStride = 128;
+-constexpr int kClasses = 4;
++constexpr int kClasses = 5;
+ 
+ // Control words in the 4 KiB ctrl page shared with the host proxy (roce_bulk.zig).
+ constexpr int C_SEQ = 0;
+@@ -26,11 +27,12 @@ constexpr int C_META_STRIDE = 16;
+ constexpr uint32_t kModeBroadcast = 0u;
+ constexpr uint32_t kModePersonalized = 1u;
+ 
+-// Device counters (u32): [0] epoch, [1] poison, [2..9] stage[klass][slot], [10..17] consume[klass][slot].
++// Device counters (u32): [0] epoch, [1] poison, then stage[klass][slot] and consume[klass][slot] (<= 64 total).
+ constexpr int K_EPOCH = 0;
+ constexpr int K_POISON = 1;
+ constexpr int K_STAGE = 2;
+-constexpr int K_CONSUME = 10;
++constexpr int K_CONSUME = K_STAGE + kClasses * kSlots;
++static_assert(K_CONSUME + kClasses * kSlots <= 64, "Bulk counters ABI size");
+ 
+ struct BulkRegion {
+     uint8_t* recv;
+@@ -213,7 +215,7 @@ __device__ __forceinline__ void wait_send_done(const BulkRegion& reg, uint32_t s
+ 
+ __device__ __forceinline__ void publish_piece(const BulkRegion& reg, uint32_t seq, uint32_t mode,
+                                               const uint32_t peer_bytes[kMaxPeers], uint32_t piece_idx) {
+-    const uint32_t slot = seq & 1u;
++    const uint32_t slot = seq & kSlotMask;
+     const int32_t peers = reg.world - 1;
+     __syncthreads();
+     if (threadIdx.x == 0) {
+@@ -232,7 +234,7 @@ __device__ __forceinline__ void publish_piece(const BulkRegion& reg, uint32_t se
+ }
+ 
+ __device__ __forceinline__ void wait_peer_flags(const BulkRegion& reg, uint32_t seq) {
+-    const uint32_t slot = seq & 1u;
++    const uint32_t slot = seq & kSlotMask;
+     const int32_t peers = reg.world - 1;
+     const int32_t tid = threadIdx.x;
+     if (tid < peers * reg.stripes) {
+@@ -253,10 +255,10 @@ __device__ __forceinline__ void wait_peer_flags(const BulkRegion& reg, uint32_t
+ }
+ 
+ __device__ __forceinline__ void mark_consumed(const BulkRegion& reg, uint32_t seq, bool is_last) {
+-    const uint32_t slot = seq & 1u;
+-    fence_sys();
++    const uint32_t slot = seq & kSlotMask;
+     __syncthreads();
+     if (threadIdx.x == 0) {
++        fence_sys();
+         uint32_t* cnt = reg.counters + K_CONSUME + reg.klass * kSlots + slot;
+         if ((arrive_acq_rel_gpu(cnt) + 1u) % gridDim.x == 0u) {
+             fence_sys();
+@@ -268,34 +270,32 @@ __device__ __forceinline__ void mark_consumed(const BulkRegion& reg, uint32_t se
+     }
+ }
+ 
+-// Double-buffered pipelined driver: stages piece i+1 while piece i transfers over dual HCAs.
++// Pipelined driver: keeps up to kLead+1 pieces staged across the kSlots ring while overlapping self-copy.
+ template <typename Op>
+ __device__ __forceinline__ void run_pipelined(const BulkRegion& reg, int64_t num_pieces, Op op) {
+     if (num_pieces <= 0 || !region_valid(reg)) return;
+     if (ld_relaxed_gpu(reg.counters + K_POISON) != 0u) return;
+     const uint32_t base_seq = ld_relaxed_gpu(reg.counters + K_EPOCH);
+     uint32_t peer_bytes[kMaxPeers];
+-
+-    // Prologue: stage piece 0 and ring doorbell so RDMA begins immediately.
+-    const uint32_t seq0 = base_seq + 1u;
+-    wait_send_done(reg, seq0);
+-    if (ld_relaxed_gpu(reg.counters + K_POISON) != 0u) return;
+-    op.stage(0, seq0 & 1u, peer_bytes);
+-    publish_piece(reg, seq0, Op::kMode, peer_bytes, 0u);
+-
+-    for (int64_t pi = 0; pi < num_pieces; ++pi) {
+-        if (pi + 1 < num_pieces) {
+-            const uint32_t seq_next = base_seq + static_cast<uint32_t>(pi) + 2u;
+-            wait_send_done(reg, seq_next);
++    constexpr int64_t kLead = kSlots - 2;
++#pragma unroll 1
++    for (int64_t pi = -kLead; pi < num_pieces; ++pi) {
++        const int64_t ps = pi + kLead;
++        if (ps < num_pieces) {
++            const uint32_t seq_s = base_seq + static_cast<uint32_t>(ps) + 1u;
++            wait_send_done(reg, seq_s);
+             if (ld_relaxed_gpu(reg.counters + K_POISON) != 0u) return;
+-            op.stage(pi + 1, seq_next & 1u, peer_bytes);
+-            publish_piece(reg, seq_next, Op::kMode, peer_bytes, static_cast<uint32_t>(pi + 1));
++            op.stage(ps, seq_s & kSlotMask, peer_bytes);
++            publish_piece(reg, seq_s, Op::kMode, peer_bytes, static_cast<uint32_t>(ps));
++        }
++        if (pi >= 0) {
++            op.overlap(pi);
++            const uint32_t seq_cur = base_seq + static_cast<uint32_t>(pi) + 1u;
++            wait_peer_flags(reg, seq_cur);
++            if (ld_relaxed_gpu(reg.counters + K_POISON) != 0u) return;
++            op.consume(pi, seq_cur & kSlotMask);
++            mark_consumed(reg, seq_cur, pi + 1 == num_pieces);
+         }
+-        const uint32_t seq_cur = base_seq + static_cast<uint32_t>(pi) + 1u;
+-        wait_peer_flags(reg, seq_cur);
+-        if (ld_relaxed_gpu(reg.counters + K_POISON) != 0u) return;
+-        op.consume(pi, seq_cur & 1u);
+-        mark_consumed(reg, seq_cur, pi + 1 == num_pieces);
+     }
+ }
+ 
+@@ -317,11 +317,19 @@ struct AllGatherOp {
+         for (int32_t p = 0; p < peers; ++p) peer_bytes[p] = static_cast<uint32_t>(len);
+     }
+ 
++    __device__ __forceinline__ void overlap(int64_t pi) const {
++        uint8_t* self_dst = out + static_cast<int64_t>(reg.rank) * shard_bytes;
++        if (self_dst == in) return;
++        const int64_t off = pi * reg.slot_bytes;
++        const int64_t rem = shard_bytes - off;
++        const int64_t len = rem < reg.slot_bytes ? rem : reg.slot_bytes;
++        copy_u8<false>(self_dst + off, in + off, len, at, stride);
++    }
++
+     __device__ __forceinline__ void consume(int64_t pi, uint32_t slot) const {
+         const int64_t off = pi * reg.slot_bytes;
+         const int64_t rem = shard_bytes - off;
+         const int64_t len = rem < reg.slot_bytes ? rem : reg.slot_bytes;
+-        copy_u8<false>(out + static_cast<int64_t>(reg.rank) * shard_bytes + off, in + off, len, at, stride);
+         const int32_t peers = reg.world - 1;
+         for (int32_t p = 0; p < peers; ++p) {
+             const int32_t r = sender_of(reg.rank, p);
+@@ -364,6 +372,8 @@ struct ReduceScatterF32Op {
+         }
+     }
+ 
++    __device__ __forceinline__ void overlap(int64_t) const {}
++
+     __device__ __forceinline__ void consume(int64_t pi, uint32_t slot) const {
+         const int64_t e0 = pi * piece_elems;
+         const int64_t ne = elems_for(reg.rank, e0);
+@@ -420,6 +430,8 @@ struct AllToAllU8Op {
+         }
+     }
+ 
++    __device__ __forceinline__ void overlap(int64_t) const {}
++
+     __device__ __forceinline__ void consume(int64_t pi, uint32_t slot) const {
+         const int64_t off = pi * reg.slot_bytes;
+         const int64_t my_total = share_count(rows, reg.world, reg.rank) * row_bytes;
+@@ -485,6 +497,8 @@ struct MoeCombineRsOp {
+         }
+     }
+ 
++    __device__ __forceinline__ void overlap(int64_t) const {}
++
+     __device__ __forceinline__ void consume(int64_t pi, uint32_t slot) const {
+         const int64_t e0 = pi * piece_elems;
+         const int64_t ne = elems_for(reg.rank, e0);
+diff --git a/zig/src/cuda/roce_bulk.zig b/zig/src/cuda/roce_bulk.zig
+index aba1f231b9..c8492829a0 100644
+--- a/zig/src/cuda/roce_bulk.zig
++++ b/zig/src/cuda/roce_bulk.zig
+@@ -1,4 +1,4 @@
+-//! Bulk double-buffered pipelined RoCE collectives with balanced dual-HCA striping and direct switch mode.
++//! Bulk 4-slot pipelined RoCE collectives with balanced dual-HCA striping and direct switch mode.
+ const std = @import("std");
+ const platform = @import("sys");
+ const abi = @import("abi.zig");
+@@ -19,18 +19,18 @@ const rank_scatter = @import("rank_scatter.zig");
+ pub const max_world = layout_base.max_world;
+ pub const max_peers = max_world - 1;
+ pub const max_hcas = verbs.max_hcas;
+-pub const slots = layout_base.slots;
++pub const slots = 4;
+ pub const flag_stride = layout_base.flag_stride;
+ pub const ctrl_bytes: usize = 4096;
+-pub const default_slot_bytes: usize = 512 << 10;
+-pub const max_slot_bytes: usize = 1 << 20;
++pub const default_slot_bytes: usize = 1 << 20;
++pub const max_slot_bytes: usize = 2 << 20;
+ pub const peerIndex = layout_base.peerIndex;
+ pub const senderOf = layout_base.senderOf;
+ 
+ const send_depth: u32 = 256;
+ const port_num: u8 = 1;
+ const threads: u32 = 512;
+-const max_blocks: u32 = 8;
++const max_blocks: u32 = 16;
+ const idle_spins: u64 = 20_000_000;
+ const spin_limit: u32 = 200_000_000;
+ const probe_naps: u32 = 250_000;
+@@ -47,14 +47,14 @@ pub const c_abort = 6;
+ pub const c_proxy_err = 7;
+ pub const c_slot_meta = 16;
+ pub const c_meta_stride = 16;
+-pub const c_probe = 64;
++pub const c_probe = 128;
+ pub const mode_broadcast: u32 = 0;
+ pub const mode_personalized: u32 = 1;
+ 
+ pub const Error = @import("roce_bulk_bounds.zig").Error;
+ pub const Stripe = struct { offset: u32 = 0, len: u32 = 0 };
+ pub const HcaSpec = struct { name: [64]u8 = @splat(0), name_len: usize = 0, gid: ?c_int = null };
+-pub const Options = struct { slot_bytes: usize = default_slot_bytes, hcas: []const HcaSpec = &.{}, traffic_class: u8 = 0 };
++pub const Options = struct { slot_bytes: usize = default_slot_bytes, hcas: []const HcaSpec = &.{}, traffic_class: u8 = 0, cpu: ?u32 = null };
+ pub const CollectiveKind = enum { all_gather, reduce_scatter, all_to_all, moe_combine_rs };
+ pub const HcaBalance = struct { bytes: [max_hcas]u64 = .{ 0, 0 }, direct_bytes: u64 = 0, relay_bytes: u64 = 0, pieces: usize = 0 };
+ 
+@@ -67,7 +67,7 @@ pub const MoeCombineParams = extern struct { dout: abi.DevicePtr, wts: abi.Devic
+ comptime {
+     std.debug.assert(@sizeOf(BulkRegion) == 72 and @offsetOf(BulkRegion, "slot_bytes") == 40);
+     std.debug.assert(@sizeOf(MoeCombineParams) == 96 and @offsetOf(MoeCombineParams, "topk") == 88);
+-    std.debug.assert(c_probe + max_peers * max_hcas <= ctrl_bytes / 4);
++    std.debug.assert(c_slot_meta + slots * c_meta_stride <= c_probe and c_probe + max_peers * max_hcas <= ctrl_bytes / 4);
+ }
+ 
+ /// Pinned host memory layout shared between the GPU kernels and dual-HCA proxy (4 KiB aligned sections).
+@@ -213,11 +213,12 @@ pub const BulkChannel = struct {
+     peer_addr: [max_peers]u64 = @splat(0),
+     peer_rkey: [max_peers][max_hcas]u32 = @splat(@splat(0)),
+     traffic_class: u8 = 0,
++    cpu: ?u32 = null,
+     plan: roce_pairs.Plan = .{},
+     last_posted: u32 = 0,
+     done_seq: u32 = 0,
+     last_acked: u32 = 0,
+-    pending_rem: [4]u32 = @splat(0),
++    pending_rem: [2 * slots]u32 = @splat(0),
+     running: std.atomic.Value(bool) = .init(false),
+     failed: std.atomic.Value(bool) = .init(false),
+     thread: ?std.Thread = null,
+@@ -240,7 +241,7 @@ pub const BulkChannel = struct {
+     pub fn initOver(gpa: std.mem.Allocator, io: ?std.Io, d: *const Driver, ex: anytype, opts: Options) !?*BulkChannel {
+         if (ex.world < 2 or ex.world > max_world) return error.PeerRefused;
+         const ch = try gpa.create(BulkChannel);
+-        ch.* = .{ .gpa = gpa, .d = d, .lib = undefined, .api = undefined, .rank = @intCast(ex.rank), .world = @intCast(ex.world), .layout = .of(opts.slot_bytes, ex.world), .region = undefined, .region_dev = 0, .counters = undefined, .module = undefined, .f_all_gather = undefined, .f_reduce_scatter = undefined, .f_all_to_all = undefined, .f_moe_combine_rs = undefined, .traffic_class = opts.traffic_class };
++        ch.* = .{ .gpa = gpa, .d = d, .lib = undefined, .api = undefined, .rank = @intCast(ex.rank), .world = @intCast(ex.world), .layout = .of(opts.slot_bytes, ex.world), .region = undefined, .region_dev = 0, .counters = undefined, .module = undefined, .f_all_gather = undefined, .f_reduce_scatter = undefined, .f_all_to_all = undefined, .f_moe_combine_rs = undefined, .traffic_class = opts.traffic_class, .cpu = opts.cpu };
+         var set_up = false;
+         var keep = false;
+         defer if (!keep) {
+@@ -426,9 +427,9 @@ pub const BulkChannel = struct {
+         for (wc[0..@intCast(n)]) |w| {
+             if (w.status != 0) return error.ProxyFailed;
+             x.outstanding -= 1;
+-            if ((w.wr_id & ack_wr_bit) == 0) ch.pending_rem[@as(u32, @truncate(w.wr_id >> 8)) & 3] -|= 1;
++            if ((w.wr_id & ack_wr_bit) == 0) ch.pending_rem[@as(u32, @truncate(w.wr_id >> 8)) & (2 * slots - 1)] -|= 1;
+         }
+-        while (ch.done_seq != ch.last_posted and ch.pending_rem[(ch.done_seq +% 1) & 3] == 0) {
++        while (ch.done_seq != ch.last_posted and ch.pending_rem[(ch.done_seq +% 1) & (2 * slots - 1)] == 0) {
+             ch.done_seq +%= 1;
+             @atomicStore(u32, &ch.ctrl()[c_send_done], ch.done_seq, .release);
+         }
+@@ -446,12 +447,12 @@ pub const BulkChannel = struct {
+         return true;
+     }
+     fn postPiece(ch: *BulkChannel, seq: u32) !void {
+-        const slot: usize = seq & 1;
++        const slot: usize = seq & (slots - 1);
+         const meta = ch.ctrl() + c_slot_meta + slot * c_meta_stride;
+         const mode = @atomicLoad(u32, &meta[0], .acquire);
+         const piece_idx = @atomicLoad(u32, &meta[10], .acquire);
+         const base = @intFromPtr(ch.region.bytes.ptr);
+-        ch.pending_rem[seq & 3] = (@as(u32, ch.world) - 1) * ch.plan.stripes;
++        ch.pending_rem[seq & (2 * slots - 1)] = (@as(u32, ch.world) - 1) * ch.plan.stripes;
+         var seq_copy: u32 = seq;
+         for (0..ch.world - 1) |step| {
+             const dst = cyclicPeer(ch.rank, ch.world, step);
+@@ -481,11 +482,12 @@ pub const BulkChannel = struct {
+         ch.last_posted = seq;
+     }
+     fn proxy(ch: *BulkChannel) void {
++        if (ch.cpu) |cpu| @import("roce_bulk_bounds.zig").pinCpu(cpu);
+         const c = ch.ctrl();
+         var idle: u64 = 0;
+         while (ch.running.load(.monotonic)) {
+             if (@atomicLoad(u32, &c[c_abort], .monotonic) != 0) return;
+-            for (0..ch.n_hca) |h| ch.drain(h) catch return ch.failProxy();
++            for (0..ch.n_hca) |h| if (ch.hcas[h].outstanding > 0) ch.drain(h) catch return ch.failProxy();
+             const consumed = @atomicLoad(u32, &c[c_consumed], .acquire);
+             if (consumed != ch.last_acked) {
+                 ch.postAcks(consumed) catch return ch.failProxy();
+diff --git a/zig/src/cuda/roce_bulk_bounds.zig b/zig/src/cuda/roce_bulk_bounds.zig
+index 309b67728c..b91c73aaec 100644
+--- a/zig/src/cuda/roce_bulk_bounds.zig
++++ b/zig/src/cuda/roce_bulk_bounds.zig
+@@ -1,4 +1,5 @@
+ //! Bounds checks and error set for bulk dual-HCA RoCE collectives and fused MoE combine params.
++const builtin = @import("builtin");
+ const std = @import("std");
+ const bulk = @import("roce_bulk.zig");
+ 
+@@ -28,3 +29,13 @@ pub fn checkCombine(p: bulk.MoeCombineParams) bulk.Error!void {
+     const end = std.math.add(i64, p.col0, p.cols) catch return error.InvalidShape;
+     if (end > p.dout_stride or p.cols > p.out_stride or (p.shout != 0 and end > p.shout_stride)) return error.InvalidShape;
+ }
++
++/// Best-effort pins the current bulk proxy thread to `cpu` on Linux (no-op off Linux or past cpu_set_t).
++pub fn pinCpu(cpu: u32) void {
++    if (comptime builtin.os.tag != .linux) return;
++    const linux = std.os.linux;
++    if (cpu >= @sizeOf(linux.cpu_set_t) * 8) return;
++    var set: linux.cpu_set_t = @splat(0);
++    set[cpu / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(cpu % @bitSizeOf(usize));
++    _ = linux.syscall3(.sched_setaffinity, 0, @sizeOf(linux.cpu_set_t), @intFromPtr(&set));
++}
+diff --git a/zig/src/cuda/roce_bulk_test.zig b/zig/src/cuda/roce_bulk_test.zig
+index 6f475bd1e1..863cfee0e6 100644
+--- a/zig/src/cuda/roce_bulk_test.zig
++++ b/zig/src/cuda/roce_bulk_test.zig
+@@ -298,7 +298,10 @@ test "BulkLayout, piece splitting and balanced dual-HCA 50/50 split across world
+             if (w == 4 and kind != .all_gather) try t.expectEqual(@as(u64, 3 * (64 * 4096) / 2), bal.bytes[0]);
+         };
+     }
+-    try t.expectEqual(@as(usize, 16), PiecePlan.of(8 << 20, bulk.default_slot_bytes).pieces);
++    try t.expectEqual(@as(usize, 4), bulk.slots);
++    try t.expectEqual(@as(usize, 8), PiecePlan.of(8 << 20, bulk.default_slot_bytes).pieces);
++    try t.expectEqual(@as(u32, 16), PiecePlan.of(bulk.default_slot_bytes, bulk.default_slot_bytes).grid);
++    try t.expectEqual(@as(i32, 4), PiecePlan.of(bulk.default_slot_bytes, bulk.default_slot_bytes).klass);
+     try t.expectEqual([2]bulk.Stripe{ .{ .offset = 0, .len = 7 }, .{ .offset = 7, .len = 6 } }, bulk.splitBalanced(13, 2, 0, 0));
+     try t.expectEqual([2]bulk.Stripe{ .{ .offset = 0, .len = 6 }, .{ .offset = 6, .len = 7 } }, bulk.splitBalanced(13, 2, 1, 0));
+ }
+diff --git a/zig/src/fabric/tp/roce_bulk_session.zig b/zig/src/fabric/tp/roce_bulk_session.zig
+index 6dca647952..d68d16744b 100644
+--- a/zig/src/fabric/tp/roce_bulk_session.zig
++++ b/zig/src/fabric/tp/roce_bulk_session.zig
+@@ -70,10 +70,15 @@ pub fn open(s: anytype, d: *const cuda.Driver, b: *Bootstrap, specs: []const rv.
+     var hcas: [cuda.roce_bulk.max_hcas]cuda.roce_bulk.HcaSpec = undefined;
+     const chosen = selectHcas(cfg, specs, hasRoceEnv(), &hcas);
+     const ex: BootstrapExchange = .{ .b = b, .rank = cfg.rank, .world = cfg.world };
++    const bulk_cpu: ?u32 = if (comptime @import("builtin").os.tag == .linux)
++        if (cfg.roce_cpu != null) @import("planlink.zig").bestCpu(cfg.resolvedRoceCpu()) else null
++    else
++        null;
+     const bulk = (try BulkChannel.initOver(std.heap.page_allocator, null, d, ex, .{
+         .slot_bytes = cuda.roce_bulk.default_slot_bytes,
+         .hcas = chosen,
+         .traffic_class = cfg.roce_tc,
++        .cpu = bulk_cpu,
+     })) orelse {
+         if (cfg.rank == 0) log.warn("[tensorfold] tp roce bulk: unavailable; large all-gathers stay on NCCL", .{});
+         return;
+@@ -88,12 +93,12 @@ pub fn open(s: anytype, d: *const cuda.Driver, b: *Bootstrap, specs: []const rv.
+     }
+     s.roce_bulk = bulk;
+     s.route.bulk = bulk;
+-    if (cfg.rank == 0) log.info("[tensorfold] tp roce bulk: active ({d} ranks, {d} HCA(s), {d} stripe(s), {d} KiB slot; shards > {d} KiB)", .{ cfg.world, bulk.n_hca, bulk.plan.stripes, bulk.layout.slot_bytes / 1024, cfg.mailbox_max_bytes / 1024 });
++    if (cfg.rank == 0) log.info("[tensorfold] tp roce bulk: active ({d} ranks, {d} HCA(s), {d} stripe(s), {d}x{d} KiB slots; shards > {d} KiB)", .{ cfg.world, bulk.n_hca, bulk.plan.stripes, cuda.roce_bulk.slots, bulk.layout.slot_bytes / 1024, cfg.mailbox_max_bytes / 1024 });
+ }
+ 
+-/// Multi-piece double-buffered bulk all-gather probed byte-for-byte against NCCL.
++/// Multi-piece bulk all-gather probed byte-for-byte against NCCL across a full slot-ring wrap.
+ fn probe(s: anytype, d: *const cuda.Driver, bulk: *BulkChannel) !bool {
+-    const n: usize = 2 * bulk.layout.slot_bytes + 4096;
++    const n: usize = cuda.roce_bulk.slots * bulk.layout.slot_bytes + 4096;
+     const w: usize = s.cfg.world;
+     var a = try cuda.DeviceBuffer.alloc(d, (1 + 2 * w) * n);
+     defer a.free();

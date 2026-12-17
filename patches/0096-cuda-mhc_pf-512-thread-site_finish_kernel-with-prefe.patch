@@ -1,0 +1,503 @@
+From 6ed2d1078f85f215add1f049e374ceb41e6b6484 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:35:59 +0700
+Subject: [PATCH 096/106] cuda(mhc_pf): 512-thread site_finish_kernel with
+ prefetch and L2-pinned fn
+
+---
+ .../cuda/deepseek_v41/mhc_pf_fused.cuh        | 309 +++++++++++-------
+ zig/src/core/contract/dsv41_pending_2.zig     |   8 +-
+ .../deepseek_v41/catalog_geometry.zig         |   2 +-
+ .../families/deepseek_v41/kernels_mhc_pf.zig  |   9 +-
+ 4 files changed, 200 insertions(+), 128 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/mhc_pf_fused.cuh b/zig/kernels/cuda/deepseek_v41/mhc_pf_fused.cuh
+index 3726683841..8501ac9525 100644
+--- a/zig/kernels/cuda/deepseek_v41/mhc_pf_fused.cuh
++++ b/zig/kernels/cuda/deepseek_v41/mhc_pf_fused.cuh
+@@ -3,25 +3,24 @@
+ 
+ namespace fused {
+ 
+-constexpr int BM = 4;            // rows per CTA
+-constexpr int NT = 256;          // threads per CTA (8 warps)
+-constexpr int PB_X = CB + 8;     // 136 bf16 (272 B): conflict-free 16-byte loads across 4 rows
+-constexpr int PB_H = 64;         // 64 bf16 (128 B = 8 uint4): XOR-swizzled by (mix & 7)
+-constexpr int NP = BM * 25;      // 100 chains (4 rows x 25 kinds: 24 mixes + stream sq-sum)
+-constexpr int F_VEC = 2 * NMIX * (PB_H / 8);  // 384 uint4 per (stream-pair, half-block) fn load
++constexpr int BM = 4;
++constexpr int NT = 512;
++constexpr int POST_NT = 256;
++constexpr int PB_X = CB + 8;
++constexpr int XS_ELEMS = 4 * BM * PB_X;
++constexpr int NP = BM * 25;
+ 
+ struct Lay {
+-    static constexpr int CS = BM * D * 2;           // 40,960 B [row][D] bf16 (collapsed rows, on-chip)
+-    static constexpr int PSM = 3 * NB * NP * 4;     // 48,000 B [j-1][b][k*4+rl] fp32 (streams 1..3 partials)
+-    static constexpr int XS = 4 * BM * PB_X * 2;    //  4,352 B [stream][row][PB_X] bf16 (reused as MX in phase C)
+-    static constexpr int FNS = 2 * NMIX * PB_H * 2; //  6,144 B [js][mix][PB_H] bf16 (overlays GS in phase A)
+-    static constexpr int GS = BM * PB_X * 2;        //  1,088 B [row][PB_X] bf16 (summed branch input)
+-    static constexpr int MX = BM * 32 * 4;          //    512 B [row][32] fp32 (reduced mixes + rn)
+-    static constexpr int BYTES = CS + PSM + XS + FNS;
++    static constexpr int CS = BM * D * 2;
++    static constexpr int PSM = 3 * NB * NP * 4;
++    static constexpr int XS = XS_ELEMS * 2;
++    static constexpr int GS = BM * PB_X * 2;
++    static constexpr int MX = BM * 32 * 4;
++    static constexpr int BYTES = CS + PSM + 2 * XS + GS;
+ };
+-static_assert(Lay::BYTES == 99456 && Lay::BYTES <= 101376, "site_finish_kernel exceeds 99 KiB opt-in SMEM");
+-static_assert(Lay::GS <= Lay::FNS && Lay::MX <= Lay::XS, "scratch overlay sizes");
+-static_assert(Lay::CS % 16 == 0 && Lay::PSM % 16 == 0 && Lay::XS % 16 == 0 && Lay::FNS % 16 == 0, "16B align");
++static_assert(Lay::BYTES == 98752 && Lay::BYTES <= 101376, "site_finish_kernel exceeds 99 KiB opt-in SMEM");
++static_assert(Lay::MX <= Lay::XS, "scratch overlay sizes");
++static_assert(Lay::CS % 16 == 0 && Lay::PSM % 16 == 0 && Lay::XS % 16 == 0 && Lay::GS % 16 == 0, "16B align");
+ 
+ __device__ __forceinline__ uint4 ld_cs(const void* p) {
+     uint4 r;
+@@ -35,6 +34,28 @@ __device__ __forceinline__ void st_cs(void* p, const uint4 v) {
+                  :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+ }
+ 
++__device__ __forceinline__ uint64_t ld_fn_pol() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    uint64_t p;
++    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(p));
++    return p;
++#else
++    return 0ull;
++#endif
++}
++
++__device__ __forceinline__ uint4 ld_fn(const void* p, uint64_t pol) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    uint4 r;
++    asm("ld.global.nc.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
++        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p), "l"(pol));
++    return r;
++#else
++    (void)pol;
++    return __ldg(reinterpret_cast<const uint4*>(p));
++#endif
++}
++
+ __device__ __forceinline__ float ex2a(float x) {
+     float y;
+     asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+@@ -81,6 +102,15 @@ __device__ __forceinline__ void load_g_sum(const void* g, long long gr, const vo
+     for (int k = 0; k < 8; ++k) br[k] = bfr(br[k]);
+ }
+ 
++__device__ __forceinline__ uint4 sum_g2_bf16(const uint4 a, const uint4 b) {
++    float fa[8], fb[8], br[8];
++    widen8(a, fa);
++    widen8(b, fb);
++#pragma unroll
++    for (int k = 0; k < 8; ++k) br[k] = bfr(__fadd_rn(fa[k], fb[k]));
++    return pack8(br);
++}
++
+ __device__ __forceinline__ void post1_raw(const float* post, const float* comb, int r, int i,
+                                           const float (&br)[8], const float (&x)[4][8], float (&y)[8]) {
+     const float p = __ldg(post + r * 4 + i);
+@@ -94,17 +124,16 @@ __device__ __forceinline__ void post1_raw(const float* post, const float* comb,
+     }
+ }
+ 
+-__device__ __forceinline__ void cp_fns(uint16_t* fns, const void* fn, int b, int jp, int kh, int t) {
+-    const uint16_t* fp = static_cast<const uint16_t*>(fn);
+-    for (int v = t; v < F_VEC; v += NT) {
+-        const int js = v / (NMIX * (PB_H / 8));
+-        const int rem = v % (NMIX * (PB_H / 8));
+-        const int m = rem >> 3;
+-        const int q = rem & 7;
+-        const long long src = (static_cast<long long>(m) * 4 + (jp + js)) * D + b * CB + kh * PB_H + q * 8;
+-        cp16(fns + (js * NMIX + m) * PB_H + (q ^ (m & 7)) * 8, fp + src);
++__device__ __forceinline__ float sq_sum_128(const uint16_t* sr) {
++    float acc = 0.0f;
++#pragma unroll 4
++    for (int u = 0; u < 16; ++u) {
++        float v[8];
++        widen8(*reinterpret_cast<const uint4*>(sr + u * 8), v);
++#pragma unroll
++        for (int i = 0; i < 8; ++i) acc = __fmaf_rn(v[i], v[i], acc);
+     }
+-    cp_commit();
++    return acc;
+ }
+ 
+ __device__ __forceinline__ void coefs_of(const float* base, const float* scale, float* opre, float* opost,
+@@ -178,75 +207,151 @@ __global__ void __launch_bounds__(fused::NT, 1) site_finish_kernel(const FusedAr
+     extern __shared__ __align__(16) unsigned char sm[];
+     uint16_t* cs = reinterpret_cast<uint16_t*>(sm);
+     float* psm = reinterpret_cast<float*>(sm + fused::Lay::CS);
+-    uint16_t* xs = reinterpret_cast<uint16_t*>(sm + fused::Lay::CS + fused::Lay::PSM);
+-    uint16_t* fns = reinterpret_cast<uint16_t*>(sm + fused::Lay::CS + fused::Lay::PSM + fused::Lay::XS);
+-    uint16_t* gs = fns;
++    uint16_t* xs0 = reinterpret_cast<uint16_t*>(sm + fused::Lay::CS + fused::Lay::PSM);
++    uint16_t* xs1 = xs0 + fused::XS_ELEMS;
++    uint16_t* gs = xs1 + fused::XS_ELEMS;
+ 
+     const int t = threadIdx.x;
+     const int r0 = static_cast<int>(blockIdx.x) * fused::BM;
+     const int R = a.R;
+     const uint64_t pol = tf_common::ld_nc_evict_pol();
++    const uint64_t pol_fn = fused::ld_fn_pol();
++    const uint16_t* fn_base = static_cast<const uint16_t*>(a.fn);
+ 
+     const int as = t >> 6;
+     const int arl = (t >> 4) & 3;
+     const int aq = t & 15;
+     const int ar = r0 + arl;
+-    const bool aok = ar < R;
++    const bool aok = (t < 256) && (ar < R);
++    const int xs_off = (as * fused::BM + arl) * fused::PB_X + aq * 8;
++    const long long x_row = static_cast<long long>(ar) * a.xs + as * D + aq * 8;
++    const long long xo_row = static_cast<long long>(ar) * 4 * D + as * D + aq * 8;
+ 
+-    const int js = t >> 7;
++    const int gt = t - 256;
++    const int grl = (gt >> 4) & 3;
++    const int gq = gt & 15;
++    const int gr = r0 + grl;
++    const bool gok = POST && (t >= 256) && (t < 320) && (gr < R);
++    const bool g_fast = POST && (a.gbf16 != 0) && (a.g1 != nullptr || a.world == 2);
++    const uint16_t* g0_row = static_cast<const uint16_t*>(a.g) + static_cast<long long>(gr) * D + gq * 8;
++    const uint16_t* g1_row = (a.g1 != nullptr)
++        ? (static_cast<const uint16_t*>(a.g1) + static_cast<long long>(gr) * D + gq * 8)
++        : (g0_row + a.gr);
++    const int gs_off = grl * fused::PB_X + gq * 8;
++
++    const int j = t >> 7;
+     const int ti = t & 127;
+     const int brl = ti & 3;
+     const int bk = ti >> 2;
+ 
++    if (t < 256) {
++        *reinterpret_cast<uint4*>(xs0 + xs_off) = aok ? fused::ld_cs(a.x + x_row) : make_uint4(0u, 0u, 0u, 0u);
++    } else if constexpr (POST) {
++        if (gok) {
++            if (g_fast) {
++                const uint4 v0 = tf_common::ld_nc_evict(reinterpret_cast<const uint4*>(g0_row), pol);
++                const uint4 v1 = tf_common::ld_nc_evict(reinterpret_cast<const uint4*>(g1_row), pol);
++                *reinterpret_cast<uint4*>(gs + gs_off) = fused::sum_g2_bf16(v0, v1);
++            } else {
++                float br[8];
++                fused::load_g_sum(a.g, a.gr, a.g1, a.world, a.gbf16 != 0, pol, gr, gq * 8, br);
++                *reinterpret_cast<uint4*>(gs + gs_off) = pack8(br);
++            }
++        }
++    }
++    __syncthreads();
++
+     float sum0 = 0.0f;
+     float ssc = 0.0f;
+ 
+ #pragma unroll 1
+     for (int b = 0; b < NB; ++b) {
+-        const int col = b * CB + aq * 8;
+-        const uint4 xv = aok
+-            ? fused::ld_cs(a.x + static_cast<long long>(ar) * a.xs + as * D + col)
+-            : make_uint4(0u, 0u, 0u, 0u);
+-        *reinterpret_cast<uint4*>(xs + (as * fused::BM + arl) * fused::PB_X + aq * 8) = xv;
+-        if constexpr (POST) {
+-            if (as == 0 && aok) {
+-                float br[8];
+-                fused::load_g_sum(a.g, a.gr, a.g1, a.world, a.gbf16 != 0, pol, ar, col, br);
+-                *reinterpret_cast<uint4*>(gs + arl * fused::PB_X + aq * 8) = pack8(br);
++        const bool has_next = (b + 1) < NB;
++        uint4 xv_nxt = make_uint4(0u, 0u, 0u, 0u);
++        uint4 g0_nxt = make_uint4(0u, 0u, 0u, 0u);
++        uint4 g1_nxt = make_uint4(0u, 0u, 0u, 0u);
++        if (has_next) {
++            if (aok) xv_nxt = fused::ld_cs(a.x + x_row + (b + 1) * CB);
++            if constexpr (POST) {
++                if (gok && g_fast) {
++                    const int nxt = (b + 1) * CB;
++                    g0_nxt = tf_common::ld_nc_evict(reinterpret_cast<const uint4*>(g0_row + nxt), pol);
++                    g1_nxt = tf_common::ld_nc_evict(reinterpret_cast<const uint4*>(g1_row + nxt), pol);
++                }
+             }
+-            __syncthreads();
+-            uint4 yv = make_uint4(0u, 0u, 0u, 0u);
+-            if (aok) {
+-                float x[4][8], br[8], y[8];
++        }
++
++        uint16_t* xs_use;
++        if constexpr (POST) {
++            if (t < 256) {
++                uint4 yv = make_uint4(0u, 0u, 0u, 0u);
++                if (aok) {
++                    float x[4][8], br[8], y[8];
+ #pragma unroll
+-                for (int ss = 0; ss < 4; ++ss)
+-                    widen8(*reinterpret_cast<const uint4*>(xs + (ss * fused::BM + arl) * fused::PB_X + aq * 8), x[ss]);
+-                widen8(*reinterpret_cast<const uint4*>(gs + arl * fused::PB_X + aq * 8), br);
+-                fused::post1_raw(a.post, a.comb, ar, as, br, x, y);
+-                yv = pack8(y);
+-                fused::st_cs(a.xout + static_cast<long long>(ar) * 4 * D + as * D + col, yv);
++                    for (int ss = 0; ss < 4; ++ss) {
++                        widen8(*reinterpret_cast<const uint4*>(xs0 + (ss * fused::BM + arl) * fused::PB_X + aq * 8),
++                               x[ss]);
++                    }
++                    widen8(*reinterpret_cast<const uint4*>(gs + arl * fused::PB_X + aq * 8), br);
++                    fused::post1_raw(a.post, a.comb, ar, as, br, x, y);
++                    yv = pack8(y);
++                    fused::st_cs(a.xout + xo_row + b * CB, yv);
++                }
++                *reinterpret_cast<uint4*>(xs1 + xs_off) = yv;
+             }
+             __syncthreads();
+-            *reinterpret_cast<uint4*>(xs + (as * fused::BM + arl) * fused::PB_X + aq * 8) = yv;
+-            fused::cp_fns(fns, a.fn, b, 0, 0, t);
+-            __syncthreads();
++            xs_use = xs1;
+         } else {
+-            fused::cp_fns(fns, a.fn, b, 0, 0, t);
+-            __syncthreads();
++            xs_use = (b & 1) == 0 ? xs0 : xs1;
+         }
+ 
+-        if (as == 0) {
++        if (bk < NMIX) {
++            const uint16_t* vr = xs_use + (j * fused::BM + brl) * fused::PB_X;
++            const uint16_t* fr = fn_base + (static_cast<long long>(bk) * 4 + j) * D + b * CB;
++            float acc = 0.0f;
++#pragma unroll 1
++            for (int kh = 0; kh < 2; ++kh) {
++                uint4 fw[8];
++#pragma unroll
++                for (int u = 0; u < 8; ++u) fw[u] = fused::ld_fn(fr + (kh * 8 + u) * 8, pol_fn);
++#pragma unroll
++                for (int u = 0; u < 8; ++u) {
++                    float v[8], w[8];
++                    widen8(*reinterpret_cast<const uint4*>(vr + (kh * 8 + u) * 8), v);
++                    widen8(fw[u], w);
++#pragma unroll
++                    for (int i = 0; i < 8; ++i) acc = __fmaf_rn(v[i], w[i], acc);
++                }
++            }
++            if (j == 0) sum0 = __fadd_rn(sum0, acc);
++            else psm[((j - 1) * NB + b) * fused::NP + ti] = acc;
++        } else if (bk == NMIX || (bk == NMIX + 1 && j == 0 && b > 0)) {
++            const uint16_t* sr = (bk == NMIX)
++                ? (xs_use + (j * fused::BM + brl) * fused::PB_X)
++                : (cs + brl * D + (b - 1) * CB);
++            const float acc = fused::sq_sum_128(sr);
++            if (bk == NMIX) {
++                if (j == 0) sum0 = __fadd_rn(sum0, acc);
++                else psm[((j - 1) * NB + b) * fused::NP + ti] = acc;
++            } else {
++                ssc = __fadd_rn(ssc, acc);
++            }
++        } else if (bk >= NMIX + 2 && bk < NMIX + 6) {
++            const int cq = j * 4 + (bk - (NMIX + 2));
++            const int col = b * CB + cq * 8;
++            const int cr = r0 + brl;
+             uint4 cp = make_uint4(0u, 0u, 0u, 0u);
+-            if (aok) {
++            if (cr < R) {
+                 if constexpr (COLL == 2 || (POST && TAP)) {
+                     float x[4][8];
+ #pragma unroll
+-                    for (int ss = 0; ss < 4; ++ss)
+-                        widen8(*reinterpret_cast<const uint4*>(xs + (ss * fused::BM + arl) * fused::PB_X + aq * 8),
++                    for (int ss = 0; ss < 4; ++ss) {
++                        widen8(*reinterpret_cast<const uint4*>(xs_use + (ss * fused::BM + brl) * fused::PB_X + cq * 8),
+                                x[ss]);
++                    }
+                     if constexpr (COLL == 2) {
+-                        const float q0 = __ldg(a.pre + ar * 4), q1 = __ldg(a.pre + ar * 4 + 1);
+-                        const float q2 = __ldg(a.pre + ar * 4 + 2), q3 = __ldg(a.pre + ar * 4 + 3);
++                        const float q0 = __ldg(a.pre + cr * 4), q1 = __ldg(a.pre + cr * 4 + 1);
++                        const float q2 = __ldg(a.pre + cr * 4 + 2), q3 = __ldg(a.pre + cr * 4 + 3);
+                         float cv[8];
+ #pragma unroll
+                         for (int k = 0; k < 8; ++k) {
+@@ -255,7 +360,7 @@ __global__ void __launch_bounds__(fused::NT, 1) site_finish_kernel(const FusedAr
+                         }
+                         cp = pack8(cv);
+                     } else {
+-                        cp = *reinterpret_cast<const uint4*>(xs + arl * fused::PB_X + aq * 8);
++                        cp = *reinterpret_cast<const uint4*>(xs_use + brl * fused::PB_X + cq * 8);
+                     }
+                     if constexpr (POST && TAP) {
+                         float tp[8];
+@@ -264,71 +369,35 @@ __global__ void __launch_bounds__(fused::NT, 1) site_finish_kernel(const FusedAr
+                             tp[k] = bfr(__fmul_rn(__fadd_rn(__fadd_rn(__fadd_rn(x[0][k], x[1][k]), x[2][k]), x[3][k]),
+                                                   0.25f));
+                         }
+-                        fused::st_cs(a.tap + static_cast<long long>(ar) * a.ts + col, pack8(tp));
++                        fused::st_cs(a.tap + static_cast<long long>(cr) * a.ts + col, pack8(tp));
+                     }
+                 } else {
+-                    cp = *reinterpret_cast<const uint4*>(xs + arl * fused::PB_X + aq * 8);
++                    cp = *reinterpret_cast<const uint4*>(xs_use + brl * fused::PB_X + cq * 8);
+                 }
+             }
+-            *reinterpret_cast<uint4*>(cs + arl * D + col) = cp;
++            *reinterpret_cast<uint4*>(cs + brl * D + col) = cp;
+         }
+-        cp_wait_all();
+-        __syncthreads();
+ 
+-#pragma unroll
+-        for (int jp = 0; jp < 4; jp += 2) {
+-            const int j = jp + js;
+-            float acc = 0.0f;
+-#pragma unroll
+-            for (int kh = 0; kh < 2; ++kh) {
+-                if (!(jp == 0 && kh == 0)) {
+-                    fused::cp_fns(fns, a.fn, b, jp, kh, t);
+-                    cp_wait_all();
+-                    __syncthreads();
+-                }
+-                if (bk < NMIX) {
+-                    const uint16_t* vr = xs + (j * fused::BM + brl) * fused::PB_X + kh * fused::PB_H;
+-                    const uint16_t* fr = fns + (js * NMIX + bk) * fused::PB_H;
+-#pragma unroll
+-                    for (int u = 0; u < 8; ++u) {
+-                        float v[8], w[8];
+-                        widen8(*reinterpret_cast<const uint4*>(vr + u * 8), v);
+-                        widen8(*reinterpret_cast<const uint4*>(fr + (u ^ (bk & 7)) * 8), w);
+-#pragma unroll
+-                        for (int i = 0; i < 8; ++i) acc = __fmaf_rn(v[i], w[i], acc);
+-                    }
+-                } else if (bk == NMIX) {
+-                    const uint16_t* vr = xs + (j * fused::BM + brl) * fused::PB_X + kh * fused::PB_H;
+-#pragma unroll
+-                    for (int u = 0; u < 8; ++u) {
+-                        float v[8];
+-                        widen8(*reinterpret_cast<const uint4*>(vr + u * 8), v);
+-#pragma unroll
+-                        for (int i = 0; i < 8; ++i) acc = __fmaf_rn(v[i], v[i], acc);
+-                    }
+-                } else if (bk == NMIX + 1 && j == 0) {
+-                    const uint16_t* cr = cs + brl * D + b * CB + kh * fused::PB_H;
+-#pragma unroll
+-                    for (int u = 0; u < 8; ++u) {
+-                        float v[8];
+-                        widen8(*reinterpret_cast<const uint4*>(cr + u * 8), v);
+-#pragma unroll
+-                        for (int i = 0; i < 8; ++i) acc = __fmaf_rn(v[i], v[i], acc);
++        if (has_next) {
++            if (t < 256) {
++                uint16_t* xs_dst = POST ? xs0 : ((b & 1) == 0 ? xs1 : xs0);
++                *reinterpret_cast<uint4*>(xs_dst + xs_off) = xv_nxt;
++            } else if constexpr (POST) {
++                if (gok) {
++                    if (g_fast) {
++                        *reinterpret_cast<uint4*>(gs + gs_off) = fused::sum_g2_bf16(g0_nxt, g1_nxt);
++                    } else {
++                        float br[8];
++                        fused::load_g_sum(a.g, a.gr, a.g1, a.world, a.gbf16 != 0, pol, gr, (b + 1) * CB + gq * 8, br);
++                        *reinterpret_cast<uint4*>(gs + gs_off) = pack8(br);
+                     }
+                 }
+-                __syncthreads();
+-            }
+-            if (bk < NMIX + 1) {
+-                if (j == 0) sum0 = __fadd_rn(sum0, acc);
+-                else psm[((j - 1) * NB + b) * fused::NP + ti] = acc;
+-            } else if (bk == NMIX + 1 && j == 0) {
+-                ssc = __fadd_rn(ssc, acc);
+             }
+         }
++        __syncthreads();
+     }
+ 
+-    __syncthreads();
+-    float* mx = reinterpret_cast<float*>(xs);
++    float* mx = reinterpret_cast<float*>(xs0);
+     if (t < fused::NP) {
+         float acc = sum0;
+ #pragma unroll 1
+@@ -338,7 +407,9 @@ __global__ void __launch_bounds__(fused::NT, 1) site_finish_kernel(const FusedAr
+         }
+         mx[(t & 3) * 32 + (t >> 2)] = acc;
+     } else if (t < fused::NP + fused::BM) {
+-        mx[(t - fused::NP) * 32 + 25] = tf_common::rms_scale(ssc, D, a.eps);
++        const int rl = t - fused::NP;
++        ssc = __fadd_rn(ssc, fused::sq_sum_128(cs + rl * D + (NB - 1) * CB));
++        mx[rl * 32 + 25] = tf_common::rms_scale(ssc, D, a.eps);
+     }
+     __syncthreads();
+ 
+@@ -368,9 +439,9 @@ __global__ void __launch_bounds__(fused::NT, 1) site_finish_kernel(const FusedAr
+     }
+ }
+ 
+-__global__ void __launch_bounds__(fused::NT) post_only_kernel(const PostArgs a) {
++__global__ void __launch_bounds__(fused::POST_NT) post_only_kernel(const PostArgs a) {
+     constexpr int W8 = D / 8;
+-    const long long idx = static_cast<long long>(blockIdx.x) * fused::NT + threadIdx.x;
++    const long long idx = static_cast<long long>(blockIdx.x) * fused::POST_NT + threadIdx.x;
+     const long long total = static_cast<long long>(a.R) * W8;
+     if (idx >= total) return;
+     const int r = static_cast<int>(idx / W8);
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index a3dca47786..f0998ae771 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -157,10 +157,10 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf11site_kernelILb0ELi1ELb1ELb0EEEvNS_4ArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf11site_kernelILb0ELi1ELb1ELb0EEEvNS_4ArgsE", .threads = 128, .dynamic = 72448, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 88, .static = 0, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf11site_kernelILb0ELi2ELb0ELb0EEEvNS_4ArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf11site_kernelILb0ELi2ELb0ELb0EEEvNS_4ArgsE", .threads = 128, .dynamic = 47872, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 150, .static = 0, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf11site_kernelILb0ELi2ELb1ELb0EEEvNS_4ArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf11site_kernelILb0ELi2ELb1ELb0EEEvNS_4ArgsE", .threads = 128, .dynamic = 72448, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 148, .static = 0, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf18site_finish_kernelILb1ELi2ELb0EEEvNS_9FusedArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf18site_finish_kernelILb1ELi2ELb0EEEvNS_9FusedArgsE", .threads = 256, .dynamic = 99456, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf18site_finish_kernelILb1ELi2ELb1EEEvNS_9FusedArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf18site_finish_kernelILb1ELi2ELb1EEEvNS_9FusedArgsE", .threads = 256, .dynamic = 99456, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf18site_finish_kernelILb0ELi1ELb0EEEvNS_9FusedArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf18site_finish_kernelILb0ELi1ELb0EEEvNS_9FusedArgsE", .threads = 256, .dynamic = 99456, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf18site_finish_kernelILb0ELi2ELb0EEEvNS_9FusedArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf18site_finish_kernelILb0ELi2ELb0EEEvNS_9FusedArgsE", .threads = 256, .dynamic = 99456, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf18site_finish_kernelILb1ELi2ELb0EEEvNS_9FusedArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf18site_finish_kernelILb1ELi2ELb0EEEvNS_9FusedArgsE", .threads = 512, .dynamic = 98752, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf18site_finish_kernelILb1ELi2ELb1EEEvNS_9FusedArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf18site_finish_kernelILb1ELi2ELb1EEEvNS_9FusedArgsE", .threads = 512, .dynamic = 98752, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf18site_finish_kernelILb0ELi1ELb0EEEvNS_9FusedArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf18site_finish_kernelILb0ELi1ELb0EEEvNS_9FusedArgsE", .threads = 512, .dynamic = 98752, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf18site_finish_kernelILb0ELi2ELb0EEEvNS_9FusedArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf18site_finish_kernelILb0ELi2ELb0EEEvNS_9FusedArgsE", .threads = 512, .dynamic = 98752, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf16post_only_kernelENS_8PostArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf16post_only_kernelENS_8PostArgsE", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg11gemv_kernelILi1ELi8ELi1EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg11gemv_kernelILi1ELi8ELi1EEEvNS_4ArgsE", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 101, .static = 2052, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg11gemv_kernelILi1ELi4ELi1EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg11gemv_kernelILi1ELi4ELi1EEEvNS_4ArgsE", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 84, .static = 2052, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index dd48c72a0a..70f04ff2e6 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -24,7 +24,7 @@ pub fn operators(f: dk.ops.Functions) void {
+     for (f.mhc_pf, 0..) |fun, i| note(fun, o.mhc_pf.NT, o.mhc_pf.smem(o.mhc_pf.instances[i].fn32), 1);
+     if (f.mhc_pf_fused) |s| {
+         for (s.site) |fun| note(fun, dk.mhc_pf_fused.NT, dk.mhc_pf_fused.smem, 1);
+-        note(s.post, dk.mhc_pf_fused.NT, 0, 1);
++        note(s.post, dk.mhc_pf_fused.POST_NT, 0, 1);
+     }
+     for (f.gemv) |row| for (row, 0..) |fun, i| note(fun, o.rg.wide[i][0] * 32, 0, 1);
+     for (f.narrow) |row| for (row, 0..) |fun, i| note(fun, o.rg.narrow[i] * 32, 0, 1);
+diff --git a/zig/src/families/deepseek_v41/kernels_mhc_pf.zig b/zig/src/families/deepseek_v41/kernels_mhc_pf.zig
+index ab38cd5fe5..38a39e3eee 100644
+--- a/zig/src/families/deepseek_v41/kernels_mhc_pf.zig
++++ b/zig/src/families/deepseek_v41/kernels_mhc_pf.zig
+@@ -7,9 +7,10 @@ const Ops = @import("kernels_ops.zig").Ops;
+ 
+ pub const D: u32 = 5120;
+ pub const BM: u32 = 4;
+-pub const NT: u32 = 256;
++pub const NT: u32 = 512;
++pub const POST_NT: u32 = 256;
+ pub const MAXW: u32 = 8;
+-pub const smem: u32 = 99456; // CS 40960 + PSM 48000 + XS 4352 + FNS 6144 (<= 101376 B on sm_120/sm_121)
++pub const smem: u32 = 98752; // CS 40960 + PSM 48000 + 2*XS 8704 + GS 1088 (<= 101376 B on sm_120/sm_121)
+ 
+ pub const Error = error{ Shape, Unsupported };
+ 
+@@ -125,12 +126,12 @@ pub fn postOnly(o: Ops, a: PostArgs) !void {
+     var args: cuda.Args = .{};
+     args.add(a);
+     const items: usize = @as(usize, @intCast(a.R)) * (D / 8);
+-    try o.go(set.post, .{ (items + NT - 1) / NT, 1, 1 }, NT, 0, null, &args);
++    try o.go(set.post, .{ (items + POST_NT - 1) / POST_NT, 1, 1 }, POST_NT, 0, null, &args);
+ }
+ 
+ test "mhc_pf_fused: ABI layout, SMEM bound, symbols and instance selection" {
+     const t = std.testing;
+-    try t.expect(smem == 99456 and smem <= 101376);
++    try t.expect(smem == 98752 and smem <= 101376);
+     try t.expectEqual(@as(usize, 0), try instance(.{ .R = 8064, .world = 2 }, 0, false));
+     try t.expectEqual(@as(usize, 1), try instance(.{ .R = 8064, .world = 2 }, 0, true));
+     try t.expectEqual(@as(usize, 2), try instance(.{ .R = 8064, .world = 1 }, 1, false));

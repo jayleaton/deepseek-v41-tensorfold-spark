@@ -317,6 +317,28 @@ MiaAI-Lab DeepSeek-V4.1-Flash-1214 2x DGX Sparks recipe (patches/0021, patches/0
       fallback, strictly bit-exact) and skipping redundant issueEngramFirst when Ahead already
       prefetched the next in-slice prefill segment (forward_prefill.zig, forward_engram.zig).
 
+  Wave 10A–10D prefill, collective, Engram, and decode engine optimizations (patches/0092..0106):
+    All fifteen patches are 100% original clean-room Apache License 2.0 work in this repository (zero
+    third-party code and zero AGPL-3.0-only code; no new third-party notices required):
+    - patches/0092..0094 (Wave 10A): x3gm_fp8_dn_v2 balanced WM=2 split, decoupled 2-stage pipeline,
+      L2-cached w2 loads, and hoisted sv0; pfdense_fp8 and rot_quant K-loop cvta removal, 32-bit
+      FastLanes unpack, BM=256 decode scheduling, packed e4m3x2.f32, and merged x3gm_rot_quant xs
+      preload; and opt-in FP16-accum FP8 MMA kernels with periodic FP32 flush (TF_DSV41_FP8_ACC16,
+      default OFF).
+    - patches/0095..0097 (Wave 10B): roce_bulk 4-slot 1 MiB pipeline, 16-CTA grid, overlapped
+      self-copy, single-thread mark_consumed fence, and proxy CPU pinning; 512-thread
+      mhc_pf::site_finish_kernel with prefetch and L2-pinned fn (98,752 B dynamic SMEM); and opt-in
+      per-row FP8 E4M3FN split mHC collectives (TF_DSV41_MHC_PF_FP8_COMM, default OFF).
+    - patches/0098..0100 (Wave 10C): interleaved 64-byte-aligned Engram RecordMap slots with
+      prefetch and shard-only FastMod hashing; lazy persistent WorkerPool, radix sort, galloping
+      pass-2 lookup, SIMD E4M3FN-to-BF16 decode, and fused dedup settle; and io_uring depth probe
+      (4096 -> 1024 -> 256) plus async bulk Gate.issue offload.
+    - patches/0101..0106 (Wave 10D): x3ld reverse-ID (shared-first LPT) scheduling, PD=2 at R=1 on
+      sms >= 128, x3ld_epi parity fixes (PD=2 forwarding, K2 > 8 clamp, ucount guard, LPT order,
+      float4/half4 I/O; TF_DSV41_X3LD_EPI remains default OFF), explicit TF_DSV41_DENSE3_MINB4
+      precedence over LIN2_CLUSTER at M <= 8 (default OFF), bounded mhc_cuda parallel tail waiters,
+      and adaptive non-fused x3ld gate/up split-K scaling at R >= 8 on sms >= 128.
+
 MMLU (bench/data/mmlu200.jsonl)
   200 questions of the MMLU test set (Hendrycks et al., https://github.com/hendrycks/test), MIT License.
 

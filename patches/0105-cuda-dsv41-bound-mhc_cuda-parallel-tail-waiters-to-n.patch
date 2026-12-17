@@ -1,0 +1,76 @@
+From d5611334ffc5369ff935472935bd91838bbb6613 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:27:44 +0700
+Subject: [PATCH 105/106] cuda(dsv41): bound mhc_cuda parallel tail waiters to
+ nitems
+
+With TAIL enabled (r1 default), boundary_kernel launches 160 CTAs (40 x 4) and all 160 CTAs fit concurrently on both 188-SM and 48-SM (4 CTAs/SM = 192) GPUs. Because mhc_tail.cuh's tail() spins every arriving CTA unconditionally, at R = 1 (defer = 1, nitems = 5) all 159 early CTAs polled a.cnt, all 160 executed a post-barrier __threadfence(), and all 160 contended on atomicAdd(a.cnt + 1, 1) and atomicAdd(a.cnt + 2, 1) for only 5 work items (140/160 wasted at R = 4).
+
+Add tail_bounded<MIX> in mhc_cuda.cu (reusing coef_item, norm_item, ld_acquire, and F2N from mhc_tail.cuh without modifying mhc_tail.cuh), matching proj_coef_kernel's waiter cap: waiters = min(total, max(nitems, 1)). The first total - waiters CTAs exit immediately after their single atomicAdd(a.cnt, 1); only the last waiters CTAs (always including n == total) spin under the bounded a.spin timeout, execute __threadfence(), claim items via a.cnt + 1, and reset a.cnt[0..2] when atomicAdd(a.cnt + 2, 1) == waiters - 1. Because every non-waiter finishes atomicAdd(a.cnt, 1) strictly before n == total in L2 coherence order and never reads a.cnt again, the reset is race-free; bounded spin plus guaranteed n == total participation keeps it deadlock-free. Bit-exact, zero new symbols, identical static SMEM.
+---
+ zig/kernels/cuda/deepseek_v41/mhc_cuda.cu | 45 ++++++++++++++++++++++-
+ 1 file changed, 44 insertions(+), 1 deletion(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu b/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu
+index 4673af8e3a..7044582a74 100644
+--- a/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu
+@@ -279,6 +279,49 @@ __device__ void finish(const Args& a, float* rowv, float4* st, int t) {
+ 
+ #include "mhc_tail.cuh"
+ 
++// Parallel tail with waiters capped to nitems (mirrors proj_coef_kernel): early CTAs exit after one atomicAdd.
++template <bool MIX>
++__device__ void tail_bounded(const Args& a, float* rowv, float4* st, int t) {
++    __shared__ int live, item;
++    __shared__ float nbuf[NB + 1];
++    const int total = static_cast<int>(gridDim.x * gridDim.y), R = a.R;
++    const int nc = MIX && !a.defer ? R : 0, nitems = nc + R * F2N;
++    const int waiters = min(total, max(nitems, 1));
++    if (t == 0) {
++        int n = atomicAdd(a.cnt, 1) + 1;
++        const bool wait = n > total - waiters;
++        if (wait && n < total && a.spin > 0) {
++            const long long t0 = clock64();
++            while ((n = ld_acquire(a.cnt)) < total && clock64() - t0 < a.spin) __nanosleep(32);
++        }
++        live = wait ? (n >= total ? 2 : 1) : 0;
++    }
++    __syncthreads();
++    const int st_live = live;
++    if (st_live == 0) return;
++    if (st_live == 2) {
++        __threadfence();
++        for (;;) {
++            if (t == 0) item = atomicAdd(a.cnt + 1, 1);
++            __syncthreads();
++            const int it = item;
++            if (it >= nitems) break;
++            if (it < nc) {
++                coef_item(a, it, st, rowv, t);
++            } else {
++                const int f = it - nc;
++                norm_item(a, f / F2N, f % F2N, nbuf, t);
++            }
++            __syncthreads();
++        }
++    }
++    if (t == 0 && atomicAdd(a.cnt + 2, 1) == waiters - 1) {
++        atomicExch(a.cnt, 0);
++        atomicExch(a.cnt + 1, 0);
++        atomicExch(a.cnt + 2, 0);
++    }
++}
++
+ // DEFER: a row's coefficient item on its own CTA, on a side stream that joins before the next boundary
+ __global__ void __launch_bounds__(NT) coef_kernel(const Args a) {
+     __shared__ __align__(16) float4 st[NE * NQ];
+@@ -415,7 +458,7 @@ __global__ void __launch_bounds__(NT, 4) boundary_kernel(const Args a) {
+     __threadfence();
+     __syncthreads();
+     if (TAIL) {
+-        tail<MIX>(a, reinterpret_cast<float*>(dyn), reinterpret_cast<float4*>(sm), t);
++        tail_bounded<MIX>(a, reinterpret_cast<float*>(dyn), reinterpret_cast<float4*>(sm), t);
+         return;
+     }
+     if (t == 0) last = atomicAdd(a.cnt, 1) == static_cast<int>(gridDim.x * gridDim.y) - 1;

@@ -1,0 +1,575 @@
+From 965af24d42a07f45f02d63e6c458ef79790c5e5f Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 10:01:54 +0700
+Subject: [PATCH 097/106] dsv41: opt-in FP8 E4M3 per-row mHC split collectives
+ (TF_DSV41_MHC_PF_FP8_COMM)
+
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/kernels/cuda/deepseek_v41/mhc_pf.cu       |   2 +
+ zig/kernels/cuda/deepseek_v41/mhc_pf_fp8.cuh  | 145 ++++++++++++++++++
+ zig/src/core/contract/dsv41_pending_2.zig     |   2 +
+ zig/src/families/deepseek_v41/block.zig       |   2 +
+ .../deepseek_v41/catalog_geometry.zig         |   2 +
+ .../deepseek_v41/env_validate_test.zig        |   4 +-
+ zig/src/families/deepseek_v41/kernels.zig     |   4 +
+ .../families/deepseek_v41/kernels_mhc_pf.zig  |  39 +++++
+ .../families/deepseek_v41/mhc_pf_opt_test.zig |  14 ++
+ zig/src/families/deepseek_v41/mhc_split.zig   |  23 ++-
+ .../families/deepseek_v41/mhc_split_glue.zig  |  37 ++++-
+ zig/src/families/deepseek_v41/serve_knobs.zig |   3 +
+ .../deepseek_v41/serve_knobs_apply.zig        |   3 +
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 16 files changed, 277 insertions(+), 6 deletions(-)
+ create mode 100644 zig/kernels/cuda/deepseek_v41/mhc_pf_fp8.cuh
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 4b8092bc41..0a43160f2d 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -512,6 +512,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_MHC_DEFER` | tool, test | other |
+ | `TF_DSV41_MHC_DEFER_AT` | tool, test | other |
+ | `TF_DSV41_MHC_DEFER_AT_ROWS` | tool, test | other |
++| `TF_DSV41_MHC_PF_FP8_COMM` | tool, test | other |
+ | `TF_DSV41_MHC_PF_FUSED` | tool, test | other |
+ | `TF_DSV41_MHC_PF_SPLIT` | tool, test | other |
+ | `TF_DSV41_MHC_PFDEC` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 07a940a9a6..30b0e23c14 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -700,6 +700,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_MHC_PFDEC` | a whole count 0..64 (default 0) |
+ | `TF_DSV41_MHC_PF_FUSED` | 0 or 1 |
+ | `TF_DSV41_MHC_PF_SPLIT` | 0 or 1 |
++| `TF_DSV41_MHC_PF_FP8_COMM` | 0 or 1 |
+ | `TF_DSV41_PREFILL` | full or replay |
+ | `TF_DSV41_PROMPT_TAIL` | verify or prefill |
+ | `TF_DSV41_MHC_DEFER_AT` | 0 or off or exchange (case-insensitive) |
+diff --git a/zig/kernels/cuda/deepseek_v41/mhc_pf.cu b/zig/kernels/cuda/deepseek_v41/mhc_pf.cu
+index e2c0c451a7..457e313797 100644
+--- a/zig/kernels/cuda/deepseek_v41/mhc_pf.cu
++++ b/zig/kernels/cuda/deepseek_v41/mhc_pf.cu
+@@ -8,6 +8,7 @@
+ // mhc_cuda.cu's decode arithmetic, operation for operation; rows never mix, no atomics, one writer an output.
+ 
+ #include <cstdint>
++#include <cuda_fp8.h>
+ #include <cuda_runtime.h>
+ #include "common/cp_async.cuh"
+ #include "common/reduce.cuh"
+@@ -292,6 +293,7 @@ inline cudaError_t dispatch(const Args& a, int mode, bool fn32, bool tap, cudaSt
+ }
+ 
+ #include "mhc_pf_fused.cuh"
++#include "mhc_pf_fp8.cuh"
+ 
+ }  // namespace dsv41_mhc_pf
+ 
+diff --git a/zig/kernels/cuda/deepseek_v41/mhc_pf_fp8.cuh b/zig/kernels/cuda/deepseek_v41/mhc_pf_fp8.cuh
+new file mode 100644
+index 0000000000..bb4f84c452
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/mhc_pf_fp8.cuh
+@@ -0,0 +1,145 @@
++// Opt-in per-row FP8 E4M3FN quant/dequant for split mHC collectives (clean-room Apache-2.0, in dsv41_mhc_pf).
++#pragma once
++
++struct Fp8RowArgs {
++    const void* src;
++    void* dst;
++    int rows, cols, row_stride, pad_rows;
++};
++static_assert(sizeof(Fp8RowArgs) == 32, "Fp8RowArgs ABI size");
++
++namespace fp8 {
++
++constexpr int NT = 256;
++constexpr int MAX_CACHE_VECS = 3;
++constexpr float E4M3_MAX = 448.0f;
++constexpr float INV_E4M3_MAX = 1.0f / E4M3_MAX;
++
++__device__ __forceinline__ uint32_t f32x2_to_e4m3(float x0, float x1) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++    unsigned short h;
++    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(h) : "f"(x0), "f"(x1));
++    return h;
++#else
++    const uint32_t b0 = __nv_cvt_float_to_fp8(x0, __NV_SATFINITE, __NV_E4M3);
++    const uint32_t b1 = __nv_cvt_float_to_fp8(x1, __NV_SATFINITE, __NV_E4M3);
++    return b0 | (b1 << 8);
++#endif
++}
++
++__device__ __forceinline__ uint2 quant8(const uint4 v, float inv) {
++    float f[8];
++    widen8(v, f);
++    const uint32_t lo = f32x2_to_e4m3(__fmul_rn(f[0], inv), __fmul_rn(f[1], inv)) |
++                        (f32x2_to_e4m3(__fmul_rn(f[2], inv), __fmul_rn(f[3], inv)) << 16);
++    const uint32_t hi = f32x2_to_e4m3(__fmul_rn(f[4], inv), __fmul_rn(f[5], inv)) |
++                        (f32x2_to_e4m3(__fmul_rn(f[6], inv), __fmul_rn(f[7], inv)) << 16);
++    return make_uint2(lo, hi);
++}
++
++__device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t two, float scale) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++    uint32_t h2;
++    float f0, f1;
++    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(static_cast<unsigned short>(two)));
++    asm("{ .reg .b16 lo, hi; mov.b32 {lo, hi}, %2; cvt.f32.f16 %0, lo; cvt.f32.f16 %1, hi; }"
++        : "=f"(f0), "=f"(f1) : "r"(h2));
++    return bfbits(__fmul_rn(f0, scale)) | (bfbits(__fmul_rn(f1, scale)) << 16);
++#else
++    const __half_raw h0 = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(two & 0xffu), __NV_E4M3);
++    const __half_raw h1 = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>((two >> 8) & 0xffu), __NV_E4M3);
++    float f0, f1;
++    asm("cvt.f32.f16 %0, %1;" : "=f"(f0) : "h"(h0.x));
++    asm("cvt.f32.f16 %0, %1;" : "=f"(f1) : "h"(h1.x));
++    return bfbits(__fmul_rn(f0, scale)) | (bfbits(__fmul_rn(f1, scale)) << 16);
++#endif
++}
++
++__device__ __forceinline__ float amax8(const uint4 v, float cur) {
++    float f[8];
++    widen8(v, f);
++#pragma unroll
++    for (int i = 0; i < 8; ++i) cur = fmaxf(cur, fabsf(f[i]));
++    return cur;
++}
++
++}  // namespace fp8
++
++__global__ void __launch_bounds__(fp8::NT) quant_row_e4m3_kernel(const Fp8RowArgs a) {
++    const int r = static_cast<int>(blockIdx.x);
++    if (r >= a.pad_rows) return;
++    const int t = threadIdx.x;
++    uint8_t* out = static_cast<uint8_t*>(a.dst) + static_cast<long long>(r) * a.row_stride;
++    if (r >= a.rows) {
++        const int n16 = a.row_stride >> 4;
++        for (int q = t; q < n16; q += fp8::NT) reinterpret_cast<uint4*>(out)[q] = make_uint4(0u, 0u, 0u, 0u);
++        return;
++    }
++    const uint4* in = reinterpret_cast<const uint4*>(
++        static_cast<const uint16_t*>(a.src) + static_cast<long long>(r) * a.cols);
++    const int n8 = a.cols >> 3;
++    const bool cached = n8 <= fp8::NT * fp8::MAX_CACHE_VECS;
++    uint4 cache[fp8::MAX_CACHE_VECS];
++    float amax = 0.0f;
++    if (cached) {
++#pragma unroll
++        for (int k = 0; k < fp8::MAX_CACHE_VECS; ++k) {
++            const int q = t + k * fp8::NT;
++            if (q < n8) {
++                cache[k] = tf_common::ld_nc(in + q);
++                amax = fp8::amax8(cache[k], amax);
++            }
++        }
++    } else {
++        for (int q = t; q < n8; q += fp8::NT) amax = fp8::amax8(tf_common::ld_nc(in + q), amax);
++    }
++    __shared__ float sm_max[fp8::NT / 32];
++    const float row_max = tf_common::block_max_tree(amax, sm_max, fp8::NT / 32);
++    float scale = 0.0f;
++    float inv = 0.0f;
++    if (isfinite(row_max) && row_max > 0.0f) {
++        const float cand = __fmul_rn(row_max, fp8::INV_E4M3_MAX);
++        const float icand = __fdiv_rn(1.0f, cand);
++        if (isfinite(icand) && cand > 0.0f) {
++            scale = cand;
++            inv = icand;
++        } else {
++            scale = 1.0f;
++            inv = 1.0f;
++        }
++    } else if (!isfinite(row_max)) {
++        scale = 1.0f;
++        inv = 1.0f;
++    }
++    uint2* out2 = reinterpret_cast<uint2*>(out);
++    if (cached) {
++#pragma unroll
++        for (int k = 0; k < fp8::MAX_CACHE_VECS; ++k) {
++            const int q = t + k * fp8::NT;
++            if (q < n8) out2[q] = fp8::quant8(cache[k], inv);
++        }
++    } else {
++        for (int q = t; q < n8; q += fp8::NT) out2[q] = fp8::quant8(tf_common::ld_nc(in + q), inv);
++    }
++    if (t == 0) {
++        *reinterpret_cast<float*>(out + a.cols) = scale;
++        for (int b = a.cols + 4; b < a.row_stride; b += 4) *reinterpret_cast<uint32_t*>(out + b) = 0u;
++    }
++}
++
++__global__ void __launch_bounds__(fp8::NT) dequant_row_e4m3_kernel(const Fp8RowArgs a) {
++    const int r = static_cast<int>(blockIdx.x);
++    if (r >= a.rows) return;
++    const uint8_t* in = static_cast<const uint8_t*>(a.src) + static_cast<long long>(r) * a.row_stride;
++    uint16_t* out = static_cast<uint16_t*>(a.dst) + static_cast<long long>(r) * a.cols;
++    const float scale = __ldg(reinterpret_cast<const float*>(in + a.cols));
++    const int n8 = a.cols >> 3;
++    for (int q = static_cast<int>(threadIdx.x); q < n8; q += fp8::NT) {
++        const uint2 p = tf_common::ld_nc2(in + q * 8);
++        const uint4 v = make_uint4(fp8::e4m3x2_to_bf16x2(p.x & 0xffffu, scale),
++                                   fp8::e4m3x2_to_bf16x2(p.x >> 16, scale),
++                                   fp8::e4m3x2_to_bf16x2(p.y & 0xffffu, scale),
++                                   fp8::e4m3x2_to_bf16x2(p.y >> 16, scale));
++        fused::st_cs(out + q * 8, v);
++    }
++}
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index f0998ae771..3c95fffa1a 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -162,6 +162,8 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf18site_finish_kernelILb0ELi1ELb0EEEvNS_9FusedArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf18site_finish_kernelILb0ELi1ELb0EEEvNS_9FusedArgsE", .threads = 512, .dynamic = 98752, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf18site_finish_kernelILb0ELi2ELb0EEEvNS_9FusedArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf18site_finish_kernelILb0ELi2ELb0EEEvNS_9FusedArgsE", .threads = 512, .dynamic = 98752, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf16post_only_kernelENS_8PostArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf16post_only_kernelENS_8PostArgsE", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf21quant_row_e4m3_kernelENS_10Fp8RowArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf21quant_row_e4m3_kernelENS_10Fp8RowArgsE", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf23dequant_row_e4m3_kernelENS_10Fp8RowArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf23dequant_row_e4m3_kernelENS_10Fp8RowArgsE", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg11gemv_kernelILi1ELi8ELi1EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg11gemv_kernelILi1ELi8ELi1EEEvNS_4ArgsE", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 101, .static = 2052, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg11gemv_kernelILi1ELi4ELi1EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg11gemv_kernelILi1ELi4ELi1EEEvNS_4ArgsE", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 84, .static = 2052, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg11gemv_kernelILi1ELi8ELi2EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg11gemv_kernelILi1ELi8ELi2EEEvNS_4ArgsE", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 80, .static = 2052, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index e56d634f65..f56e735098 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -101,6 +101,8 @@ pub const Options = struct {
+     mhc_pf_fused: bool = false,
+     /// TF_DSV41_MHC_PF_SPLIT (0 / 1, default 0): row-sharded TP=2 prefill mHC state (mhc_split.zig)
+     mhc_pf_split: bool = false,
++    /// TF_DSV41_MHC_PF_FP8_COMM (0 / 1, default 0): E4M3FN + per-row FP32 scale wire pack for split mHC collectives
++    mhc_pf_fp8_comm: bool = false,
+     /// TF_DSV41_ATTN_PF_CUDA (0 / 1, default 0): native CUDA CSA2/SWA prefill attention (attn_pf.cuh)
+     attn_pf_cuda: bool = false,
+     /// TF_DSV41_PF_TBO: CED encoder segments two at a time, the second a layer behind on the side stream (`branches`)
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 70f04ff2e6..3dece2ea02 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -25,6 +25,8 @@ pub fn operators(f: dk.ops.Functions) void {
+     if (f.mhc_pf_fused) |s| {
+         for (s.site) |fun| note(fun, dk.mhc_pf_fused.NT, dk.mhc_pf_fused.smem, 1);
+         note(s.post, dk.mhc_pf_fused.POST_NT, 0, 1);
++        if (s.fp8_q) |fun| note(fun, dk.mhc_pf_fused.FP8_NT, 0, 1);
++        if (s.fp8_dq) |fun| note(fun, dk.mhc_pf_fused.FP8_NT, 0, 1);
+     }
+     for (f.gemv) |row| for (row, 0..) |fun, i| note(fun, o.rg.wide[i][0] * 32, 0, 1);
+     for (f.narrow) |row| for (row, 0..) |fun, i| note(fun, o.rg.narrow[i] * 32, 0, 1);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index c3ca6e38f5..d9844c2905 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 117, 62, 34, 55 }, counts);
++    try t.expectEqual([4]usize{ 118, 62, 34, 55 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -175,6 +175,8 @@ test "DeepSeek strict env: every numeric refusal is named, not defaulted or clam
+     for ([_][]const u8{ "2", "true", "on" }) |raw| try check("TF_DSV41_DENSE3_MINB4", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_FP8_ACC16", raw, true);
+     for ([_][]const u8{ "2", "true", "on" }) |raw| try check("TF_DSV41_FP8_ACC16", raw, false);
++    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_MHC_PF_FP8_COMM", raw, true);
++    for ([_][]const u8{ "2", "true", "on" }) |raw| try check("TF_DSV41_MHC_PF_FP8_COMM", raw, false);
+     for ([_][]const u8{ "0", " 4 ", "8", "64" }) |raw| try check("TF_DSV41_DENSE_MIN_TILES", raw, true);
+     for ([_][]const u8{ "65", "-1", "auto" }) |raw| try check("TF_DSV41_DENSE_MIN_TILES", raw, false);
+     for ([_][]const u8{ "TF_DSV41_ATTN_SPLIT_ROWS", "TF_DSV41_ATTN_SPLIT_SWA_ROWS" }) |name| {
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 4e339130cc..66d0b7a429 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -140,6 +140,10 @@ pub const Kernels = struct {
+         k.attn_swa_direct = try @import("sys").environment.value(bool, "TF_DSV41_ATTN_SWA_DIRECT", env("TF_DSV41_ATTN_SWA_DIRECT"), false);
+         if (try @import("sys").environment.value(u8, "TF_DSV41_MHC_PROJ_DEFER", env("TF_DSV41_MHC_PROJ_DEFER"), 0) != 0 and k.ops.mhc_proj_coef == null) return error.MhcProjCoefNotLoaded;
+         if (try @import("sys").environment.value(bool, "TF_DSV41_MHC_PF_FUSED", env("TF_DSV41_MHC_PF_FUSED"), false) and k.ops.mhc_pf_fused == null) return error.MhcPfFusedNotLoaded;
++        if (try @import("sys").environment.value(bool, "TF_DSV41_MHC_PF_FP8_COMM", env("TF_DSV41_MHC_PF_FP8_COMM"), false)) {
++            const set = k.ops.mhc_pf_fused orelse return error.MhcPfFp8CommNotLoaded;
++            if (set.fp8_q == null or set.fp8_dq == null) return error.MhcPfFp8CommNotLoaded;
++        }
+         try k.loadLin2(d, blk: {
+             var lm = try dense.lin2ModeWk(env("TF_DSV41_LIN2"), env("TF_DSV41_LIN2_PF"), env("TF_DSV41_LIN2_WK"));
+             lm.cluster = try dense.lin2Cluster(env("TF_DSV41_LIN2_CLUSTER"));
+diff --git a/zig/src/families/deepseek_v41/kernels_mhc_pf.zig b/zig/src/families/deepseek_v41/kernels_mhc_pf.zig
+index 38a39e3eee..9c4d1d8ef7 100644
+--- a/zig/src/families/deepseek_v41/kernels_mhc_pf.zig
++++ b/zig/src/families/deepseek_v41/kernels_mhc_pf.zig
+@@ -9,6 +9,7 @@ pub const D: u32 = 5120;
+ pub const BM: u32 = 4;
+ pub const NT: u32 = 512;
+ pub const POST_NT: u32 = 256;
++pub const FP8_NT: u32 = 256;
+ pub const MAXW: u32 = 8;
+ pub const smem: u32 = 98752; // CS 40960 + PSM 48000 + 2*XS 8704 + GS 1088 (<= 101376 B on sm_120/sm_121)
+ 
+@@ -60,9 +61,19 @@ pub const PostArgs = extern struct {
+     _pad: c_int = 0,
+ };
+ 
++pub const Fp8RowArgs = extern struct {
++    src: u64 = 0,
++    dst: u64 = 0,
++    rows: c_int = 0,
++    cols: c_int = 0,
++    row_stride: c_int = 0,
++    pad_rows: c_int = 0,
++};
++
+ comptime {
+     std.debug.assert(@sizeOf(FusedArgs) == 192 and @offsetOf(FusedArgs, "R") == 160 and @offsetOf(FusedArgs, "iters") == 188);
+     std.debug.assert(@sizeOf(PostArgs) == 80 and @offsetOf(PostArgs, "R") == 64 and @offsetOf(PostArgs, "_pad") == 76);
++    std.debug.assert(@sizeOf(Fp8RowArgs) == 32 and @offsetOf(Fp8RowArgs, "rows") == 16 and @offsetOf(Fp8RowArgs, "pad_rows") == 28);
+ }
+ 
+ pub const Instance = struct { case: u32, post: bool, coll: u32, tap: bool };
+@@ -76,6 +87,8 @@ pub const instances = [_]Instance{
+ };
+ 
+ pub const post_symbol: [:0]const u8 = "_ZN12dsv41_mhc_pf16post_only_kernelENS_8PostArgsE";
++pub const fp8_q_symbol: [:0]const u8 = "_ZN12dsv41_mhc_pf21quant_row_e4m3_kernelENS_10Fp8RowArgsE";
++pub const fp8_dq_symbol: [:0]const u8 = "_ZN12dsv41_mhc_pf23dequant_row_e4m3_kernelENS_10Fp8RowArgsE";
+ 
+ pub fn symbol(comptime i: usize) [:0]const u8 {
+     const s = instances[i];
+@@ -96,6 +109,8 @@ pub fn instance(a: FusedArgs, mode: u32, tap: bool) Error!usize {
+ pub const Set = struct {
+     site: [instances.len]cuda.Function,
+     post: cuda.Function,
++    fp8_q: ?cuda.Function = null,
++    fp8_dq: ?cuda.Function = null,
+ };
+ 
+ /// Resolves the fused and post-only kernels in `m`, or returns null if absent or opt-in SMEM is too small.
+@@ -107,6 +122,8 @@ pub fn load(m: cuda.Module, optin: u32) !?Set {
+         if (!try fitShared(s.site[i], name, smem, optin)) return null;
+     }
+     s.post = m.function(post_symbol) catch return null;
++    s.fp8_q = m.function(fp8_q_symbol) catch null;
++    s.fp8_dq = m.function(fp8_dq_symbol) catch null;
+     return s;
+ }
+ 
+@@ -129,6 +146,26 @@ pub fn postOnly(o: Ops, a: PostArgs) !void {
+     try o.go(set.post, .{ (items + POST_NT - 1) / POST_NT, 1, 1 }, POST_NT, 0, null, &args);
+ }
+ 
++pub fn quantRowE4m3(o: Ops, a: Fp8RowArgs) !void {
++    const set = o.f.mhc_pf_fused orelse return error.Unsupported;
++    const fun = set.fp8_q orelse return error.Unsupported;
++    if (a.rows < 0 or a.pad_rows < a.rows or a.pad_rows < 1 or a.cols < 16 or @mod(a.cols, 16) != 0) return error.Shape;
++    if (a.row_stride < a.cols + 4 or @mod(a.row_stride, 16) != 0) return error.Shape;
++    var args: cuda.Args = .{};
++    args.add(a);
++    try o.go(fun, .{ @intCast(a.pad_rows), 1, 1 }, FP8_NT, 0, null, &args);
++}
++
++pub fn dequantRowE4m3(o: Ops, a: Fp8RowArgs) !void {
++    const set = o.f.mhc_pf_fused orelse return error.Unsupported;
++    const fun = set.fp8_dq orelse return error.Unsupported;
++    if (a.rows < 1 or a.cols < 16 or @mod(a.cols, 16) != 0) return error.Shape;
++    if (a.row_stride < a.cols + 4 or @mod(a.row_stride, 16) != 0) return error.Shape;
++    var args: cuda.Args = .{};
++    args.add(a);
++    try o.go(fun, .{ @intCast(a.rows), 1, 1 }, FP8_NT, 0, null, &args);
++}
++
+ test "mhc_pf_fused: ABI layout, SMEM bound, symbols and instance selection" {
+     const t = std.testing;
+     try t.expect(smem == 98752 and smem <= 101376);
+@@ -145,4 +182,6 @@ test "mhc_pf_fused: ABI layout, SMEM bound, symbols and instance selection" {
+     try t.expectEqualStrings("_ZN12dsv41_mhc_pf18site_finish_kernelILb1ELi2ELb1EEEvNS_9FusedArgsE", symbol(1));
+     try t.expectEqualStrings("_ZN12dsv41_mhc_pf18site_finish_kernelILb0ELi1ELb0EEEvNS_9FusedArgsE", symbol(2));
+     try t.expectEqualStrings("_ZN12dsv41_mhc_pf18site_finish_kernelILb0ELi2ELb0EEEvNS_9FusedArgsE", symbol(3));
++    try t.expectEqualStrings("_ZN12dsv41_mhc_pf21quant_row_e4m3_kernelENS_10Fp8RowArgsE", fp8_q_symbol);
++    try t.expectEqualStrings("_ZN12dsv41_mhc_pf23dequant_row_e4m3_kernelENS_10Fp8RowArgsE", fp8_dq_symbol);
+ }
+diff --git a/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig b/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig
+index da78024090..bdbab883ef 100644
+--- a/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig
++++ b/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig
+@@ -129,6 +129,20 @@ test "mhc_split: Cut monotonicity, swapPlan, agreement digest and engages gating
+     Fake.pairs = &.{.{ "TF_DSV41_MHC_PF_SPLIT", "bad" }};
+     const dbad = mhc_split.combineAgreement(base, &Fake.get).?;
+     try testing.expect(!std.mem.eql(u8, &d1, &dbad));
++    Fake.pairs = &.{};
++    try testing.expect(!try mhc_split.fp8CommEnabled(&Fake.get));
++    Fake.pairs = &.{.{ "TF_DSV41_MHC_PF_FP8_COMM", "0" }};
++    try testing.expect(!try mhc_split.fp8CommEnabled(&Fake.get));
++    try testing.expectEqualSlices(u8, &base, &mhc_split.combineAgreement(base, &Fake.get).?);
++    Fake.pairs = &.{.{ "TF_DSV41_MHC_PF_FP8_COMM", "1" }};
++    try testing.expect(try mhc_split.fp8CommEnabled(&Fake.get));
++    const df = mhc_split.combineAgreement(base, &Fake.get).?;
++    try testing.expect(!std.mem.eql(u8, &base, &df));
++    try testing.expect(!std.mem.eql(u8, &d1, &df));
++    Fake.pairs = &.{.{ "TF_DSV41_MHC_PF_FP8_COMM", "2" }};
++    try testing.expectError(error.InvalidEnvironment, mhc_split.fp8CommEnabled(&Fake.get));
++    try testing.expectEqual(@as(usize, 5136), mhc_split.fp8RowStride(5120));
++    try testing.expectEqual(@as(usize, 32), mhc_split.fp8RowStride(16));
+ 
+     try testing.expect(mhc_split.engages(true, 2, true, false, false, 512, 0, false, false, false, false, 5120, 4));
+     try testing.expect(!mhc_split.engages(false, 2, true, false, false, 512, 0, false, false, false, false, 5120, 4));
+diff --git a/zig/src/families/deepseek_v41/mhc_split.zig b/zig/src/families/deepseek_v41/mhc_split.zig
+index fb4801fcba..3c4066ee03 100644
+--- a/zig/src/families/deepseek_v41/mhc_split.zig
++++ b/zig/src/families/deepseek_v41/mhc_split.zig
+@@ -4,6 +4,7 @@ const std = @import("std");
+ const ced = @import("ced.zig");
+ 
+ pub const name: [:0]const u8 = "TF_DSV41_MHC_PF_SPLIT";
++pub const fp8_comm_name: [:0]const u8 = "TF_DSV41_MHC_PF_FP8_COMM";
+ 
+ /// Minimum segment rows to engage: both halves are at least 256 (>= pf_rows and >= ced.ring).
+ pub const min_rows: i64 = 512;
+@@ -18,20 +19,34 @@ pub fn enabled(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_MHC_PF_SPLIT", get("TF_DSV41_MHC_PF_SPLIT"), false);
+ }
+ 
+-/// Folds TF_DSV41_MHC_PF_SPLIT into the TP bootstrap family digest; returns `base` unchanged when off.
+-pub fn combineAgreement(base: ?[32]u8, get: Get) ?[32]u8 {
+-    const raw = std.mem.trim(u8, get("TF_DSV41_MHC_PF_SPLIT") orelse return base, " \t");
++pub fn fp8CommEnabled(get: Get) !bool {
++    return @import("sys").environment.value(bool, "TF_DSV41_MHC_PF_FP8_COMM", get("TF_DSV41_MHC_PF_FP8_COMM"), false);
++}
++
++/// 16-byte aligned wire row stride for `cols` E4M3FN bytes followed by one FP32 per-row scale.
++pub fn fp8RowStride(cols: usize) usize {
++    return std.mem.alignForward(usize, cols + 4, 16);
++}
++
++fn foldFlag(base: ?[32]u8, flag: []const u8, value: ?[]const u8) ?[32]u8 {
++    const raw = std.mem.trim(u8, value orelse return base, " \t");
+     if (raw.len == 0 or std.mem.eql(u8, raw, "0")) return base;
+     const tag: []const u8 = if (std.mem.eql(u8, raw, "1")) "1" else "invalid";
+     var out: [32]u8 = undefined;
+     var h = std.crypto.hash.sha2.Sha256.init(.{});
+     if (base) |b| h.update(&b) else h.update(&[_]u8{0});
+-    h.update(name ++ "=");
++    h.update(flag);
++    h.update("=");
+     h.update(tag);
+     h.final(&out);
+     return out;
+ }
+ 
++/// Folds split and FP8-comm flags into the TP bootstrap family digest; returns `base` unchanged when both are off.
++pub fn combineAgreement(base: ?[32]u8, get: Get) ?[32]u8 {
++    return foldFlag(foldFlag(base, name, get("TF_DSV41_MHC_PF_SPLIT")), fp8_comm_name, get("TF_DSV41_MHC_PF_FP8_COMM"));
++}
++
+ pub const Cut = struct {
+     n: i64,
+     h0: i64,
+diff --git a/zig/src/families/deepseek_v41/mhc_split_glue.zig b/zig/src/families/deepseek_v41/mhc_split_glue.zig
+index 0ec989625a..4eda57c709 100644
+--- a/zig/src/families/deepseek_v41/mhc_split_glue.zig
++++ b/zig/src/families/deepseek_v41/mhc_split_glue.zig
+@@ -1,6 +1,7 @@
+ //! Runtime glue steps for TF_DSV41_MHC_PF_SPLIT: mhc_swap, mhc_gather_out, mhc_sync_tail.
+ 
+ const std = @import("std");
++const dk = @import("dsv41_kernels");
+ const calls = @import("block_calls.zig");
+ const ced = @import("ced.zig");
+ const mhc_split = @import("mhc_split.zig");
+@@ -31,7 +32,21 @@ pub fn swap(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+     const p_addr = try r.tensorAddr(part);
+     const r_addr = try r.tensorAddr(recv);
+     const send_addr = p_addr + @as(usize, @intCast(sp.send_row)) * row_bytes;
+-    try f.comm.allGather(send_addr, r_addr, @intCast(sp.count * D), .bf16, r.stream.handle);
++    if (f.opts.mhc_pf_fp8_comm) {
++        if (@mod(D, 16) != 0) return error.BadGlue;
++        const rs = mhc_split.fp8RowStride(@intCast(D));
++        const shard_bytes: usize = @as(usize, @intCast(sp.count)) * rs;
++        const fp8_send = try f.sendBuffer(r, shard_bytes);
++        const fp8_recv = try pf_glue.grow(&f.gathered, r.d, 2 * shard_bytes);
++        const k = r.kernels.others(r.stream);
++        try dk.mhc_pf_fused.quantRowE4m3(k, .{ .src = send_addr, .dst = fp8_send, .rows = @intCast(sp.count), .cols = @intCast(D), .row_stride = @intCast(rs), .pad_rows = @intCast(sp.count) });
++        try f.comm.allGather(fp8_send, fp8_recv, shard_bytes, .u8, r.stream.handle);
++        const peer_src = fp8_recv + @as(usize, sp.peer_rank) * shard_bytes;
++        const peer_dst = r_addr + @as(usize, sp.peer_rank) * @as(usize, @intCast(big)) * row_bytes;
++        try dk.mhc_pf_fused.dequantRowE4m3(k, .{ .src = peer_src, .dst = peer_dst, .rows = @intCast(sp.own_rows), .cols = @intCast(D), .row_stride = @intCast(rs), .pad_rows = @intCast(sp.own_rows) });
++    } else {
++        try f.comm.allGather(send_addr, r_addr, @intCast(sp.count * D), .bf16, r.stream.handle);
++    }
+     if (pack) {
+         const dst = r_addr + @as(usize, rank) * @as(usize, @intCast(big)) * row_bytes;
+         const src = p_addr + @as(usize, @intCast(sp.own_row)) * row_bytes;
+@@ -55,6 +70,26 @@ pub fn gatherOut(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+     if (pf_glue.numel(tmp) < @as(usize, @intCast(2 * big * D))) return error.BadGlue;
+     const s_addr = try r.tensorAddr(shard);
+     const o_addr = try r.tensorAddr(out);
++    if (f.opts.mhc_pf_fp8_comm) {
++        if (@mod(D, 16) != 0) return error.BadGlue;
++        const my_rows: usize = @intCast(cut.rows(f.comm.rank()));
++        const big_u: usize = @intCast(big);
++        const rs = mhc_split.fp8RowStride(@intCast(D));
++        const shard_bytes = big_u * rs;
++        const fp8_send = try f.sendBuffer(r, shard_bytes);
++        const fp8_recv = try pf_glue.grow(&f.gathered, r.d, 2 * shard_bytes);
++        const k = r.kernels.others(r.stream);
++        try dk.mhc_pf_fused.quantRowE4m3(k, .{ .src = s_addr, .dst = fp8_send, .rows = @intCast(my_rows), .cols = @intCast(D), .row_stride = @intCast(rs), .pad_rows = @intCast(big_u) });
++        try f.comm.allGather(fp8_send, fp8_recv, shard_bytes, .u8, r.stream.handle);
++        if (cut.even()) {
++            try dk.mhc_pf_fused.dequantRowE4m3(k, .{ .src = fp8_recv, .dst = o_addr, .rows = @intCast(n), .cols = @intCast(D), .row_stride = @intCast(rs), .pad_rows = @intCast(n) });
++        } else {
++            const r0_bytes: usize = @intCast(cut.h0 * 2 * D);
++            try dk.mhc_pf_fused.dequantRowE4m3(k, .{ .src = fp8_recv, .dst = o_addr, .rows = @intCast(cut.h0), .cols = @intCast(D), .row_stride = @intCast(rs), .pad_rows = @intCast(cut.h0) });
++            try dk.mhc_pf_fused.dequantRowE4m3(k, .{ .src = fp8_recv + shard_bytes, .dst = o_addr + r0_bytes, .rows = @intCast(n - cut.h0), .cols = @intCast(D), .row_stride = @intCast(rs), .pad_rows = @intCast(n - cut.h0) });
++        }
++        return;
++    }
+     const count: usize = @intCast(big * D);
+     if (cut.even()) {
+         try f.comm.allGather(s_addr, o_addr, count, .bf16, r.stream.handle);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index 8131f05d96..f528ea903b 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -101,6 +101,9 @@ pub fn mhcPfFused(get: Get) !bool {
+ /// TF_DSV41_MHC_PF_SPLIT (0 / 1, default 0): row-shard TP=2 prefill mHC state (mhc_split.zig).
+ pub const mhcPfSplit = @import("mhc_split.zig").enabled;
+ 
++/// TF_DSV41_MHC_PF_FP8_COMM (0 / 1, default 0): E4M3FN + per-row FP32 scale wire pack for split mHC collectives.
++pub const mhcPfFp8Comm = @import("mhc_split.zig").fp8CommEnabled;
++
+ /// TF_DSV41_ATTN_PF_CUDA (0 / 1, default 0): native CUDA CSA2/SWA prefill attention (attn_pf.cuh).
+ pub fn attnPfCuda(get: Get) !bool {
+     return dk.attn_pf.knob(get(dk.attn_pf.name));
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 8860b6da7a..343a1f3470 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -13,6 +13,7 @@ const kvNormStore = pk.kvNormStore;
+ const mhcPfRows = pk.mhcPfRows;
+ const mhcPfFused = pk.mhcPfFused;
+ const mhcPfSplit = pk.mhcPfSplit;
++const mhcPfFp8Comm = pk.mhcPfFp8Comm;
+ const mhcSiteRows = pk.mhcSiteRows;
+ const pfBigRows = pk.pfBigRows;
+ const pfDense = pk.pfDense;
+@@ -83,6 +84,8 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     if (f.opts.mhc_pf_fused) std.log.scoped(.dsv41).info("mhc: fused single-pass prefill site+finish and CUDA post-only (TF_DSV41_MHC_PF_FUSED)", .{});
+     f.opts.mhc_pf_split = try mhcPfSplit(&env);
+     if (f.opts.mhc_pf_split) std.log.scoped(.dsv41).info("mhc: row-sharded TP=2 prefill state (TF_DSV41_MHC_PF_SPLIT)", .{});
++    f.opts.mhc_pf_fp8_comm = try mhcPfFp8Comm(&env);
++    if (f.opts.mhc_pf_fp8_comm) std.log.scoped(.dsv41).info("mhc: FP8 E4M3 per-row split collectives (TF_DSV41_MHC_PF_FP8_COMM)", .{});
+     f.opts.attn_pf_cuda = try pk.attnPfCuda(&env);
+     if (f.opts.attn_pf_cuda) std.log.scoped(.dsv41).info("attn: native CUDA CSA2/SWA prefill core (TF_DSV41_ATTN_PF_CUDA)", .{});
+     if (f.opts.mhc_site_rows > 0) std.log.scoped(.dsv41).info("mhc: prefill boundary sites in pieces of about {d} rows", .{f.opts.mhc_site_rows});
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 1d5da32fe7..9aa83b49d5 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -25,6 +25,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ATTN_PF_CUDA", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MHC_PF_FUSED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MHC_PF_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_MHC_PF_FP8_COMM", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MHC_PROJ_DEFER", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15 }, .forms = "0, 1..5 (all), or 11..15 (backbone-only)" },
+     .{ .name = "TF_DSV41_MHC_PROJ_MIN_ROWS", .scope = .dsv41, .kind = .u32, .max = 64, .forms = "a whole count 0..64 (default 0)" },
+     .{ .name = "TF_DSV41_MHC_PROJ_SPIN", .scope = .dsv41, .kind = .u32, .max = 100000, .forms = "a whole count 0..100000 (default 2048)" },

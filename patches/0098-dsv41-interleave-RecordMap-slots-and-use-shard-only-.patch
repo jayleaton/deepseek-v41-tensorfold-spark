@@ -1,0 +1,441 @@
+From 8b5b61b5da98081d73e509ba2986b37b4c2099a5 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:25:48 +0700
+Subject: [PATCH 098/106] dsv41: interleave RecordMap slots and use shard-only
+ FastMod hashing
+
+---
+ zig/src/families/deepseek_v41/engram_host.zig | 101 +++++++++++++--
+ zig/src/families/deepseek_v41/engram_io.zig   |  28 ++--
+ zig/src/families/deepseek_v41/engram_map.zig  | 122 ++++++++++--------
+ 3 files changed, 178 insertions(+), 73 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/engram_host.zig b/zig/src/families/deepseek_v41/engram_host.zig
+index 5a6c6439e0..6ba6e54d59 100644
+--- a/zig/src/families/deepseek_v41/engram_host.zig
++++ b/zig/src/families/deepseek_v41/engram_host.zig
+@@ -101,18 +101,71 @@ pub const Host = struct {
+         return .{ h0, @min(h0 + part, n) - h0 };
+     }
+ 
++    /// Exact 64-bit unsigned remainder for divisor `d >= 2` via `m = floor(2^64 / d)` and one conditional subtract.
++    const FastMod = struct {
++        d: u64,
++        m: u64,
++
++        fn init(d: u64) FastMod {
++            if (d <= 1) return .{ .d = 1, .m = 0 };
++            return .{ .d = d, .m = @intCast((@as(u128, 1) << 64) / d) };
++        }
++
++        inline fn rem(self: FastMod, x: u64) u64 {
++            if (self.m == 0) return 0;
++            const q: u64 = @intCast((@as(u128, x) * self.m) >> 64);
++            const r = x -% q *% self.d;
++            return if (r >= self.d) r - self.d else r;
++        }
++    };
++
++    fn hashShardLayers(h: *const Host, ids: []const u32, lookback: []const u32, layers: []const usize, sh: [2]u32, out: []const []i64) void {
++        const cnt: usize = sh[1];
++        if (ids.len == 0 or cnt == 0 or layers.len == 0) return;
++        const h0: usize = sh[0];
++        const h1: usize = h0 + cnt;
++        const nb = lookback.len;
++        const heads_u: usize = h.heads;
++        var fms: [max_layers][max_cols]FastMod = undefined;
++        for (layers, 0..) |li, k| {
++            for (0..cnt) |c| fms[k][c] = FastMod.init(@intCast(h.primes[li][h0 + c]));
++        }
++        for (0..ids.len) |t| {
++            var blocked = false;
++            var tokens: [max_ngram]u64 = undefined;
++            for (0..h.max_ngram) |shift| {
++                const j = @as(i64, @intCast(t + nb)) - @as(i64, @intCast(shift));
++                const before = j < 0;
++                const v: i64 = if (before) h.pad_id else h.src(if (j < @as(i64, @intCast(nb)))
++                    lookback[@intCast(j)]
++                else
++                    ids[@as(usize, @intCast(j)) - nb]);
++                blocked = blocked or before or v == dead_id;
++                tokens[shift] = @intCast(if (blocked) h.pad_id else v);
++            }
++            for (layers, out, 0..) |li, o, k| {
++                var rolling: u64 = 0;
++                const dst = o[t * cnt ..][0..cnt];
++                for (0..h.max_ngram) |shift| {
++                    rolling ^= tokens[shift] *% @as(u64, @intCast(h.mult[li][shift]));
++                    if (shift == 0) continue;
++                    const lo_c = @max((shift - 1) * heads_u, h0);
++                    const hi_c = @min(shift * heads_u, h1);
++                    if (lo_c < hi_c) for (lo_c..hi_c) |col| {
++                        dst[col - h0] = @intCast(fms[k][col - h0].rem(rolling) + @as(u64, @intCast(h.offsets[li][col])));
++                    };
++                }
++            }
++        }
++    }
++
+     /// This rank's heads' global rows of Engram layer `layer` for a window's `ids` after `lookback`: idx [n][heads].
+     pub fn shardIndex(h: *const Host, a: std.mem.Allocator, ids: []const u32, lookback: []const u32, layer: u32, rank: u32, world: u32) ![]i64 {
+         if (world == 0 or rank >= world) return error.BadEngramHost;
+         const li = std.mem.indexOfScalar(u32, h.layer_ids, layer) orelse return error.NotEngram;
+-        const L = h.layer_ids.len;
+-        const C = h.cols();
+         const sh = h.headShard(rank, world);
+-        const hashes = try a.alloc(i64, ids.len * L * C);
+-        defer a.free(hashes);
+-        h.hash(ids, lookback, hashes);
+         const idx = try a.alloc(i64, ids.len * sh[1]);
+-        for (0..ids.len) |t| @memcpy(idx[t * sh[1] ..][0..sh[1]], hashes[(t * L + li) * C + sh[0] ..][0..sh[1]]);
++        h.hashShardLayers(ids, lookback, &.{li}, sh, &.{idx});
+         return idx;
+     }
+ 
+@@ -124,8 +177,9 @@ pub const Host = struct {
+         const sh = h.headShard(rank, world);
+         if (out.len != L or hashes.len != ids.len * L * C) return error.BadEngramHost;
+         for (out) |o| if (o.len != ids.len * sh[1]) return error.BadEngramHost;
+-        h.hash(ids, lookback, hashes);
+-        for (out, 0..) |o, li| for (0..ids.len) |t| @memcpy(o[t * sh[1] ..][0..sh[1]], hashes[(t * L + li) * C + sh[0] ..][0..sh[1]]);
++        var layers: [max_layers]usize = undefined;
++        for (0..L) |li| layers[li] = li;
++        h.hashShardLayers(ids, lookback, layers[0..L], sh, out);
+     }
+ 
+     /// Engram layer `layer`'s window rows, this rank's heads, bf16 [ids.len, heads x dim]: from `source` or index rows.
+@@ -153,14 +207,16 @@ pub const Host = struct {
+         if (L == 0 or L > max_layers or world == 0 or rank >= world) return;
+         if (L == 1) return h.prefetchLayer(a, s, ids, lookback, h.layer_ids[0], rank, world);
+         const sh = h.headShard(rank, world);
+-        const hashes = a.alloc(i64, ids.len * L * h.cols()) catch return;
+-        defer a.free(hashes);
+         const per = ids.len * sh[1];
+         const flat = a.alloc(i64, L * per) catch return;
+         defer a.free(flat);
++        var layers: [max_layers]usize = undefined;
+         var outs: [max_layers][]i64 = undefined;
+-        for (0..L) |li| outs[li] = flat[li * per ..][0..per];
+-        h.shardIndexAll(ids, lookback, rank, world, hashes, outs[0..L]) catch return;
++        for (0..L) |li| {
++            layers[li] = li;
++            outs[li] = flat[li * per ..][0..per];
++        }
++        h.hashShardLayers(ids, lookback, layers[0..L], sh, outs[0..L]);
+         for (h.layer_ids, 0..) |layer, li| {
+             s.vtable.issue(s.ptr, li, outs[li]) catch |e| if (!quiet) std.log.scoped(.dsv41).warn("engram: prefetch of layer {d} failed ({t})", .{ layer, e });
+         }
+@@ -400,4 +456,25 @@ test "the n-gram hashes: the reference NgramHasher on the release config and tok
+         try testing.expectEqual(L, cap.count);
+         for (0..L) |li| try testing.expectEqualSlices(i64, outs[li], cap.seen[li].?);
+     }
++    // Verify shardIndex / shardIndexAll directly against Host.hash (including empty-shard rank and FastMod edges).
++    const full = try a.alloc(i64, ids.len * L * h.cols());
++    defer a.free(full);
++    h.hash(&ids, &look, full);
++    for ([_][2]u32{ .{ 0, 2 }, .{ 1, 2 }, .{ 2, 3 }, .{ 24, 25 } }) |rw| {
++        const sh = h.headShard(rw[0], rw[1]);
++        for (h.layer_ids, 0..) |layer, li| {
++            const got = try h.shardIndex(a, &ids, &look, layer, rw[0], rw[1]);
++            defer a.free(got);
++            try testing.expectEqual(ids.len * sh[1], got.len);
++            for (0..ids.len) |t| {
++                try testing.expectEqualSlices(i64, full[(t * L + li) * h.cols() + sh[0] ..][0..sh[1]], got[t * sh[1] ..][0..sh[1]]);
++            }
++        }
++    }
++    for ([_]u64{ 1, 2, 3, 16_000_057, 16_000_889, (@as(u64, 1) << 63) - 1, (@as(u64, 1) << 63) + 1 }) |d| {
++        const fm = Host.FastMod.init(d);
++        for ([_]u64{ 0, 1, d - 1, d, d +% 1, std.math.maxInt(u64) - 1, std.math.maxInt(u64) }) |x| {
++            try testing.expectEqual(x % d, fm.rem(x));
++        }
++    }
+ }
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+index a15989e753..9b976a39ca 100644
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -13,7 +13,7 @@ const merge_gap = engram_rows.merge_gap;
+ const page = engram_rows.page;
+ 
+ /// One extent of a batch: file bytes [off, off + len) into the batch buffer at `at`, its rows `first .. + count`.
+-const Extent = struct { off: u64, len: u64, at: usize, first: u32, count: u32 };
++pub const Extent = struct { off: u64, len: u64, at: usize, first: u32, count: u32 };
+ 
+ pub const Batch = struct {
+     table: u32,
+@@ -44,6 +44,7 @@ pub const Batch = struct {
+ };
+ 
+ pub const RecordMap = @import("engram_map.zig").RecordMap;
++pub const map_prefetch = 32;
+ const none: u32 = std.math.maxInt(u32);
+ 
+ /// One layer's shard and record cache.
+@@ -353,7 +354,10 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
+         const bi = try queued;
+         published = true;
+         _ = std.c.pthread_cond_broadcast(&p.work);
+-        for (owned) |x| t.map.putAssumeCapacity(x, .{ .pending = bi });
++        for (owned, 0..) |x, k| {
++            if (k + map_prefetch < owned.len) t.map.prefetchWrite(owned[k + map_prefetch]);
++            t.map.putAssumeCapacity(x, .{ .pending = bi });
++        }
+         return bi;
+     }
+     const bi = try r.slotFor(b);
+@@ -363,7 +367,10 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
+         r.drain(bi) catch {};
+         if (r.batches.items[bi].left == 0) discard(r, bi);
+     }
+-    for (owned) |x| t.map.putAssumeCapacity(x, .{ .pending = bi });
++    for (owned, 0..) |x, k| {
++        if (k + map_prefetch < owned.len) t.map.prefetchWrite(owned[k + map_prefetch]);
++        t.map.putAssumeCapacity(x, .{ .pending = bi });
++    }
+     const bp = &r.batches.items[bi];
+     r.stats.reads += bp.ext.len;
+     for (bp.ext) |e| r.stats.bytes += e.len;
+@@ -515,12 +522,15 @@ pub fn discard(r: anytype, bi: u32) void {
+     const b = &r.batches.items[bi];
+     std.debug.assert(b.in_use and b.left == 0);
+     const t = &r.tables[b.table];
+-    for (b.rows) |x| if (t.map.get(x)) |entry| switch (entry) {
+-        .pending => |owner| if (owner == bi) {
+-            t.drop(x);
+-        },
+-        .ready => {},
+-    };
++    for (b.rows, 0..) |x, k| {
++        if (k + map_prefetch < b.rows.len) t.map.prefetchWrite(b.rows[k + map_prefetch]);
++        if (t.map.get(x)) |entry| switch (entry) {
++            .pending => |owner| if (owner == bi) {
++                t.drop(x);
++            },
++            .ready => {},
++        };
++    }
+     r.gpa.free(b.rows);
+     r.gpa.free(b.ext);
+     if (@hasDecl(@TypeOf(r.*), "releaseBuf")) r.releaseBuf(b.buf, true) else r.gpa.free(b.buf);
+diff --git a/zig/src/families/deepseek_v41/engram_map.zig b/zig/src/families/deepseek_v41/engram_map.zig
+index cd522d5512..f3e1ac7afd 100644
+--- a/zig/src/families/deepseek_v41/engram_map.zig
++++ b/zig/src/families/deepseek_v41/engram_map.zig
+@@ -7,9 +7,9 @@ pub const Entry = union(enum) { ready: u32, pending: u32 };
+ /// Open-addressed map keyed by u64 (excluding `empty_key`); deletions shift entries back without tombstones.
+ pub const RecordMap = struct {
+     pub const empty_key: u64 = std.math.maxInt(u64);
++    const Slot = struct { key: u64, val: Entry };
+ 
+-    keys: []u64 = &.{},
+-    vals: []Entry = &.{},
++    slots: []align(64) Slot = &.{},
+     len: u32 = 0,
+     grows: u64 = 0,
+     max_shifts: u32 = 0,
+@@ -27,10 +27,7 @@ pub const RecordMap = struct {
+     }
+ 
+     pub fn deinit(m: *RecordMap, gpa: std.mem.Allocator) void {
+-        if (m.keys.len > 0) {
+-            gpa.free(m.keys);
+-            gpa.free(m.vals);
+-        }
++        if (m.slots.len > 0) gpa.free(m.slots);
+         m.* = .empty;
+     }
+ 
+@@ -39,87 +36,99 @@ pub const RecordMap = struct {
+     }
+ 
+     pub fn capacity(m: *const RecordMap) u32 {
+-        return @intCast(m.keys.len);
++        return @intCast(m.slots.len);
+     }
+ 
+     pub fn freeCount(m: *const RecordMap) usize {
+-        return m.keys.len - m.len;
++        return m.slots.len - m.len;
++    }
++
++    pub inline fn prefetchRead(m: *const RecordMap, key: u64) void {
++        if (m.slots.len == 0) return;
++        @prefetch(&m.slots[hashKey(key) & (m.slots.len - 1)], .{ .rw = .read, .locality = 0, .cache = .data });
++    }
++
++    pub inline fn prefetchWrite(m: *const RecordMap, key: u64) void {
++        if (m.slots.len == 0) return;
++        @prefetch(&m.slots[hashKey(key) & (m.slots.len - 1)], .{ .rw = .write, .locality = 0, .cache = .data });
+     }
+ 
+     pub fn ensureUnusedCapacity(m: *RecordMap, gpa: std.mem.Allocator, extra: u32) !void {
+         const needed: u64 = @as(u64, m.len) + @as(u64, extra);
+         if (needed == 0) return;
+-        const cur: u64 = m.keys.len;
++        const cur: u64 = m.slots.len;
+         if (cur > 0 and needed * 10 <= cur * 7 and needed < cur) return;
+         // Minimum power-of-2 capacity keeping occupancy <= 70% with at least one empty slot.
+         const min_slots = try std.math.divCeil(u64, try std.math.mul(u64, needed, 10), 7);
+-        var new_cap: usize = @max(@as(usize, 16), m.keys.len);
++        var new_cap: usize = @max(@as(usize, 16), m.slots.len);
+         while (@as(u64, new_cap) < min_slots or @as(u64, new_cap) <= needed) {
+             new_cap = try std.math.mul(usize, new_cap, 2);
+         }
+-        const new_keys = try gpa.alloc(u64, new_cap);
+-        errdefer gpa.free(new_keys);
+-        const new_vals = try gpa.alloc(Entry, new_cap);
+-        @memset(new_keys, empty_key);
++        const new_slots = try gpa.alignedAlloc(Slot, .@"64", new_cap);
++        for (new_slots) |*s| s.key = empty_key;
+         const mask = new_cap - 1;
+-        for (m.keys, m.vals) |k, v| {
+-            if (k == empty_key) continue;
+-            var idx = hashKey(k) & mask;
+-            while (new_keys[idx] != empty_key) idx = (idx + 1) & mask;
+-            new_keys[idx] = k;
+-            new_vals[idx] = v;
++        for (m.slots) |s| {
++            if (s.key == empty_key) continue;
++            var idx = hashKey(s.key) & mask;
++            while (new_slots[idx].key != empty_key) idx = (idx + 1) & mask;
++            new_slots[idx] = s;
+         }
+-        if (m.keys.len > 0) {
+-            gpa.free(m.keys);
+-            gpa.free(m.vals);
++        if (m.slots.len > 0) {
++            gpa.free(m.slots);
+             m.grows += 1;
+         }
+-        m.keys = new_keys;
+-        m.vals = new_vals;
++        m.slots = new_slots;
+     }
+ 
+     pub fn get(m: *const RecordMap, key: u64) ?Entry {
+-        if (m.keys.len == 0 or key == empty_key) return null;
+-        const mask = m.keys.len - 1;
++        if (m.slots.len == 0 or key == empty_key) return null;
++        const mask = m.slots.len - 1;
+         var idx = hashKey(key) & mask;
+         while (true) {
+-            const k = m.keys[idx];
+-            if (k == key) return m.vals[idx];
+-            if (k == empty_key) return null;
++            const s = m.slots[idx];
++            if (s.key == key) return s.val;
++            if (s.key == empty_key) return null;
+             idx = (idx + 1) & mask;
+         }
+     }
+ 
+     pub fn getPtr(m: *RecordMap, key: u64) ?*Entry {
+-        if (m.keys.len == 0 or key == empty_key) return null;
+-        const mask = m.keys.len - 1;
++        if (m.slots.len == 0 or key == empty_key) return null;
++        const mask = m.slots.len - 1;
+         var idx = hashKey(key) & mask;
+         while (true) {
+-            const k = m.keys[idx];
+-            if (k == key) return &m.vals[idx];
+-            if (k == empty_key) return null;
++            const s = &m.slots[idx];
++            if (s.key == key) return &s.val;
++            if (s.key == empty_key) return null;
+             idx = (idx + 1) & mask;
+         }
+     }
+ 
++    /// Updates an existing key's value in place; safe across threads for disjoint keys while structure is frozen.
++    pub fn setExisting(m: *RecordMap, key: u64, val: Entry) void {
++        const mask = m.slots.len - 1;
++        var idx = hashKey(key) & mask;
++        while (m.slots[idx].key != key) idx = (idx + 1) & mask;
++        m.slots[idx].val = val;
++    }
++
+     pub fn contains(m: *const RecordMap, key: u64) bool {
+         return m.get(key) != null;
+     }
+ 
+     pub fn putAssumeCapacity(m: *RecordMap, key: u64, val: Entry) void {
+         std.debug.assert(key != empty_key);
+-        std.debug.assert(m.keys.len > 0 and m.len < m.keys.len);
+-        const mask = m.keys.len - 1;
++        std.debug.assert(m.slots.len > 0 and m.len < m.slots.len);
++        const mask = m.slots.len - 1;
+         var idx = hashKey(key) & mask;
+         while (true) {
+-            const k = m.keys[idx];
+-            if (k == key) {
+-                m.vals[idx] = val;
++            const s = &m.slots[idx];
++            if (s.key == key) {
++                s.val = val;
+                 return;
+             }
+-            if (k == empty_key) {
+-                m.keys[idx] = key;
+-                m.vals[idx] = val;
++            if (s.key == empty_key) {
++                s.* = .{ .key = key, .val = val };
+                 m.len += 1;
+                 return;
+             }
+@@ -129,11 +138,11 @@ pub const RecordMap = struct {
+ 
+     /// Removes `key` with backward-shift deletion so zero tombstones ever accumulate.
+     pub fn remove(m: *RecordMap, key: u64) bool {
+-        if (m.keys.len == 0 or key == empty_key) return false;
+-        const mask = m.keys.len - 1;
++        if (m.slots.len == 0 or key == empty_key) return false;
++        const mask = m.slots.len - 1;
+         var hole = hashKey(key) & mask;
+         while (true) {
+-            const k = m.keys[hole];
++            const k = m.slots[hole].key;
+             if (k == key) break;
+             if (k == empty_key) return false;
+             hole = (hole + 1) & mask;
+@@ -141,17 +150,16 @@ pub const RecordMap = struct {
+         m.len -= 1;
+         var scan = (hole + 1) & mask;
+         var shifts: u32 = 0;
+-        while (m.keys[scan] != empty_key) {
+-            const home = hashKey(m.keys[scan]) & mask;
++        while (m.slots[scan].key != empty_key) {
++            const home = hashKey(m.slots[scan].key) & mask;
+             if (((hole -% home) & mask) < ((scan -% home) & mask)) {
+-                m.keys[hole] = m.keys[scan];
+-                m.vals[hole] = m.vals[scan];
++                m.slots[hole] = m.slots[scan];
+                 hole = scan;
+                 shifts += 1;
+             }
+             scan = (scan + 1) & mask;
+         }
+-        m.keys[hole] = empty_key;
++        m.slots[hole].key = empty_key;
+         if (shifts > m.max_shifts) m.max_shifts = shifts;
+         return true;
+     }
+@@ -178,7 +186,17 @@ test "engram RecordMap: backward-shift deletion keeps probe chains intact with z
+         }
+         try t.expectEqual(ref.count(), m.count());
+         var it = ref.iterator();
+-        while (it.next()) |e| try t.expectEqual(e.value_ptr.*, m.get(e.key_ptr.*).?.ready);
++        while (it.next()) |e| {
++            m.prefetchRead(e.key_ptr.*);
++            try t.expectEqual(e.value_ptr.*, m.get(e.key_ptr.*).?.ready);
++        }
++    }
++    var it = ref.iterator();
++    while (it.next()) |e| {
++        const next_v = e.value_ptr.* +% 100;
++        m.prefetchWrite(e.key_ptr.*);
++        m.setExisting(e.key_ptr.*, .{ .ready = next_v });
++        try t.expectEqual(next_v, m.get(e.key_ptr.*).?.ready);
+     }
+     try t.expectEqual(@as(u64, 0), m.grows);
+     try t.expect(m.max_shifts > 0);

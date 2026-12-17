@@ -1,0 +1,79 @@
+From db5d29f3f18b205713f635199683a4e0cc83e67b Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:29:44 +0700
+Subject: [PATCH 106/106] dsv41: scale non-fused x3ld gate/up split-K down at R
+ >= 8 on sms >= 128
+
+Add x3ldGuSkFor(sms, rows, k, override) and keep x3ldGuSk delegating to
+(48, 1, k, override) so low-SM targets and existing callers stay unchanged.
+
+On sms >= 128 without an explicit TF_DSV41_X3LD_GU_SK override, keeping
+SK=4 at R=8..16 over-splits gate/up: at R=16 (P=112, 2I=2304), SK=4
+launches 8,064 CTAs (~5,302 active, ~10 waves on 188 SMs) and writes up
+to 165.2 MB of fp32 Z per 40 layers (plus matching epilogue reads).
+Scaling SK 4 -> 2 for R >= 8 and 4 -> 1 for R >= 32 (when evenly divisible
+by 64 * SK) halves R=8..16 split-K Z traffic and launched CTAs while
+keeping >= 1,412 active CTAs (~3 waves) at R=8 and >= 2,651 (~5 waves) at
+R=16, paired with reverse-ID LPT expert scheduling.
+
+Leave TF_DSV41_X3LD_EPI fixed at SK=4, keep R <= 7 and sms < 128 at SK=4,
+and let TF_DSV41_X3LD_GU_SK=4 pin the legacy SK=4 path. Note: R >= 8 on
+sms >= 128 uses a different fp32 split-K summation order (same trade-off
+as x3ldDownSk).
+---
+ zig/src/families/deepseek_v41/block_moe.zig | 30 ++++++++++++++++++---
+ 1 file changed, 26 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index 83b47e69b1..c5ea1b2a8f 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -149,10 +149,19 @@ pub fn guSkEnv() !u32 {
+ 
+ /// x3ld gate/up K splits (non-fused path): 4 when override is 0 or does not divide K / 64.
+ pub fn x3ldGuSk(k: i64, override: u32) i64 {
+-    if (override == 0) return 4;
++    return x3ldGuSkFor(48, 1, k, override);
++}
++
++/// Gate/up K splits (non-fused): on sms >= 128 without override, scales 4 -> 2 (R >= 8) and 1 (R >= 32).
++pub fn x3ldGuSkFor(sms: i64, rows: i64, k: i64, override: u32) i64 {
+     const k_unit: i64 = 16 * 4;
+-    const sk: i64 = @intCast(override);
+-    return if (k >= k_unit * sk and @rem(k, k_unit * sk) == 0) sk else 4;
++    if (override != 0) {
++        const sk: i64 = @intCast(override);
++        return if (k >= k_unit * sk and @rem(k, k_unit * sk) == 0) sk else 4;
++    }
++    if (sms < 128 or rows < 8) return 4;
++    const cand: i64 = if (rows >= 32) 1 else 2;
++    return if (k >= k_unit * cand and @rem(k, k_unit * cand) == 0) cand else 4;
+ }
+ 
+ pub fn downSkEnv() !?u32 {
+@@ -250,7 +259,7 @@ pub fn moe(e: *E, L: u32) !void {
+     const xu = try e.buf("{s}.xu", .{sc}, .f16, &.{ rows * slots, D });
+     const xd = try e.buf("{s}.xd", .{sc}, .f16, &.{ rows * slots, I });
+     // x3ld_epi.cu's down tail reduces in shared memory and strictly requires SK == 1 (exl3_block_exl3.zig).
+-    const sk_gu: i64 = if (e.o.x3ld_epi) 4 else x3ldGuSk(D, e.o.x3ld_gu_sk);
++    const sk_gu: i64 = if (e.o.x3ld_epi) 4 else x3ldGuSkFor(e.o.sms, n, D, e.o.x3ld_gu_sk);
+     const sk_dn: i64 = if (e.o.x3ld_epi) 1 else x3ldDownSk(e.o.sms, n, I, e.o.x3ld_down_sk);
+     const z_gu_p = std.math.mul(i64, P, sk_gu) catch return error.InvalidBlock;
+     const z_gu = std.math.mul(i64, z_gu_p, std.math.mul(i64, 2, I) catch return error.InvalidBlock) catch return error.InvalidBlock;
+@@ -382,3 +391,16 @@ test "x3ldPdFor enables PD=2 at R=1 only on sms >= 128 when K splits evenly" {
+     try t.expectEqual(@as(i64, 1), x3ldPdFor(188, false, 1, 5120, 4));
+     try t.expectEqual(@as(i64, 1), x3ldPdFor(188, true, 17, 5120, 4));
+ }
++
++test "x3ldGuSkFor scales down gate/up split-K at R >= 8 on sms >= 128 while preserving override and sms < 128" {
++    const t = std.testing;
++    try t.expectEqual(@as(i64, 4), x3ldGuSkFor(48, 16, 5120, 0));
++    try t.expectEqual(@as(i64, 4), x3ldGuSkFor(127, 32, 5120, 0));
++    try t.expectEqual(@as(i64, 4), x3ldGuSkFor(188, 1, 5120, 0));
++    try t.expectEqual(@as(i64, 4), x3ldGuSkFor(188, 7, 5120, 0));
++    try t.expectEqual(@as(i64, 2), x3ldGuSkFor(188, 8, 5120, 0));
++    try t.expectEqual(@as(i64, 2), x3ldGuSkFor(188, 16, 5120, 0));
++    try t.expectEqual(@as(i64, 1), x3ldGuSkFor(188, 32, 5120, 0));
++    try t.expectEqual(@as(i64, 4), x3ldGuSkFor(188, 16, 5120, 4)); // explicit override pins legacy SK=4
++    try t.expectEqual(@as(i64, 8), x3ldGuSkFor(188, 16, 5120, 8));
++}

@@ -1,0 +1,1157 @@
+From 500415cfcac9dcd60914bf5b4b7dd209676b2001 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:29:55 +0700
+Subject: [PATCH 099/106] dsv41: eliminate Linux Engram pass-2 bsearch, add
+ radix sort, SIMD decode, and fused settle
+
+---
+ .../deepseek_v41/engram_dedup_test.zig        | 219 ++++++++
+ .../deepseek_v41/engram_rows_linux.zig        | 268 +++++----
+ zig/src/families/deepseek_v41/engram_work.zig | 529 ++++++++++++++++++
+ 3 files changed, 898 insertions(+), 118 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/engram_work.zig
+
+diff --git a/zig/src/families/deepseek_v41/engram_dedup_test.zig b/zig/src/families/deepseek_v41/engram_dedup_test.zig
+index 51f1cd7048..84c11da2c2 100644
+--- a/zig/src/families/deepseek_v41/engram_dedup_test.zig
++++ b/zig/src/families/deepseek_v41/engram_dedup_test.zig
+@@ -301,3 +301,222 @@ test "engram_rows_linux: parallel decodeAll and decodeAllDedup match serial bit-
+         for (hits[0..n]) |h| try t.expectEqual(@as(u32, 1), h.load(.monotonic));
+     };
+ }
++
++test "engram_work: SIMD decode matches all 65536 LUT pairs, radix sort, gallop, scatter, and WorkerPool parity" {
++    const work = @import("engram_work.zig");
++    const eio = @import("engram_io.zig");
++    const a = t.allocator;
++    const lut = try a.create([65536]u16);
++    defer a.destroy(lut);
++    er.fillTable(lut);
++    var rec: [er.row_bytes]u8 = undefined;
++    for (0..256) |i| rec[i] = @intCast(i);
++    for (0..256) |s| {
++        @memset(rec[er.values..], @intCast(s));
++        var got: [256]u16 = undefined;
++        work.decodeRecord(lut, &rec, &got);
++        for (0..256) |b| try t.expectEqual(lut[s << 8 | b], got[b]);
++    }
++    var rng = std.Random.DefaultPrng.init(0x10c7);
++    const rand = rng.random();
++    for ([_]usize{ 0, 1, 2, 511, 512, 513, 4097 }) |n| {
++        const low = try a.alloc(u64, n);
++        defer a.free(low);
++        const low_ref = try a.alloc(u64, n);
++        defer a.free(low_ref);
++        const up = try a.alloc(u64, n);
++        defer a.free(up);
++        const up_ref = try a.alloc(u64, n);
++        defer a.free(up_ref);
++        const tmp = try a.alloc(u64, n);
++        defer a.free(tmp);
++        var max_low: u32 = 0;
++        var max_up: u32 = 0;
++        for (0..n) |i| {
++            const v: u32 = if (i % 7 == 0) 0 else if (i % 13 == 0) std.math.maxInt(u32) else rand.int(u32);
++            if (v > max_low) max_low = v;
++            low[i] = v;
++            low_ref[i] = v;
++            const k: u32 = rand.uintLessThan(u32, 256);
++            if (k > max_up) max_up = k;
++            const packed_v = (@as(u64, k) << 32) | @as(u64, @intCast(i));
++            up[i] = packed_v;
++            up_ref[i] = packed_v;
++        }
++        std.mem.sort(u64, low_ref, {}, std.sort.asc(u64));
++        work.radixSortLow32(low, tmp, max_low);
++        try t.expectEqualSlices(u64, low_ref, low);
++        std.mem.sort(u64, up_ref, {}, std.sort.asc(u64));
++        work.radixSortUpper32(up, tmp, max_up);
++        try t.expectEqualSlices(u64, up_ref, up);
++    }
++    // Single-pass 11-bit and all-zero radix edge cases.
++    var small: [600]u64 = undefined;
++    var small_tmp: [600]u64 = undefined;
++    for (&small, 0..) |*x, i| x.* = (600 - i) & 63;
++    work.radixSortLow32(&small, &small_tmp, 63);
++    for (1..small.len) |i| try t.expect(small[i - 1] <= small[i]);
++    @memset(&small, 0);
++    work.radixSortLow32(&small, &small_tmp, 0);
++    for (small) |x| try t.expectEqual(@as(u64, 0), x);
++    // Gallop search over dense and sparse ascending arrays and extents.
++    var sorted: [2048]u64 = undefined;
++    var exts: [512]eio.Extent = undefined;
++    for (&sorted, 0..) |*x, i| x.* = i * 3 + 7;
++    for (&exts, 0..) |*e, i| e.* = .{ .off = 0, .len = 512, .at = 0, .first = @intCast(i * 4), .count = 4 };
++    var rc: usize = 0;
++    var ec: usize = 0;
++    for ([_]usize{ 0, 1, 2, 19, 500, 501, 2047 }) |idx| {
++        rc = work.gallopU64(&sorted, rc, sorted[idx]);
++        try t.expectEqual(idx, rc);
++        ec = work.gallopExt(&exts, ec, rc);
++        try t.expectEqual(idx / 4, ec);
++        rc += 1;
++    }
++    // WorkerPool lazy lifecycle, inline fallback (n_workers == 0), and parallel scatter incl. single-key run.
++    var slot: ?*work.WorkerPool = null;
++    var tried = false;
++    const wp = work.WorkerPool.ensure(&slot, &tried, a).?;
++    defer wp.deinit(a);
++    try t.expectEqual(wp, work.WorkerPool.ensure(&slot, &tried, a).?);
++    var zero_pool: work.WorkerPool = .{};
++    const dim: usize = 32;
++    const total: usize = 4 * work.decode_share + 19;
++    const ord = try a.alloc(u64, total);
++    defer a.free(ord);
++    const out = try a.alloc(u16, total * dim);
++    defer a.free(out);
++    const ref = try a.alloc(u16, total * dim);
++    defer a.free(ref);
++    for ([_]bool{ true, false }) |all_same| {
++        for (ord, 0..) |*e, p| {
++            const k: u32 = if (all_same) 42 else @intCast(p % 5);
++            e.* = (@as(u64, k) << 32) | @as(u64, @intCast(p));
++        }
++        std.mem.sort(u64, ord, {}, std.sort.asc(u64));
++        @memset(out, 0);
++        @memset(ref, 0);
++        var cur = ord[0] >> 32;
++        var rp: u32 = @truncate(ord[0]);
++        for (0..dim) |j| {
++            out[@as(usize, rp) * dim + j] = @truncate(cur * 17 + j + 1);
++            ref[@as(usize, rp) * dim + j] = @truncate(cur * 17 + j + 1);
++        }
++        for (ord[1..]) |e| {
++            const k = e >> 32;
++            const p: u32 = @truncate(e);
++            if (k == cur) {
++                @memcpy(ref[@as(usize, p) * dim ..][0..dim], ref[@as(usize, rp) * dim ..][0..dim]);
++            } else {
++                cur = k;
++                rp = p;
++                for (0..dim) |j| {
++                    out[@as(usize, rp) * dim + j] = @truncate(cur * 17 + j + 1);
++                    ref[@as(usize, rp) * dim + j] = @truncate(cur * 17 + j + 1);
++                }
++            }
++        }
++        work.scatterDuplicates(wp, ord, dim, out);
++        try t.expectEqualSlices(u16, ref, out);
++        @memset(out[5 * dim ..], 0);
++        work.scatterDuplicates(&zero_pool, ord, dim, out);
++        try t.expectEqualSlices(u16, ref, out);
++    }
++}
++
++test "engram_rows_linux: fused settle, parallel eviction, >64 pending batches, and lazy zero-spawn for small decode" {
++    const a = t.allocator;
++    const io = t.io;
++    const saved = try saveDedup(a);
++    defer restoreDedup(a, saved);
++    const n_rows: usize = 6200;
++    const lo: u64 = 1000;
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const raw_file = try a.alloc(u8, @intCast(er.header_bytes + n_rows * er.row_bytes));
++    defer a.free(raw_file);
++    @memset(raw_file, 0);
++    for ([_]u64{ er.magic, 1, lo, lo + n_rows, lo + n_rows, er.row_bytes }, 0..) |v, i| std.mem.writeInt(u64, raw_file[8 * i ..][0..8], v, .little);
++    for (0..n_rows) |k| for (0..er.row_bytes) |j| {
++        raw_file[er.header_bytes + k * er.row_bytes + j] = @truncate((k *% 97 +% j *% 31 +% (j / 32) * 19) & 0xff);
++    };
++    try tmp.dir.writeFile(io, .{ .sub_path = "engram-l1-r0of2.bin", .data = raw_file });
++
++    const r = (try openRows(a, io, &tmp, .sync, 8192, "1")).?;
++    defer r.close();
++    // Small decode batch never spawns persistent workers.
++    var small_out: [32 * 256]u16 = undefined;
++    var small_ids: [32]i64 = undefined;
++    for (&small_ids, 0..) |*x, i| x.* = @intCast(lo + i);
++    try r.rows(0, &small_ids, 256, &small_out);
++    try t.expect(r.workers == null and !r.workers_tried);
++
++    // Fused large batch (2048 <= 8192/4, non-evicting) triggers persistent pool and matches LUT bits on miss + hit.
++    const batch_n: usize = 2048;
++    const ids = try a.alloc(i64, batch_n + 256);
++    defer a.free(ids);
++    for (0..batch_n) |i| ids[i] = @intCast(lo + 100 + (batch_n - 1 - i));
++    for (0..256) |i| ids[batch_n + i] = ids[i * 7];
++    const out = try a.alloc(u16, ids.len * 256);
++    defer a.free(out);
++    try r.rows(0, ids, 256, out);
++    try t.expect(r.workers != null);
++    for (r.batches.items) |b| try t.expect(!b.in_use);
++    for (ids, 0..) |id, p| {
++        const k: usize = @intCast(@as(u64, @intCast(id)) - lo);
++        const rec = raw_file[er.header_bytes + k * er.row_bytes ..][0..er.row_bytes];
++        for (0..256) |j| try t.expectEqual(r.lut[@as(usize, rec[256 + j / 32]) << 8 | rec[j]], out[p * 256 + j]);
++    }
++    const out2 = try a.alloc(u16, ids.len * 256);
++    defer a.free(out2);
++    const misses_before = r.stats.misses;
++    try r.rows(0, ids, 256, out2);
++    try t.expectEqual(misses_before, r.stats.misses);
++    try t.expectEqualSlices(u16, out, out2);
++
++    // Fill remaining cache and force parallel eviction settle (2048 > 8192 - used).
++    const r_ev = (try openRows(a, io, &tmp, .sync, 8192, "1")).?;
++    defer r_ev.close();
++    const fill_ids = try a.alloc(i64, batch_n);
++    defer a.free(fill_ids);
++    const fill_out = try a.alloc(u16, batch_n * 32);
++    defer a.free(fill_out);
++    for (0..2) |blk| {
++        for (0..batch_n) |i| fill_ids[i] = @intCast(lo + blk * batch_n + i);
++        try r_ev.rows(0, fill_ids, 32, fill_out);
++    }
++    r_ev.tables[0].used = 7000;
++    for (0..batch_n) |i| fill_ids[i] = @intCast(lo + 4096 + i);
++    try r_ev.rows(0, fill_ids, 32, fill_out);
++    for (fill_ids, 0..) |id, p| {
++        const k: usize = @intCast(@as(u64, @intCast(id)) - lo);
++        const rec = raw_file[er.header_bytes + k * er.row_bytes ..][0..er.row_bytes];
++        for (0..32) |j| try t.expectEqual(r_ev.lut[@as(usize, rec[256]) << 8 | rec[j]], fill_out[p * 32 + j]);
++    }
++
++    // Non-dedup 2048-row batch (Spark path) also exercises parallel contiguous settleCopyContig.
++    const r_pl = (try openRows(a, io, &tmp, .sync, 8192, "0")).?;
++    defer r_pl.close();
++    try r_pl.rows(0, fill_ids, 32, fill_out);
++    for (fill_ids, 0..) |id, p| {
++        const k: usize = @intCast(@as(u64, @intCast(id)) - lo);
++        const rec = raw_file[er.header_bytes + k * er.row_bytes ..][0..er.row_bytes];
++        for (0..32) |j| try t.expectEqual(r_pl.lut[@as(usize, rec[256]) << 8 | rec[j]], fill_out[p * 32 + j]);
++    }
++
++    // >64 distinct pending batches (70) exercise the heap cursor path in resolvePending.
++    const rp = (try openRows(a, io, &tmp, .pool, 4096, "0")).?;
++    defer rp.close();
++    var all70: [70]i64 = undefined;
++    for (&all70, 0..) |*x, i| {
++        x.* = @intCast(lo + i);
++        try rp.issue(0, x[0..1]);
++    }
++    var out70: [70 * 32]u16 = undefined;
++    try rp.rows(0, &all70, 32, &out70);
++    for (all70, 0..) |id, p| {
++        const k: usize = @intCast(@as(u64, @intCast(id)) - lo);
++        const rec = raw_file[er.header_bytes + k * er.row_bytes ..][0..er.row_bytes];
++        for (0..32) |j| try t.expectEqual(rp.lut[@as(usize, rec[256]) << 8 | rec[j]], out70[p * 32 + j]);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/engram_rows_linux.zig b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+index 82ff8af2cc..325c8f478a 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -13,10 +13,12 @@ const merge_gap = format.merge_gap;
+ const page = format.page;
+ const fillTable = format.fillTable;
+ const engram_io = @import("engram_io.zig");
++const work = @import("engram_work.zig");
+ const Batch = engram_io.Batch;
+ const Table = engram_io.Table;
+ const Pool = engram_io.Pool;
+ const Aio = engram_io.Aio;
++const map_prefetch = engram_io.map_prefetch;
+ pub const pollEnv = engram_io.pollEnv;
+ pub const aioEnv = engram_io.aioEnv;
+ pub const reapBatchEnv = engram_io.reapBatchEnv;
+@@ -55,6 +57,12 @@ pub const Rows = struct {
+     rep: std.ArrayList(u32) = .empty,
+     recs: std.ArrayList([*]const u8) = .empty,
+     want: std.ArrayList(u32) = .empty,
++    sort_tmp: std.ArrayList(u64) = .empty,
++    pend: std.ArrayList(u32) = .empty,
++    slot_out: std.ArrayList(u32) = .empty,
++    /// Persistent decode/scatter/settle workers lazily started on first large batch.
++    workers: ?*work.WorkerPool = null,
++    workers_tried: bool = false,
+     /// Reusable page-aligned O_DIRECT staging buffers enabled when TF_DSV41_PREFETCH_AHEAD=1 (0 when off).
+     spares: [max_spare_bufs][]align(page) u8 = @splat(&.{}),
+     spare_len: usize = 0,
+@@ -147,6 +155,10 @@ pub const Rows = struct {
+         r.rep.deinit(r.gpa);
+         r.recs.deinit(r.gpa);
+         r.want.deinit(r.gpa);
++        r.sort_tmp.deinit(r.gpa);
++        r.pend.deinit(r.gpa);
++        r.slot_out.deinit(r.gpa);
++        if (r.workers) |wp| wp.deinit(r.gpa);
+         r.gpa.destroy(r.lut);
+         r.gpa.destroy(r);
+     }
+@@ -169,15 +181,32 @@ pub const Rows = struct {
+     /// Sorted unique `idx` into r.uniq (checked against the shard's range).
+     pub fn unique(r: anytype, t: *const Table, idx: []const i64) !void {
+         r.uniq.clearRetainingCapacity();
++        if (idx.len == 0) return;
+         try r.uniq.ensureTotalCapacity(r.gpa, idx.len);
++        const lo = t.h.lo;
++        const hi = t.h.hi;
++        var max_local: u64 = 0;
+         for (idx) |i| {
+-            if (i < 0 or @as(u64, @intCast(i)) < t.h.lo or @as(u64, @intCast(i)) >= t.h.hi) return error.EngramRowOutsideShard;
+-            r.uniq.appendAssumeCapacity(@intCast(i));
++            if (i < 0 or @as(u64, @intCast(i)) < lo or @as(u64, @intCast(i)) >= hi) return error.EngramRowOutsideShard;
++            const local = @as(u64, @intCast(i)) - lo;
++            if (local > max_local) max_local = local;
++            r.uniq.appendAssumeCapacity(local);
+         }
+-        std.mem.sort(u64, r.uniq.items, {}, std.sort.asc(u64));
++        var sorted = false;
++        if (comptime @hasField(@TypeOf(r.*), "sort_tmp")) {
++            if (idx.len >= work.radix_min and max_local <= std.math.maxInt(u32)) {
++                if (r.sort_tmp.resize(r.gpa, idx.len)) |_| {
++                    work.radixSortLow32(r.uniq.items, r.sort_tmp.items[0..idx.len], @intCast(max_local));
++                    sorted = true;
++                } else |_| {}
++            }
++        }
++        if (!sorted) std.mem.sort(u64, r.uniq.items, {}, std.sort.asc(u64));
+         var m: usize = 0;
+-        for (r.uniq.items) |x| if (m == 0 or r.uniq.items[m - 1] != x) {
+-            r.uniq.items[m] = x;
++        var prev: u64 = std.math.maxInt(u64);
++        for (r.uniq.items) |local| if (m == 0 or prev != local) {
++            prev = local;
++            r.uniq.items[m] = lo + local;
+             m += 1;
+         };
+         r.uniq.shrinkRetainingCapacity(m);
+@@ -194,15 +223,29 @@ pub const Rows = struct {
+         r.rep.clearRetainingCapacity();
+         if (idx.len == 0) return true;
+         try r.ord.ensureTotalCapacity(r.gpa, idx.len);
++        const lo = t.h.lo;
++        const hi = t.h.hi;
++        var max_hi: u32 = 0;
+         for (idx, 0..) |i, p| {
+-            if (i < 0 or @as(u64, @intCast(i)) < t.h.lo or @as(u64, @intCast(i)) >= t.h.hi) return error.EngramRowOutsideShard;
+-            r.ord.appendAssumeCapacity(((@as(u64, @intCast(i)) - t.h.lo) << 32) | @as(u64, @intCast(p)));
++            if (i < 0 or @as(u64, @intCast(i)) < lo or @as(u64, @intCast(i)) >= hi) return error.EngramRowOutsideShard;
++            const local: u32 = @intCast(@as(u64, @intCast(i)) - lo);
++            if (local > max_hi) max_hi = local;
++            r.ord.appendAssumeCapacity((@as(u64, local) << 32) | @as(u64, @intCast(p)));
+         }
+-        std.mem.sort(u64, r.ord.items, {}, std.sort.asc(u64));
++        var sorted = false;
++        if (comptime @hasField(@TypeOf(r.*), "sort_tmp")) {
++            if (idx.len >= work.radix_min) {
++                if (r.sort_tmp.resize(r.gpa, idx.len)) |_| {
++                    work.radixSortUpper32(r.ord.items, r.sort_tmp.items[0..idx.len], max_hi);
++                    sorted = true;
++                } else |_| {}
++            }
++        }
++        if (!sorted) std.mem.sort(u64, r.ord.items, {}, std.sort.asc(u64));
+         try r.uniq.ensureTotalCapacity(r.gpa, idx.len);
+         try r.rep.ensureTotalCapacity(r.gpa, idx.len);
+         for (r.ord.items) |entry| {
+-            const x = t.h.lo + (entry >> 32);
++            const x = lo + (entry >> 32);
+             if (r.uniq.items.len == 0 or r.uniq.items[r.uniq.items.len - 1] != x) {
+                 r.uniq.appendAssumeCapacity(x);
+                 r.rep.appendAssumeCapacity(@truncate(entry));
+@@ -217,13 +260,17 @@ pub const Rows = struct {
+         try r.unique(t, idx);
+         try engram_io.recover(r);
+         var m: usize = 0;
+-        for (r.uniq.items) |x| if (!t.map.contains(x)) {
+-            r.uniq.items[m] = x;
+-            m += 1;
+-        };
++        const u = r.uniq.items;
++        for (u, 0..) |x, k| {
++            if (k + map_prefetch < u.len) t.map.prefetchRead(u[k + map_prefetch]);
++            if (!t.map.contains(x)) {
++                u[m] = x;
++                m += 1;
++            }
++        }
+         if (m == 0) return;
+         r.stats.issued += m;
+-        _ = try r.start(@intCast(li), r.uniq.items[0..m], false);
++        _ = try r.start(@intCast(li), u[0..m], false);
+     }
+     const start = engram_io.start;
+ 
+@@ -365,18 +412,12 @@ pub const Rows = struct {
+                 if (li == b.table) b.unread += 1;
+                 continue;
+             }
+-            for (b.rows, 0..) |x, k| {
+-                if (!keep) {
++            if (!keep) {
++                for (b.rows, 0..) |x, k| {
++                    if (k + map_prefetch < b.rows.len) t.map.prefetchWrite(b.rows[k + map_prefetch]);
+                     t.drop(x);
+-                    continue;
+                 }
+-                const s = t.take();
+-                @memcpy(t.recs[s * row_bytes ..][0..row_bytes], b.record(k, t.h.lo));
+-                t.ids[s] = x;
+-                t.front(s);
+-                // the entry is this batch's (a row is in one batch at most; evictions only remove ready entries)
+-                t.map.getPtr(x).?.* = .{ .ready = s };
+-            }
++            } else work.settleBatchKeep(r, poolFor(r, b.rows.len), t, b);
+             r.gpa.free(b.rows);
+             r.gpa.free(b.ext);
+             if (@hasDecl(@TypeOf(r.*), "releaseBuf")) r.releaseBuf(b.buf, b.failed) else r.gpa.free(b.buf);
+@@ -402,137 +443,128 @@ pub const Rows = struct {
+         const u = r.uniq.items;
+         try r.recs.resize(r.gpa, u.len);
+         r.want.clearRetainingCapacity();
++        errdefer for (r.want.items) |bi| {
++            r.batches.items[bi].taken = 0;
++        };
++        const has_pend = comptime @hasField(@TypeOf(r.*), "pend");
++        var pend_local: []u32 = &.{};
++        defer if (!has_pend and pend_local.len > 0) r.gpa.free(pend_local);
++        const pend: []u32 = if (has_pend) blk: {
++            try r.pend.resize(r.gpa, u.len);
++            break :blk r.pend.items;
++        } else blk: {
++            pend_local = try r.gpa.alloc(u32, u.len);
++            break :blk pend_local;
++        };
++        const ready_tag: u32 = work.none;
++        const miss_tag: u32 = work.none - 1;
+         // cached records now; in-flight ones after their batches; the rest read as one batch
+         var miss: std.ArrayList(u64) = .empty;
+         defer miss.deinit(r.gpa);
+         for (u, 0..) |x, k| {
++            if (k + map_prefetch < u.len) t.map.prefetchRead(u[k + map_prefetch]);
+             if (t.map.get(x)) |e| switch (e) {
+                 .ready => |s| {
+                     r.recs.items[k] = t.recs[s * row_bytes ..].ptr;
+                     t.unlink(s);
+                     t.front(s);
+                     r.stats.hits += 1;
++                    pend[k] = ready_tag;
+                 },
+                 .pending => |bi| {
+                     r.batches.items[bi].taken += 1;
+-                    if (std.mem.indexOfScalar(u32, r.want.items, bi) == null) try r.want.append(r.gpa, bi);
++                    const wi = std.mem.indexOfScalar(u32, r.want.items, bi) orelse blk: {
++                        try r.want.append(r.gpa, bi);
++                        break :blk r.want.items.len - 1;
++                    };
++                    pend[k] = @intCast(wi);
+                     r.stats.waited += 1;
+                 },
+-            } else try miss.append(r.gpa, x);
++            } else {
++                try miss.append(r.gpa, x);
++                pend[k] = miss_tag;
++            }
+         }
++        var miss_wi: ?usize = null;
+         if (miss.items.len > 0) {
+             r.stats.misses += miss.items.len;
+             const bi = try r.start(@intCast(li), miss.items, true);
+             r.batches.items[bi].read = true;
++            miss_wi = r.want.items.len;
+             try r.want.append(r.gpa, bi);
+         }
++        const can_fuse = comptime has_dedup and @hasField(@TypeOf(r.*), "slot_out") and @hasField(@TypeOf(r.*), "workers");
++        var fused_wi: ?usize = null;
+         const t0 = nowNs();
+-        for (r.want.items) |bi| {
++        for (r.want.items, 0..) |bi, wi| {
+             try r.wait(bi);
+             const b = &r.batches.items[bi];
++            const matched: usize = if (miss_wi != null and wi == miss_wi.?) miss.items.len else b.taken;
+             if (2 * @as(usize, b.taken) >= b.rows.len) b.read = true;
+             b.taken = 0;
++            if (can_fuse) {
++                if (fused_wi == null and indexed and dim > 0 and !b.failed and b.rows.len > 0 and b.rows.len <= r.cap / 4 and matched == b.rows.len and b.rows.len <= t.ids.len - t.used) fused_wi = wi;
++            }
+         }
+         r.stats.wait_ns += nowNs() - t0;
+-        for (u, 0..) |x, k| switch (t.map.get(x).?) {
+-            .ready => {},
+-            .pending => |bi| {
+-                const b = &r.batches.items[bi];
+-                r.recs.items[k] = b.record(std.sort.binarySearch(u64, b.rows, x, orderU64).?, t.h.lo).ptr;
+-            },
++        var cur_stack: [64][2]usize = undefined;
++        var cur_heap: [][2]usize = &.{};
++        defer if (cur_heap.len > 0) r.gpa.free(cur_heap);
++        const curs: [][2]usize = if (r.want.items.len <= cur_stack.len) cur_stack[0..r.want.items.len] else blk: {
++            cur_heap = try r.gpa.alloc([2]usize, r.want.items.len);
++            break :blk cur_heap;
+         };
+-        // every position: its record's values through the table (scale byte of each 32 values, then the e4m3 byte)
+-        if (has_dedup) {
+-            if (indexed) {
+-                if (u.len > 0) {
+-                    decodeAllDedup(r.lut, r.recs.items, r.rep.items, dim, out);
+-                    r.stats.decoded += u.len;
+-                    if (u.len < idx.len) {
+-                        var cur = r.ord.items[0] >> 32;
+-                        var rep_pos: u32 = @truncate(r.ord.items[0]);
+-                        for (r.ord.items[1..]) |entry| {
+-                            const key = entry >> 32;
+-                            const pos: u32 = @truncate(entry);
+-                            if (key == cur) {
+-                                @memcpy(out[@as(usize, pos) * dim ..][0..dim], out[@as(usize, rep_pos) * dim ..][0..dim]);
+-                            } else {
+-                                cur = key;
+-                                rep_pos = pos;
+-                            }
+-                        }
+-                    }
++        @memset(curs, .{ 0, 0 });
++        const fused_s0: u32 = t.used;
++        var slots_out: []u32 = &.{};
++        if (can_fuse) {
++            if (fused_wi != null) {
++                if (r.slot_out.resize(r.gpa, u.len)) |_| {
++                    slots_out = r.slot_out.items;
++                } else |_| {
++                    fused_wi = null;
+                 }
+-                r.settle(li);
+-                return;
+             }
+         }
+-        decodeAll(r.lut, idx, u, r.recs.items, dim, out);
++        if (r.want.items.len > 0) work.resolvePending(u, pend, r.want.items, r.batches.items, t.h.lo, miss_wi, fused_wi, fused_s0, curs, r.recs.items, slots_out);
++        if (has_dedup) if (indexed) {
++            if (u.len > 0) {
++                const wp = poolFor(r, u.len);
++                var fused = false;
++                if (can_fuse) if (fused_wi) |fwi| {
++                    const fb = &r.batches.items[r.want.items[fwi]];
++                    work.linkContig(t, fb.rows, fused_s0);
++                    work.decodeDedupFused(wp, r.lut, u, r.recs.items, r.rep.items, slots_out, t.recs, &t.map, dim, out);
++                    if (r.pool) |p| p.lock();
++                    r.gpa.free(fb.rows);
++                    r.gpa.free(fb.ext);
++                    r.releaseBuf(fb.buf, false);
++                    fb.in_use = false;
++                    if (r.pool) |p| p.unlock();
++                    fused = true;
++                };
++                if (!fused) work.decodeDedup(wp, r.lut, r.recs.items, r.rep.items, dim, out);
++                r.stats.decoded += u.len;
++                if (u.len < idx.len) work.scatterDuplicates(poolFor(r, r.ord.items.len), r.ord.items, dim, out);
++            }
++            r.settle(li);
++            return;
++        };
++        work.decodePlain(poolFor(r, idx.len), r.lut, idx, u, r.recs.items, dim, out);
+         r.stats.decoded += idx.len;
+         r.settle(li);
+     }
+ };
+ 
+-pub const decode_share = 1024;
+-pub const decode_threads = 8;
+-
+-inline fn decodeRecord(lut: *const [65536]u16, rec: [*]const u8, out_row: []u16) void {
+-    for (out_row, 0..) |*v, j| v.* = lut[@as(usize, rec[values + j / 32]) << 8 | rec[j]];
++fn poolFor(r: anytype, len: usize) ?*work.WorkerPool {
++    if (comptime !@hasField(@TypeOf(r.*), "workers")) return null;
++    if (len < 2 * decode_share) return null;
++    return work.WorkerPool.ensure(&r.workers, &r.workers_tried, r.gpa);
+ }
+ 
+-pub fn spawnDecode(comptime work: anytype, ctx: anytype, p0: usize, p1: usize) ?std.Thread {
+-    // 1 MiB leaves room for process TLS and 64 KiB-page PTHREAD_STACK_MIN; null falls back inline.
+-    return std.Thread.spawn(.{ .stack_size = 1 << 20 }, work, .{ ctx, p0, p1 }) catch null;
+-}
+-
+-pub fn runDecode(len: usize, dim: usize, comptime work: anytype, ctx: anytype, comptime spawn: anytype) void {
+-    if (dim == 0 or len == 0) return;
+-    const n = @min(decode_threads, len / decode_share);
+-    if (n < 2) return work(ctx, 0, len);
+-    var threads: [decode_threads]?std.Thread = @splat(null);
+-    const per = (len + n - 1) / n;
+-    for (1..n) |k| threads[k] = spawn(work, ctx, @min(len, k * per), @min(len, (k + 1) * per));
+-    work(ctx, 0, per);
+-    for (1..n) |k| if (threads[k] == null) work(ctx, @min(len, k * per), @min(len, (k + 1) * per));
+-    for (1..n) |k| if (threads[k]) |t| t.join();
+-}
+-
+-/// Decodes unique records into pairwise-disjoint `rep` positions on up to `decode_threads` threads.
+-pub fn decodeAllDedup(lut: *const [65536]u16, recs: []const [*]const u8, rep: []const u32, dim: usize, out: []u16) void {
+-    std.debug.assert(recs.len == rep.len);
+-    const Ctx = struct {
+-        lut: *const [65536]u16,
+-        recs: []const [*]const u8,
+-        rep: []const u32,
+-        dim: usize,
+-        out: []u16,
+-        fn run(c: @This(), p0: usize, p1: usize) void {
+-            for (c.recs[p0..p1], c.rep[p0..p1]) |rec, rep_pos| {
+-                decodeRecord(c.lut, rec, c.out[@as(usize, rep_pos) * c.dim ..][0..c.dim]);
+-            }
+-        }
+-    };
+-    runDecode(recs.len, dim, Ctx.run, Ctx{ .lut = lut, .recs = recs, .rep = rep, .dim = dim, .out = out }, spawnDecode);
+-}
+-
+-/// Decodes every position's record into its disjoint output row on up to `decode_threads` threads.
+-pub fn decodeAll(lut: *const [65536]u16, idx: []const i64, u: []const u64, recs: []const [*]const u8, dim: usize, out: []u16) void {
+-    const Ctx = struct {
+-        lut: *const [65536]u16,
+-        idx: []const i64,
+-        u: []const u64,
+-        recs: []const [*]const u8,
+-        dim: usize,
+-        out: []u16,
+-        fn run(c: @This(), p0: usize, p1: usize) void {
+-            for (c.idx[p0..p1], p0..) |i, p| {
+-                const rec = c.recs[std.sort.binarySearch(u64, c.u, @as(u64, @intCast(i)), orderU64).?];
+-                decodeRecord(c.lut, rec, c.out[p * c.dim ..][0..c.dim]);
+-            }
+-        }
+-    };
+-    runDecode(idx.len, dim, Ctx.run, Ctx{ .lut = lut, .idx = idx, .u = u, .recs = recs, .dim = dim, .out = out }, spawnDecode);
+-}
+-
+-fn orderU64(a: u64, b: u64) std.math.Order {
+-    return std.math.order(a, b);
+-}
++pub const decode_share = work.decode_share;
++pub const decode_threads = work.decode_threads;
++pub const spawnDecode = work.spawnDecode;
++pub const runDecode = work.runDecode;
++pub const decodeAllDedup = work.decodeAllDedup;
++pub const decodeAll = work.decodeAll;
+diff --git a/zig/src/families/deepseek_v41/engram_work.zig b/zig/src/families/deepseek_v41/engram_work.zig
+new file mode 100644
+index 0000000000..a2019d7265
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_work.zig
+@@ -0,0 +1,529 @@
++//! Linux Engram host workers: persistent pool, SIMD E4M3FN->BF16 decode, LSD radix sort, scatter, and settle copy.
++const std = @import("std");
++const format = @import("engram_rows.zig");
++const engram_io = @import("engram_io.zig");
++const RecordMap = engram_io.RecordMap;
++const Extent = engram_io.Extent;
++const header_bytes = format.header_bytes;
++const row_bytes = format.row_bytes;
++const values = format.values;
++const map_prefetch = engram_io.map_prefetch;
++
++pub const decode_share = 1024;
++pub const decode_threads = 8;
++pub const radix_min = 512;
++pub const none: u32 = std.math.maxInt(u32);
++
++pub const WorkFn = *const fn (*const anyopaque, usize, usize) void;
++
++/// Persistent bounded worker pool lazily created on first large Linux Engram batch; falls back inline on failure.
++pub const WorkerPool = struct {
++    const max_workers = decode_threads - 1;
++
++    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
++    cv_go: std.c.pthread_cond_t = .{},
++    cv_done: std.c.pthread_cond_t = .{},
++    threads: [max_workers]std.Thread = undefined,
++    n_workers: usize = 0,
++    gen: u64 = 0,
++    pending: usize = 0,
++    stop: bool = false,
++    func: WorkFn = undefined,
++    ctx: *const anyopaque = undefined,
++    total_len: usize = 0,
++    active_n: usize = 0,
++
++    pub fn ensure(slot: *?*WorkerPool, tried: *bool, gpa: std.mem.Allocator) ?*WorkerPool {
++        if (slot.*) |p| return p;
++        if (tried.*) return null;
++        tried.* = true;
++        const p = gpa.create(WorkerPool) catch return null;
++        p.* = .{};
++        for (0..max_workers) |i| {
++            p.threads[i] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, worker, .{ p, i + 1 }) catch break;
++            p.n_workers += 1;
++        }
++        slot.* = p;
++        return p;
++    }
++
++    pub fn deinit(p: *WorkerPool, gpa: std.mem.Allocator) void {
++        _ = std.c.pthread_mutex_lock(&p.mu);
++        p.stop = true;
++        _ = std.c.pthread_cond_broadcast(&p.cv_go);
++        _ = std.c.pthread_mutex_unlock(&p.mu);
++        for (p.threads[0..p.n_workers]) |t| t.join();
++        gpa.destroy(p);
++    }
++
++    fn worker(p: *WorkerPool, tid: usize) void {
++        var seen: u64 = 0;
++        while (true) {
++            _ = std.c.pthread_mutex_lock(&p.mu);
++            while (p.gen == seen and !p.stop) _ = std.c.pthread_cond_wait(&p.cv_go, &p.mu);
++            if (p.stop) {
++                _ = std.c.pthread_mutex_unlock(&p.mu);
++                return;
++            }
++            seen = p.gen;
++            const active = tid < p.active_n;
++            const f = p.func;
++            const c = p.ctx;
++            const len = p.total_len;
++            const an = p.active_n;
++            _ = std.c.pthread_mutex_unlock(&p.mu);
++            if (active) {
++                const per = (len + an - 1) / an;
++                const p0 = @min(len, tid * per);
++                const p1 = @min(len, (tid + 1) * per);
++                if (p0 < p1) f(c, p0, p1);
++                _ = std.c.pthread_mutex_lock(&p.mu);
++                p.pending -= 1;
++                const last = p.pending == 0;
++                _ = std.c.pthread_mutex_unlock(&p.mu);
++                if (last) _ = std.c.pthread_cond_signal(&p.cv_done);
++            }
++        }
++    }
++
++    pub fn run(self: ?*WorkerPool, len: usize, min_share: usize, f: WorkFn, ctx: *const anyopaque) void {
++        if (len == 0) return;
++        const want = @min(decode_threads, len / min_share);
++        if (want < 2) return f(ctx, 0, len);
++        const p = self orelse return f(ctx, 0, len);
++        const an = @min(want, p.n_workers + 1);
++        if (an < 2) return f(ctx, 0, len);
++        _ = std.c.pthread_mutex_lock(&p.mu);
++        p.func = f;
++        p.ctx = ctx;
++        p.total_len = len;
++        p.active_n = an;
++        p.pending = an - 1;
++        p.gen += 1;
++        _ = std.c.pthread_cond_broadcast(&p.cv_go);
++        _ = std.c.pthread_mutex_unlock(&p.mu);
++        const per = (len + an - 1) / an;
++        f(ctx, 0, @min(len, per));
++        _ = std.c.pthread_mutex_lock(&p.mu);
++        while (p.pending > 0) _ = std.c.pthread_cond_wait(&p.cv_done, &p.mu);
++        _ = std.c.pthread_mutex_unlock(&p.mu);
++    }
++};
++
++fn radixSort32(src: []u64, tmp: []u64, max_key: u32, comptime base_shift: u6) void {
++    const n = src.len;
++    if (n < 2) return;
++    var a = src;
++    var b = tmp[0..n];
++    inline for (.{ .{ 0, 11 }, .{ 11, 11 }, .{ 22, 10 } }) |spec| {
++        const key_shift: u5 = spec[0];
++        const bits = spec[1];
++        if (key_shift == 0 or (max_key >> key_shift) != 0) {
++            const shift: u6 = base_shift + key_shift;
++            const buckets = 1 << bits;
++            const mask: u64 = buckets - 1;
++            var cnt: [buckets]u32 = @splat(0);
++            for (a) |v| cnt[@intCast((v >> shift) & mask)] += 1;
++            var sum: u32 = 0;
++            for (&cnt) |*c| {
++                const x = c.*;
++                c.* = sum;
++                sum += x;
++            }
++            for (a) |v| {
++                const d: usize = @intCast((v >> shift) & mask);
++                b[cnt[d]] = v;
++                cnt[d] += 1;
++            }
++            std.mem.swap([]u64, &a, &b);
++        }
++    }
++    if (a.ptr != src.ptr) @memcpy(src, a);
++}
++
++/// Stable ascending LSD radix sort on the lower 32 bits of `src` (caller guarantees upper 32 bits are 0).
++pub fn radixSortLow32(src: []u64, tmp: []u64, max_key: u32) void {
++    radixSort32(src, tmp, max_key, 0);
++}
++
++/// Stable ascending LSD radix sort on the upper 32 bits of `src` (preserves ascending lower-32-bit ties).
++pub fn radixSortUpper32(src: []u64, tmp: []u64, max_hi: u32) void {
++    radixSort32(src, tmp, max_hi, 32);
++}
++
++/// Galloping search for `target` known to reside in sorted ascending `sorted[start..]`.
++pub inline fn gallopU64(sorted: []const u64, start: usize, target: u64) usize {
++    if (sorted[start] == target) return start;
++    var lo = start + 1;
++    var step: usize = 1;
++    while (step < sorted.len - lo and sorted[lo + step] < target) {
++        lo += step + 1;
++        step <<= 1;
++    }
++    var hi = lo + @min(step + 1, sorted.len - lo);
++    while (lo < hi) {
++        const mid = lo + (hi - lo) / 2;
++        if (sorted[mid] < target) lo = mid + 1 else hi = mid;
++    }
++    return lo;
++}
++
++/// Galloping search for the unique extent covering sorted `row_idx` starting at `start`.
++pub inline fn gallopExt(ext: []const Extent, start: usize, row_idx: usize) usize {
++    const n = ext.len;
++    if (start + 1 >= n or ext[start + 1].first > row_idx) return start;
++    if (start + 2 >= n or ext[start + 2].first > row_idx) return start + 1;
++    var lo = start + 2;
++    var step: usize = 2;
++    while (step < n - lo and ext[lo + step].first <= row_idx) {
++        lo += step;
++        step <<= 1;
++    }
++    var hi = lo + @min(step, n - lo);
++    while (hi - lo > 1) {
++        const mid = lo + (hi - lo) / 2;
++        if (ext[mid].first <= row_idx) lo = mid else hi = mid;
++    }
++    return lo;
++}
++
++const V16u16 = @Vector(16, u16);
++const V16u4 = @Vector(16, u4);
++
++inline fn decodeHalf16(raw: *const [16]u8, s: u8) V16u16 {
++    const b8: @Vector(16, u8) = raw.*;
++    const b: V16u16 = b8;
++    const sign = (b & @as(V16u16, @splat(0x80))) << @as(V16u4, @splat(8));
++    const mag = b & @as(V16u16, @splat(0x7f));
++    const bias_shift: u16 = @as(u16, s - 7) << 7;
++    const normal = sign | ((mag << @as(V16u4, @splat(4))) +% @as(V16u16, @splat(bias_shift)));
++    const lz: V16u16 = @clz(mag);
++    const sh: V16u4 = @intCast(lz -| @as(V16u16, @splat(8)));
++    const mant = (mag << sh) & @as(V16u16, @splat(0x70));
++    const sub_exp = (@as(V16u16, @splat(@as(u16, s) +% 6)) -% lz) << @as(V16u4, @splat(7));
++    var r = @select(u16, mag < @as(V16u16, @splat(8)), sign | sub_exp | mant, normal);
++    r = @select(u16, mag == @as(V16u16, @splat(0)), sign, r);
++    return @select(u16, mag == @as(V16u16, @splat(0x7f)), @as(V16u16, @splat(0xFFFF)), r);
++}
++
++/// Bit-exact E4M3FN + UE8M0 -> BF16 decode matching `lut[scale << 8 | code]` for all 65,536 pairs (`len % 32 == 0`).
++pub inline fn decodeRecord(lut: *const [65536]u16, rec: [*]const u8, out_row: []u16) void {
++    const groups = out_row.len / 32;
++    for (0..groups) |g| {
++        const s = rec[values + g];
++        const base = g * 32;
++        if (s >= 10 and s <= 246) {
++            out_row[base..][0..16].* = decodeHalf16(rec[base..][0..16], s);
++            out_row[base + 16 ..][0..16].* = decodeHalf16(rec[base + 16 ..][0..16], s);
++        } else {
++            const rl = lut[@as(usize, s) << 8 ..][0..256];
++            for (0..32) |j| out_row[base + j] = rl[rec[base + j]];
++        }
++    }
++}
++
++pub fn decodeDedup(pool: ?*WorkerPool, lut: *const [65536]u16, recs: []const [*]const u8, rep: []const u32, dim: usize, out: []u16) void {
++    if (dim == 0 or recs.len == 0) return;
++    const Ctx = struct {
++        lut: *const [65536]u16,
++        recs: []const [*]const u8,
++        rep: []const u32,
++        dim: usize,
++        out: []u16,
++        fn run(ptr: *const anyopaque, p0: usize, p1: usize) void {
++            const c: *const @This() = @ptrCast(@alignCast(ptr));
++            for (c.recs[p0..p1], c.rep[p0..p1]) |rec, rp| {
++                decodeRecord(c.lut, rec, c.out[@as(usize, rp) * c.dim ..][0..c.dim]);
++            }
++        }
++    };
++    const ctx: Ctx = .{ .lut = lut, .recs = recs, .rep = rep, .dim = dim, .out = out };
++    WorkerPool.run(pool, recs.len, decode_share, Ctx.run, &ctx);
++}
++
++/// Fused dedup decode + cache record copy + in-place `RecordMap` `.ready` update in a single pass over `recs`.
++pub fn decodeDedupFused(
++    pool: ?*WorkerPool,
++    lut: *const [65536]u16,
++    u: []const u64,
++    recs: []const [*]const u8,
++    rep: []const u32,
++    slots: []const u32,
++    t_recs: []u8,
++    map: *RecordMap,
++    dim: usize,
++    out: []u16,
++) void {
++    const Ctx = struct {
++        lut: *const [65536]u16,
++        u: []const u64,
++        recs: []const [*]const u8,
++        rep: []const u32,
++        slots: []const u32,
++        t_recs: []u8,
++        map: *RecordMap,
++        dim: usize,
++        out: []u16,
++        fn run(ptr: *const anyopaque, p0: usize, p1: usize) void {
++            const c: *const @This() = @ptrCast(@alignCast(ptr));
++            for (p0..p1) |k| {
++                if (k + 4 < p1) @prefetch(c.recs[k + 4], .{ .rw = .read, .locality = 1, .cache = .data });
++                if (k + map_prefetch < p1 and c.slots[k + map_prefetch] != none) c.map.prefetchWrite(c.u[k + map_prefetch]);
++                const rec = c.recs[k];
++                decodeRecord(c.lut, rec, c.out[@as(usize, c.rep[k]) * c.dim ..][0..c.dim]);
++                const dst_s = c.slots[k];
++                if (dst_s != none) {
++                    @memcpy(c.t_recs[@as(usize, dst_s) * row_bytes ..][0..row_bytes], rec[0..row_bytes]);
++                    c.map.setExisting(c.u[k], .{ .ready = dst_s });
++                }
++            }
++        }
++    };
++    const ctx: Ctx = .{ .lut = lut, .u = u, .recs = recs, .rep = rep, .slots = slots, .t_recs = t_recs, .map = map, .dim = dim, .out = out };
++    WorkerPool.run(pool, u.len, decode_share, Ctx.run, &ctx);
++}
++
++fn orderU64(a: u64, b: u64) std.math.Order {
++    return std.math.order(a, b);
++}
++
++pub fn decodePlain(pool: ?*WorkerPool, lut: *const [65536]u16, idx: []const i64, u: []const u64, recs: []const [*]const u8, dim: usize, out: []u16) void {
++    if (dim == 0 or idx.len == 0) return;
++    const Ctx = struct {
++        lut: *const [65536]u16,
++        idx: []const i64,
++        u: []const u64,
++        recs: []const [*]const u8,
++        dim: usize,
++        out: []u16,
++        fn run(ptr: *const anyopaque, p0: usize, p1: usize) void {
++            const c: *const @This() = @ptrCast(@alignCast(ptr));
++            for (c.idx[p0..p1], p0..) |i, p| {
++                const rec = c.recs[std.sort.binarySearch(u64, c.u, @as(u64, @intCast(i)), orderU64).?];
++                decodeRecord(c.lut, rec, c.out[p * c.dim ..][0..c.dim]);
++            }
++        }
++    };
++    const ctx: Ctx = .{ .lut = lut, .idx = idx, .u = u, .recs = recs, .dim = dim, .out = out };
++    WorkerPool.run(pool, idx.len, decode_share, Ctx.run, &ctx);
++}
++
++/// Scatters decoded representative rows to duplicate positions across disjoint output rows in parallel.
++pub fn scatterDuplicates(pool: ?*WorkerPool, ord: []const u64, dim: usize, out: []u16) void {
++    if (dim == 0 or ord.len < 2) return;
++    const Ctx = struct {
++        ord: []const u64,
++        dim: usize,
++        out: []u16,
++        fn run(ptr: *const anyopaque, p0: usize, p1: usize) void {
++            const c: *const @This() = @ptrCast(@alignCast(ptr));
++            var cur = c.ord[p0] >> 32;
++            var rep_pos: u32 = @truncate(c.ord[p0]);
++            var start = p0 + 1;
++            if (p0 > 0 and (c.ord[p0 - 1] >> 32) == cur) {
++                var lo: usize = 0;
++                var hi: usize = p0;
++                while (lo < hi) {
++                    const mid = lo + (hi - lo) / 2;
++                    if ((c.ord[mid] >> 32) < cur) lo = mid + 1 else hi = mid;
++                }
++                rep_pos = @truncate(c.ord[lo]);
++                start = p0;
++            }
++            for (c.ord[start..p1]) |entry| {
++                const key = entry >> 32;
++                const pos: u32 = @truncate(entry);
++                if (key == cur) {
++                    @memcpy(c.out[@as(usize, pos) * c.dim ..][0..c.dim], c.out[@as(usize, rep_pos) * c.dim ..][0..c.dim]);
++                } else {
++                    cur = key;
++                    rep_pos = pos;
++                }
++            }
++        }
++    };
++    const ctx: Ctx = .{ .ord = ord, .dim = dim, .out = out };
++    WorkerPool.run(pool, ord.len, decode_share, Ctx.run, &ctx);
++}
++
++/// Copies a non-evicting batch into contiguous `t_recs[s0..]` and flips existing `map` entries to `.ready`.
++pub fn settleCopyContig(pool: ?*WorkerPool, rows: []const u64, ext: []const Extent, buf: [*]const u8, lo: u64, t_recs: []u8, s0: u32, map: *RecordMap) void {
++    const Ctx = struct {
++        rows: []const u64,
++        ext: []const Extent,
++        buf: [*]const u8,
++        lo: u64,
++        t_recs: []u8,
++        s0: u32,
++        map: *RecordMap,
++        fn run(ptr: *const anyopaque, p0: usize, p1: usize) void {
++            const c: *const @This() = @ptrCast(@alignCast(ptr));
++            var ec = gallopExt(c.ext, 0, p0);
++            for (p0..p1) |k| {
++                if (k + map_prefetch < p1) c.map.prefetchWrite(c.rows[k + map_prefetch]);
++                ec = gallopExt(c.ext, ec, k);
++                const e = c.ext[ec];
++                const x = c.rows[k];
++                const at = e.at + @as(usize, @intCast(header_bytes + (x - c.lo) * row_bytes - e.off));
++                const s = c.s0 + @as(u32, @intCast(k));
++                @memcpy(c.t_recs[@as(usize, s) * row_bytes ..][0..row_bytes], (c.buf + at)[0..row_bytes]);
++                c.map.setExisting(x, .{ .ready = s });
++            }
++        }
++    };
++    const ctx: Ctx = .{ .rows = rows, .ext = ext, .buf = buf, .lo = lo, .t_recs = t_recs, .s0 = s0, .map = map };
++    WorkerPool.run(pool, rows.len, decode_share, Ctx.run, &ctx);
++}
++
++/// Copies an evicting batch into pairwise-distinct `slots[k]` positions of `t_recs` (map/LRU already updated).
++pub fn settleCopySlots(pool: ?*WorkerPool, rows: []const u64, ext: []const Extent, buf: [*]const u8, lo: u64, t_recs: []u8, slots: []const u32) void {
++    const Ctx = struct {
++        rows: []const u64,
++        ext: []const Extent,
++        buf: [*]const u8,
++        lo: u64,
++        t_recs: []u8,
++        slots: []const u32,
++        fn run(ptr: *const anyopaque, p0: usize, p1: usize) void {
++            const c: *const @This() = @ptrCast(@alignCast(ptr));
++            var ec = gallopExt(c.ext, 0, p0);
++            for (p0..p1) |k| {
++                ec = gallopExt(c.ext, ec, k);
++                const e = c.ext[ec];
++                const at = e.at + @as(usize, @intCast(header_bytes + (c.rows[k] - c.lo) * row_bytes - e.off));
++                @memcpy(c.t_recs[@as(usize, c.slots[k]) * row_bytes ..][0..row_bytes], (c.buf + at)[0..row_bytes]);
++            }
++        }
++    };
++    const ctx: Ctx = .{ .rows = rows, .ext = ext, .buf = buf, .lo = lo, .t_recs = t_recs, .slots = slots };
++    WorkerPool.run(pool, rows.len, decode_share, Ctx.run, &ctx);
++}
++
++pub fn linkContig(t: anytype, rows: []const u64, s0: u32) void {
++    t.used += @intCast(rows.len);
++    for (rows, 0..) |x, k| {
++        const s = s0 + @as(u32, @intCast(k));
++        t.ids[s] = x;
++        t.front(s);
++    }
++}
++
++pub fn resolvePending(
++    u: []const u64,
++    pend: []const u32,
++    want: []const u32,
++    batches: []const engram_io.Batch,
++    lo: u64,
++    miss_wi: ?usize,
++    fused_wi: ?usize,
++    fused_s0: u32,
++    curs: [][2]usize,
++    recs: [][*]const u8,
++    slots_out: []u32,
++) void {
++    const ready_tag: u32 = none;
++    const miss_tag: u32 = none - 1;
++    for (u, 0..) |x, k| {
++        const tag = pend[k];
++        if (tag == ready_tag) {
++            if (fused_wi != null) slots_out[k] = none;
++            continue;
++        }
++        const wi: usize = if (tag == miss_tag) miss_wi.? else tag;
++        const b = &batches[want[wi]];
++        const rc = gallopU64(b.rows, curs[wi][0], x);
++        const ec = gallopExt(b.ext, curs[wi][1], rc);
++        curs[wi] = .{ rc + 1, ec };
++        const e = b.ext[ec];
++        recs[k] = b.buf.ptr + e.at + @as(usize, @intCast(header_bytes + (x - lo) * row_bytes - e.off));
++        if (fused_wi) |fwi| slots_out[k] = if (wi == fwi) fused_s0 + @as(u32, @intCast(rc)) else none;
++    }
++}
++
++pub fn settleBatchKeep(r: anytype, pool: ?*WorkerPool, t: anytype, b: *const engram_io.Batch) void {
++    if (b.rows.len <= t.ids.len - t.used) {
++        const s0 = t.used;
++        linkContig(t, b.rows, s0);
++        settleCopyContig(pool, b.rows, b.ext, b.buf.ptr, t.h.lo, t.recs, s0, &t.map);
++        return;
++    }
++    if (comptime @hasField(@TypeOf(r.*), "slot_out")) {
++        if (b.rows.len >= 2 * decode_share) if (r.slot_out.resize(r.gpa, b.rows.len)) |_| {
++            const slots = r.slot_out.items[0..b.rows.len];
++            for (b.rows, 0..) |x, k| {
++                if (k + map_prefetch < b.rows.len) t.map.prefetchWrite(b.rows[k + map_prefetch]);
++                const s = t.take();
++                t.ids[s] = x;
++                t.front(s);
++                t.map.setExisting(x, .{ .ready = s });
++                slots[k] = s;
++            }
++            settleCopySlots(pool, b.rows, b.ext, b.buf.ptr, t.h.lo, t.recs, slots);
++            return;
++        } else |_| {};
++    }
++    var ec: usize = 0;
++    for (b.rows, 0..) |x, k| {
++        if (k + map_prefetch < b.rows.len) t.map.prefetchWrite(b.rows[k + map_prefetch]);
++        ec = gallopExt(b.ext, ec, k);
++        const e = b.ext[ec];
++        const at = e.at + @as(usize, @intCast(header_bytes + (x - t.h.lo) * row_bytes - e.off));
++        const s = t.take();
++        @memcpy(t.recs[s * row_bytes ..][0..row_bytes], b.buf[at..][0..row_bytes]);
++        t.ids[s] = x;
++        t.front(s);
++        t.map.setExisting(x, .{ .ready = s });
++    }
++}
++
++pub fn spawnDecode(comptime work_fn: anytype, ctx: anytype, p0: usize, p1: usize) ?std.Thread {
++    // 1 MiB leaves room for process TLS and 64 KiB-page PTHREAD_STACK_MIN; null falls back inline.
++    return std.Thread.spawn(.{ .stack_size = 1 << 20 }, work_fn, .{ ctx, p0, p1 }) catch null;
++}
++
++pub fn runDecode(len: usize, dim: usize, comptime work_fn: anytype, ctx: anytype, comptime spawn: anytype) void {
++    if (dim == 0 or len == 0) return;
++    const n = @min(decode_threads, len / decode_share);
++    if (n < 2) return work_fn(ctx, 0, len);
++    var threads: [decode_threads]?std.Thread = @splat(null);
++    const per = (len + n - 1) / n;
++    for (1..n) |k| threads[k] = spawn(work_fn, ctx, @min(len, k * per), @min(len, (k + 1) * per));
++    work_fn(ctx, 0, per);
++    for (1..n) |k| if (threads[k] == null) work_fn(ctx, @min(len, k * per), @min(len, (k + 1) * per));
++    for (1..n) |k| if (threads[k]) |t| t.join();
++}
++
++/// Decodes unique records into pairwise-disjoint `rep` positions on up to `decode_threads` threads.
++pub fn decodeAllDedup(lut: *const [65536]u16, recs: []const [*]const u8, rep: []const u32, dim: usize, out: []u16) void {
++    std.debug.assert(recs.len == rep.len);
++    const Ctx = struct {
++        lut: *const [65536]u16,
++        recs: []const [*]const u8,
++        rep: []const u32,
++        dim: usize,
++        out: []u16,
++        fn run(c: @This(), p0: usize, p1: usize) void {
++            for (c.recs[p0..p1], c.rep[p0..p1]) |rec, rp| decodeRecord(c.lut, rec, c.out[@as(usize, rp) * c.dim ..][0..c.dim]);
++        }
++    };
++    runDecode(recs.len, dim, Ctx.run, Ctx{ .lut = lut, .recs = recs, .rep = rep, .dim = dim, .out = out }, spawnDecode);
++}
++
++/// Decodes every position's record into its disjoint output row on up to `decode_threads` threads.
++pub fn decodeAll(lut: *const [65536]u16, idx: []const i64, u: []const u64, recs: []const [*]const u8, dim: usize, out: []u16) void {
++    const Ctx = struct {
++        lut: *const [65536]u16,
++        idx: []const i64,
++        u: []const u64,
++        recs: []const [*]const u8,
++        dim: usize,
++        out: []u16,
++        fn run(c: @This(), p0: usize, p1: usize) void {
++            for (c.idx[p0..p1], p0..) |i, p| {
++                const rec = c.recs[std.sort.binarySearch(u64, c.u, @as(u64, @intCast(i)), orderU64).?];
++                decodeRecord(c.lut, rec, c.out[p * c.dim ..][0..c.dim]);
++            }
++        }
++    };
++    runDecode(idx.len, dim, Ctx.run, Ctx{ .lut = lut, .idx = idx, .u = u, .recs = recs, .dim = dim, .out = out }, spawnDecode);
++}
