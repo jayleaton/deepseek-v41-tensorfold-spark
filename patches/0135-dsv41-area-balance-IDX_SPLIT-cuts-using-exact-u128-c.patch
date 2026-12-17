@@ -1,0 +1,245 @@
+From 6fe9a64293bfee870750d523d754247a4703b959 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:32:48 +0700
+Subject: [PATCH 135/138] dsv41: area-balance IDX_SPLIT cuts using exact u128
+ causal arithmetic
+
+Replace the even n/2 floor in idx_split.Cut.of with an exact u128
+integer quadratic cut that picks the 64-row-aligned h0 in
+[grid, n - grid] minimizing |area([0, h0)) - area([h0, n))| over
+positions [start, start + n). Uses only rank-agreed (n, start) inputs
+with zero floating-point arithmetic so both ranks stay bit-identical.
+
+Small segments (n < 2 * grid) and extreme inputs (>= 2^56) keep the
+existing even 64-row floor, and reindex layers continue sharing the
+exact cut of their candidate source (same n and start). Across the
+143,624-token replay's chunks 1..17 (ratio-2 causal pairs), cumulative
+rank-1 skew drops from +5.410% (7.5071B vs 7.9133B) to +0.234%
+(7.7012B vs 7.7192B), reducing sum(max(r0, r1)) from 7.9133B to
+7.7396B. Strictly bit-exact, 0 new env flags.
+
+Also update Defect.cutOff in idx_split_oracle_test.zig to grow the planted
+glue.ix_gather tmp descriptor when shifting h0 by +grid increases Cut.big()
+(for n=333, start=32568, Cut.of moves from 128 to 192, the unique Cut.big()
+minimizer, so h0+64=256 exceeds tmp.shape[1]=192), keeping the test on the
+error.Mismatch path instead of error.BadGlue (0 production code changes).
+---
+ .../deepseek_v41/block_prefill_select.zig     |  2 +-
+ zig/src/families/deepseek_v41/idx_split.zig   | 32 +++++++++-
+ .../deepseek_v41/idx_split_oracle_test.zig    | 27 +++++---
+ .../families/deepseek_v41/idx_split_test.zig  | 63 +++++++++++++++++--
+ 4 files changed, 107 insertions(+), 17 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block_prefill_select.zig b/zig/src/families/deepseek_v41/block_prefill_select.zig
+index 58f658cf7c..b0926dbf3d 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_select.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_select.zig
+@@ -121,7 +121,7 @@ fn cutOf(s: *const Seg, L: u32, reindexing: bool) ?idx_split.Cut {
+     const nvis = @max(@divFloor(e.end(), ratio), 1);
+     // only agreed inputs (the bootstrap's mode, world, the program's rows and end): no rank-local budget or step
+     if (!idx_split.engages(e.o.idx_split, e.o.world, e.o.rows, e.n, nvis)) return null;
+-    const c = idx_split.Cut.of(e.n);
++    const c = idx_split.Cut.of(e.n, e.start);
+     return if (c.valid()) c else null;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/idx_split.zig b/zig/src/families/deepseek_v41/idx_split.zig
+index 4b820da385..8dde02088a 100644
+--- a/zig/src/families/deepseek_v41/idx_split.zig
++++ b/zig/src/families/deepseek_v41/idx_split.zig
+@@ -64,14 +64,40 @@ pub fn engages(m: Mode, world: u32, rows_mode: bool, n: i64, keys: i64) bool {
+     return m == .all or n * keys >= auto_work;
+ }
+ 
++fn absDiff(a: u128, b: u128) u128 {
++    return if (a >= b) a - b else b - a;
++}
++
+ /// Rank 0 selects rows [0, h0), rank 1 rows [h0, n); each sends `big` rows, the other's copied out of the gather.
+ pub const Cut = struct {
+     n: i64,
+     h0: i64,
+ 
+-    /// The cut of `n` rows: the 64-row grid's even one, from the rows alone (no rank-local budget or step).
+-    pub fn of(n: i64) Cut {
+-        return .{ .n = n, .h0 = @divFloor(n, 2 * grid) * grid };
++    /// Twice the causal-pair sum over `h` rows from 0-based `start`: 2 * sum_{i=0}^{h-1} (max(start, 0) + i + 1).
++    pub fn causalArea2(start: i64, h: i64) u128 {
++        if (h <= 0) return 0;
++        const s: u128 = @intCast(@max(start, 0));
++        const uh: u128 = @intCast(h);
++        return uh * (2 * s + uh + 1);
++    }
++
++    /// Area-balanced 64-row-aligned cut in [grid, n - grid] (exact u128; even floor for n < 2 * grid or >= 2^56).
++    pub fn of(n: i64, start: i64) Cut {
++        const even = @divFloor(n, 2 * grid) * grid;
++        const cap: i64 = @as(i64, 1) << 56;
++        if (n < 2 * grid or start >= cap or n >= cap) return .{ .n = n, .h0 = even };
++        const s: i64 = @max(start, 0);
++        const hi_g: i64 = @divFloor(n - grid, grid) * grid;
++        const b: u128 = @as(u128, @intCast(s)) * 2 + 1;
++        const e: u128 = b + @as(u128, @intCast(n)) * 2;
++        const root: u128 = std.math.sqrt((b * b + e * e) >> 1);
++        const h_floor: i64 = @intCast((root - b) >> 1);
++        const g0 = std.math.clamp(@divFloor(h_floor, grid) * grid, grid, hi_g);
++        const g1 = @min(g0 + grid, hi_g);
++        const total = causalArea2(s, n);
++        const d0 = absDiff(2 * causalArea2(s, g0), total);
++        const d1 = absDiff(2 * causalArea2(s, g1), total);
++        return .{ .n = n, .h0 = if (d0 <= d1) g0 else g1 };
+     }
+ 
+     /// This rank's rows [lo, hi).
+diff --git a/zig/src/families/deepseek_v41/idx_split_oracle_test.zig b/zig/src/families/deepseek_v41/idx_split_oracle_test.zig
+index 20b1d3fd73..d773f76a1c 100644
+--- a/zig/src/families/deepseek_v41/idx_split_oracle_test.zig
++++ b/zig/src/families/deepseek_v41/idx_split_oracle_test.zig
+@@ -390,7 +390,7 @@ fn compare(a: Allocator, md: Model, off: []const calls.Call, on: [2][]const call
+             }
+         } else if (std.mem.eql(u8, nm, "w.cand")) {
+             // candidates stay on their rank: each row's on the rank that selects it
+-            const own = xs.Cut.of(n);
++            const own = xs.Cut.of(n, start);
+             const w: usize = @intCast(cb);
+             for (&m, 0..) |*x, r| {
+                 const mi = own.mine(@intCast(r));
+@@ -447,7 +447,7 @@ fn plant(a: Allocator, cs: []const calls.Call, name: []const u8, back: usize, ed
+     for (out, 0..) |c, i| if (std.mem.eql(u8, c.name, name) and i >= back) {
+         const t = &out[i - back];
+         t.args = try a.dupe(calls.Named, t.args);
+-        if (try edit(t)) return out;
++        if (try edit(a, t)) return out;
+         return error.NoDefect;
+     };
+     return error.NoDefect;
+@@ -459,28 +459,37 @@ fn setArg(c: *calls.Call, nm: []const u8, v: i64) void {
+     };
+ }
+ 
+-const Edit = *const fn (*calls.Call) anyerror!bool;
++const Edit = *const fn (Allocator, *calls.Call) anyerror!bool;
+ 
+ const Defect = struct {
+-    fn nkShort(c: *calls.Call) anyerror!bool {
++    fn nkShort(_: Allocator, c: *calls.Call) anyerror!bool {
+         setArg(c, "NK", arg(c, "NK").i - 1);
+         return true;
+     }
+-    fn posOff(c: *calls.Call) anyerror!bool {
++    fn posOff(_: Allocator, c: *calls.Call) anyerror!bool {
+         if (!std.mem.eql(u8, c.name, "glue.block_pos")) return false;
+         @constCast(c.args)[1].arg = .{ .i = c.args[1].arg.i + 1 };
+         return true;
+     }
+-    fn splitShort(c: *calls.Call) anyerror!bool {
++    fn splitShort(_: Allocator, c: *calls.Call) anyerror!bool {
+         const ns = arg(c, "nsplit").i;
+         setArg(c, "nsplit", ns - 1);
+         return ns > 1;
+     }
+-    fn cutOff(c: *calls.Call) anyerror!bool {
+-        @constCast(c.args)[2].arg = .{ .i = c.args[2].arg.i + xs.grid };
++    fn cutOff(a: Allocator, c: *calls.Call) anyerror!bool {
++        const n, const cols = .{ c.args[0].arg.t.shape[0], c.args[0].arg.t.shape[1] };
++        const h0 = c.args[2].arg.i + xs.grid;
++        const big = @max(h0, n - h0);
++        var tmp = c.args[1].arg.t;
++        if (big > tmp.shape[1]) {
++            tmp.shape = try a.dupe(i64, &.{ 2, big, cols });
++            tmp.stride = try a.dupe(i64, &.{ big * cols, cols, 1 });
++            @constCast(c.args)[1].arg = .{ .t = tmp };
++        }
++        @constCast(c.args)[2].arg = .{ .i = h0 };
+         return true;
+     }
+-    fn mergeRow(c: *calls.Call) anyerror!bool {
++    fn mergeRow(_: Allocator, c: *calls.Call) anyerror!bool {
+         var t = c.args[1].arg.t;
+         t.offset += t.stride[0] * 4;
+         @constCast(c.args)[1].arg = .{ .t = t };
+diff --git a/zig/src/families/deepseek_v41/idx_split_test.zig b/zig/src/families/deepseek_v41/idx_split_test.zig
+index 92d7e650ec..1a88acb08d 100644
+--- a/zig/src/families/deepseek_v41/idx_split_test.zig
++++ b/zig/src/families/deepseek_v41/idx_split_test.zig
+@@ -61,9 +61,10 @@ test "idx split: every cut gives each rank whole rows, equal gather counts, and
+     for (&ref, 0..) |*v, i| v.* = @intCast(i * 7 + 1);
+     var n: i64 = xs.min_rows;
+     while (n <= 4200) : (n += 1) {
+-        const c = xs.Cut.of(n);
+-        try testing.expect(c.valid() and @mod(c.h0, xs.grid) == 0);
+-        try testing.expect(2 * c.big() - n <= 2 * xs.grid);
++        const start: i64 = if (@mod(n, 3) == 0) 0 else if (@mod(n, 3) == 1) 8064 else 1 << 20;
++        const c = xs.Cut.of(n, start);
++        try testing.expect(c.valid() and @mod(c.h0, xs.grid) == 0 and c.h0 >= xs.grid and c.n - c.h0 >= xs.grid);
++        if (start == 1 << 20) try testing.expect(2 * c.big() - n <= 2 * xs.grid);
+         const un: usize = @intCast(n);
+         const big: usize = @intCast(c.big());
+         // the glue's checks: the cut, two ranks, contiguous rows, a gather buffer of two `big` parts
+@@ -366,7 +367,7 @@ test "idx split: ranks with unequal index budgets still cut alike, issue the sam
+             gathers += 1;
+             const role = roleName(c.args[0].arg);
+             const L = try std.fmt.parseInt(u32, role["w.sel".len..], 10);
+-            const cut = xs.Cut.of(n);
++            const cut = xs.Cut.of(n, 131072);
+             try testing.expectEqual(cut.h0, c.args[2].arg.i);
+             const seen = try aa.alloc(u8, @intCast(n));
+             @memset(seen, 0);
+@@ -454,3 +455,57 @@ test "idx split: aot-needs lists the other rank's split passes and the replicate
+     base.o.world = 4;
+     for (an.promptPasses(base)[2..]) |p| try testing.expect(p == null);
+ }
++
++fn causalPairsRatio2(start: i64, rows: i64) u128 {
++    var sum: u128 = 0;
++    var i: i64 = 0;
++    while (i < rows) : (i += 1) sum += @intCast(@divFloor(start + i + 1, 2));
++    return sum;
++}
++
++test "idx split: Cut.of is exact deterministic argmin, handles edge sizes, and balances 143,624t chunks" {
++    // Small-n and overflow-guard fallbacks match the even 64-row grid floor without overflow.
++    for ([_]i64{ 0, 1, 63, 64, 127 }) |n| try testing.expect(!xs.Cut.of(n, 0).valid());
++    for ([_]i64{ 128, 129, 191, 192, 255, 256, 257 }) |n| {
++        const c = xs.Cut.of(n, 0);
++        try testing.expect(c.valid() and @mod(c.h0, xs.grid) == 0 and c.h0 >= xs.grid and c.n - c.h0 >= xs.grid);
++    }
++    try testing.expectEqual(@as(i64, 4032), xs.Cut.of(8064, std.math.maxInt(i64)).h0);
++    try testing.expectEqual(xs.Cut.of(2048, 0), xs.Cut.of(2048, -128));
++
++    // Exact match against brute-force u128 argmin over every valid 64-row-aligned cut, plus repeat determinism.
++    for ([_]i64{ 128, 192, 256, 257, 300, 333, 1000, 2048, 4095, 6528, 8064 }) |n| {
++        for ([_]i64{ 0, 1, 64, 4096, 8064, 32568, 131072, 137088 }) |start| {
++            const got = xs.Cut.of(n, start);
++            try testing.expectEqual(got, xs.Cut.of(n, start));
++            const total = xs.Cut.causalArea2(start, n);
++            var best_h: i64 = xs.grid;
++            var best_d: u128 = std.math.maxInt(u128);
++            var h: i64 = xs.grid;
++            while (h <= n - xs.grid) : (h += xs.grid) {
++                const two_a = 2 * xs.Cut.causalArea2(start, h);
++                const d = if (two_a >= total) two_a - total else total - two_a;
++                if (d < best_d) {
++                    best_d = d;
++                    best_h = h;
++                }
++            }
++            try testing.expectEqual(best_h, got.h0);
++        }
++    }
++
++    // 143,624-token replay chunks 1..17 (16 x 8,064 + 6,528): skew drops from +5.41% to < 0.3%.
++    try testing.expectEqual(@as(i64, 5696), xs.Cut.of(8064, 0).h0);
++    var r0: u128 = 0;
++    var r1: u128 = 0;
++    for (1..18) |ci| {
++        const start: i64 = @intCast(ci * 8064);
++        const n: i64 = if (ci == 17) 6528 else 8064;
++        const c = xs.Cut.of(n, start);
++        try testing.expect(c.valid() and @mod(c.h0, xs.grid) == 0);
++        r0 += causalPairsRatio2(start, c.h0);
++        r1 += causalPairsRatio2(start + c.h0, n - c.h0);
++    }
++    const diff = if (r1 >= r0) r1 - r0 else r0 - r1;
++    try testing.expect(diff * 1000 < (r0 + r1) * 3);
++}

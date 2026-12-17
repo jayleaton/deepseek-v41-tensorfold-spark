@@ -410,6 +410,33 @@ MiaAI-Lab DeepSeek-V4.1-Flash-1214 2x DGX Sparks recipe (patches/0021, patches/0
       regression), while keeping rot_quant_fast.cuh and pfdense_fp8.cuh intact for
       tf_dsv41_pfd_rot_quant2_e4m3 (-10.00 ms).
 
+  Wave 13 Unified GPU-free engine patches (patches/0130..0138):
+    All 9 patches are 100% original clean-room Apache License 2.0 work in this repository (zero
+    third-party code and zero AGPL-3.0-only code; no new third-party notices required; zero new
+    environment variables; zero mailbox.cu changes — patch 0126 stays in 0001..0138, so
+    pre-Wave-12 bare-metal builds must rebuild tp_mailbox.fatbin while Wave 12/12.1 hosts can
+    reuse it; all live GPU metrics/timings/KL remain UNVERIFIED pending Spark and sm_120 runs):
+    - patches/0130..0131 (Wave 13A): fuse wo_a.0..3 rot_quant_e4m3 into the attn_pf_{comp,swa}
+      epilogue with zero extra SMEM (88,832 B dynamic) when existing TF_DSV41_ATTN_PF_CUDA and
+      TF_DSV41_PF_DENSE_FP8 are enabled on eligible shapes (0130); add native CUDA dual-RMSNorm
+      tf_dsv41_attn_rms2 (128t, 0 B SMEM) in dsv41_attn replacing Triton AOT _rms2 when
+      TF_DSV41_ATTN_PF_CUDA is enabled and KA/KB are divisible by 8 (0131).
+    - patches/0132..0134 (Wave 13B): widen dsv41_rg::route_tc_kernel to 64x128x64 (256t, 49,152 B
+      XOR-swizzled static SMEM, cp.async.cg double-buffered, router_tc_chunk=8064 under existing
+      TF_DSV41_RG_TC) and vectorize dsv41_rg::select_row_kernel (8 warps/CTA, 256t, 0 barriers,
+      float4 loads) with 0 B VRAM delta (0132); fuse FP32 swiglu into sh.w2
+      tf_dsv41_pfd_swiglu_rot_quant_e4m3 in pfdense_k10 under existing TF_DSV41_PF_DENSE_FP8,
+      omitting L.sh.act allocation (0133); lower pfdense_fp8 cs_out threshold from 128 MiB to
+      16 MiB when 0 < L2 <= 24 MiB, keeping 128 MiB otherwise or when unknown (0134).
+    - patches/0135..0138 (Wave 13C): exact u128 area-balanced IDX_SPLIT cut in
+      idx_split.Cut.of(n, start) (0135, including test-only Defect.cutOff tmp resize in
+      idx_split_oracle_test.zig); widen roce_bulk grid 16 -> 32 CTAs (power-of-two,
+      kClasses 5 -> 6, local occupancy-capped) with 128t/row Fp8GatherOp::stage, single named
+      4-warp bar.sync, and 1-pass register cache for K <= 5120 (0136); raise
+      roce_bulk_layout.default_slot_bytes from 1 MiB to max_slot_bytes (2 MiB) (0137); add
+      deterministic multi-CTA (G <= 48) 3-launch tf_dsv41_x3gm_plan_{hist,scan,scatter} (100,352 B
+      lazy scratch for pairs > 4096) plus warp-shuffle/SWAR 1-CTA plan_kernel fallback (0138).
+
 MMLU (bench/data/mmlu200.jsonl)
   200 questions of the MMLU test set (Hendrycks et al., https://github.com/hendrycks/test), MIT License.
 

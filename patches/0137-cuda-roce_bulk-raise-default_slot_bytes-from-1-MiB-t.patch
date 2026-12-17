@@ -1,0 +1,49 @@
+From 3b39ed40fbb3349d3db5bdd5a9fd2c4d315367c2 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:39:40 +0700
+Subject: [PATCH 137/138] cuda(roce_bulk): raise default_slot_bytes from 1 MiB
+ to max_slot_bytes (2 MiB)
+
+Bump roce_bulk_layout.default_slot_bytes from 1 MiB to the existing
+max_slot_bytes cap (2 MiB) as a standalone optional patch for A/B
+evaluation.
+
+BulkLayout.of, ibv_reg_mr (full region.bytes.len), BulkChannel.initOver
+peer slot_bytes agreement, and roce_bulk_session.probe already scale
+with slot_bytes up to max_slot_bytes. For 4,032 rows x 5,136 B, this
+doubles rows_per_piece (204 -> 408) and halves pieces per call
+(20 -> 10: 9 x 408 + 360), halving RDMA posts, proxy wakeups, and
+fence.sc.sys barriers at a pinned mapped host-memory cost of +16 MiB
+per rank at world=2 (16 -> 32 MiB; +112 MiB at world=8, 112 -> 224 MiB).
+0 CUDA kernel edits, 0 new env flags.
+---
+ zig/src/cuda/roce_bulk_layout.zig | 2 +-
+ zig/src/cuda/roce_bulk_test.zig   | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/cuda/roce_bulk_layout.zig b/zig/src/cuda/roce_bulk_layout.zig
+index a008c2158b..a44dffb5e3 100644
+--- a/zig/src/cuda/roce_bulk_layout.zig
++++ b/zig/src/cuda/roce_bulk_layout.zig
+@@ -12,7 +12,7 @@ pub const slots = 8;
+ pub const counter_words: usize = 128;
+ pub const flag_stride = layout_base.flag_stride;
+ pub const ctrl_bytes: usize = 4096;
+-pub const default_slot_bytes: usize = 1 << 20;
++pub const default_slot_bytes: usize = max_slot_bytes;
+ pub const max_slot_bytes: usize = 2 << 20;
+ pub const threads: u32 = 512;
+ pub const max_blocks: u32 = 32;
+diff --git a/zig/src/cuda/roce_bulk_test.zig b/zig/src/cuda/roce_bulk_test.zig
+index b7cb63ab3b..a4f5cc44d7 100644
+--- a/zig/src/cuda/roce_bulk_test.zig
++++ b/zig/src/cuda/roce_bulk_test.zig
+@@ -311,7 +311,7 @@ test "BulkLayout, piece splitting and balanced dual-HCA 50/50 split across world
+     try t.expect(bulk.c_consumed - bulk.c_seq >= 32 and bulk.c_send_done - bulk.c_consumed >= 32);
+     try t.expect(bulk.c_abort - bulk.c_send_done >= 32 and bulk.c_error - bulk.c_abort >= 32);
+     try t.expect(bulk.c_slot_meta - bulk.c_error >= 32 and bulk.c_probe >= bulk.c_slot_meta + bulk.slots * bulk.c_meta_stride);
+-    try t.expectEqual(@as(usize, 8), PiecePlan.of(8 << 20, bulk.default_slot_bytes).pieces);
++    try t.expectEqual(@as(usize, 4), PiecePlan.of(8 << 20, bulk.default_slot_bytes).pieces);
+     try t.expectEqual(@as(u32, 32), PiecePlan.of(bulk.default_slot_bytes, bulk.default_slot_bytes).grid);
+     try t.expectEqual(@as(i32, 5), PiecePlan.of(bulk.default_slot_bytes, bulk.default_slot_bytes).klass);
+     try t.expectEqual(@as(u32, 16), PiecePlan.ofCapped(bulk.default_slot_bytes, bulk.default_slot_bytes, 24).grid);

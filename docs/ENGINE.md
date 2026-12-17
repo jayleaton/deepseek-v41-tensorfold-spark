@@ -2,7 +2,7 @@
 
 The recipe builds unmodified upstream [TensorFold](https://github.com/ashhart/TensorFold) at the exact commit in
 [`config/tensorfold.rev`](../config/tensorfold.rev) (`1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`, tree
-`d410cb3bd72f3e283060b3696eac323d1d18fce1` after patches `0001`–`0129`, including Wave 4B `0033`–`0035`, patch `0036`
+`b58e1a7a3007b05f7f538b2a9c507a7d055ebb0d` after patches `0001`–`0138`, including Wave 4B `0033`–`0035`, patch `0036`
 forwarding `-Dsm` into `dsv41_images.zig`, Wave 5A `0037`–`0038`, Wave 5D `0039`–`0045`, Wave 6A–6E `0046`–`0067`,
 clean-room Apache-2.0 Wave 7A–7C `0068`–`0075` (routed-MoE `x3gm_fp8` BF16 down/combine, fused `1x128` gateup E4M3
 quant, pipelined decode + opt-in `BM=128` `TF_DSV41_GM_FP8_V2`, opt-in bit-exact fused/row-sharded prefill mHC
@@ -43,13 +43,23 @@ shared PTX helpers for `0115` + `top_positions_kernel` `sm_121` `.usage` refresh
 bit-exact `x3gm_fp8_dn_v2` live-range trim `8/8/220 -> 8/4/4 B` + running-pointer double-buffered `x3gm_fp8_gu128.cuh`
 `0/0/0` + register-cached `rot_quant_fast.cuh` `K <= 5120`, and Wave 12C bit-exact `roce_reduce_scatter_f32` spill
 removal + opt-in fused FP8 TP=2 mailbox all-gather `tp_mailbox_gather_fp8_bf16` under `TF_DSV41_MHC_PF_FP8_COMM`
-requiring `tp_mailbox.fatbin` rebuild on bare-metal builds + `common/cp_async.cuh` `ld_nc` wrapper reuse), and clean-room
+requiring `tp_mailbox.fatbin` rebuild on bare-metal builds + `common/cp_async.cuh` `ld_nc` wrapper reuse), clean-room
 Apache-2.0 Unified Wave 12.1 `0128`–`0129` (two bit-exact `sm_121` regression reverts with zero `.zig`/`mailbox.cu`
 changes: `0128` reverts `0113` in `attn_pf.cuh` back to pre-`0113` 256-thread / `88,832 B` while keeping the seven
 shared PTX helpers for `0115`, reclaiming `+723.98 ms` in `tf_dsv41_attn_pf_comp`; `0129` reverts `0124` in
 `x3gm_fp8_decode.cuh` only, restoring `tf_dsv41_x3gm_rot_quant_e4m3_bf16` to `40r` / `32 B` / `0-0-0` to reclaim
-`+330.13 ms` while keeping `rot_quant_fast.cuh` in `pfdense_fp8.cuh` for `pfd_rot_quant2_e4m3`; zero new env
-flags; historical notes below
+`+330.13 ms` while keeping `rot_quant_fast.cuh` in `pfdense_fp8.cuh` for `pfd_rot_quant2_e4m3`), and clean-room
+Apache-2.0 Unified Wave 13 `0130`–`0138` (Wave 13A `C1` fused `wo_a.0..3` `rot_quant_e4m3` in `attn_pf_{comp,swa}`
+epilogue at `88,832 B` dynamic SMEM under `TF_DSV41_ATTN_PF_CUDA` + `TF_DSV41_PF_DENSE_FP8` + `C2` native CUDA
+dual-RMSNorm `tf_dsv41_attn_rms2` `128t` / `0 B` SMEM under `TF_DSV41_ATTN_PF_CUDA`; Wave 13B `C3` `route_tc_kernel`
+`64x128x64` `256t` / `49,152 B` SMEM `cp.async.cg` double-buffered with `router_tc_chunk=8064` + 8-warp/CTA
+`select_row_kernel` `256t` + `C4` fused FP32 `swiglu` in `tf_dsv41_pfd_swiglu_rot_quant_e4m3` omitting `L.sh.act` +
+`C6b` `pfdense_fp8` `cs_out` threshold `128 -> 16 MiB` when `0 < L2 <= 24 MiB`; Wave 13C `C5` exact `u128`
+area-balanced `IDX_SPLIT` cut + `C6a` `roce_bulk` `32`-CTA grid / `128t`/row `Fp8GatherOp::stage` + `C6a-opt`
+`default_slot_bytes` `1 -> 2 MiB` + `C6c` deterministic multi-CTA `tf_dsv41_x3gm_plan_{hist,scan,scatter}` with
+`100,352 B` lazy scratch; zero new env flags; zero `mailbox.cu` changes — `0126` stays in `0001`–`0138` so
+pre-Wave-12 bare-metal builds must rebuild `tp_mailbox.fatbin`, while Wave 12/12.1 hosts can reuse it; all live GPU
+metrics/timings/KL remain `UNVERIFIED` pending Spark and `sm_120` verification; historical notes below
 describe the earlier `f212eeabd` pin), fetched from
 [`config/tensorfold.repo`](../config/tensorfold.repo), and applies this recipe's patch series over it:
 [`patches/`](../patches/) `0001` to the number in [`config/tensorfold.patches`](../config/tensorfold.patches), in

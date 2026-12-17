@@ -1,0 +1,312 @@
+From b30bb6da1fec82efef770178850c1adfa09435a9 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:39:12 +0700
+Subject: [PATCH 136/138] cuda(roce_bulk): widen grid to 32 CTAs and use
+ 128t/row stage in FP8 all-gather
+
+Widen roce_bulk_layout.max_blocks from 16 to 32 (power-of-two) and
+bump tf_roce_bulk::kClasses from 5 to 6 (2 + 2 * 6 * 8 = 98 <= 128
+counter words, preserving the existing counter_words ABI and power-of-2
+region_valid/bitmask wrap invariants). Cap each BulkChannel's launch
+grid locally via PiecePlan.ofCapped using cuCtxGetDevice SM count and
+minimum kernel occupancy in setup() so persistent spin-wait kernels
+cannot deadlock on smaller GPUs.
+
+In Fp8GatherOp::stage (roce_bulk_fp8.cuh), replace the 1-row/CTA +
+2-__syncthreads()/row pattern with 128t/row (4 row-groups/CTA matching
+dequant_rows row ownership lr === blockIdx.x (mod gridDim.x)), single
+named 4-warp bar.sync per row over double-buffered sm_max[2][4][4]
+(128 B SMEM), 1-pass register caching (kMaxCacheVecs = 5 covering
+cols <= 5120 with int32 cached indexing; 2-pass fallback above), a
+single 16 B uint4 scale+pad store, and __launch_bounds__(512, 2).
+For 4,032 rows x 5,136 B in 1 MiB slots (20 pieces: 19 x 204 + 156),
+stage barriers drop from 514 full-CTA __syncthreads() to 40 4-warp
+bar.syncs per call (vs 546 in the 21-piece audit estimate).
+
+Preserves 0-ULP FP8 quant/scale/dequant parity (write_self=0,1).
+Local nvcc 13.0.88 -Xptxas=-v on sm_121a and sm_120a:
+roce_all_gather_fp8_bf16 drops 106r -> 64r (5 barriers, 128 B SMEM,
+0/0/0 stack/spill; also 64r 0/0/0 on sm_80); all 4 sibling kernels in
+roce_bulk.cu are unchanged. 0 new env flags.
+---
+ zig/kernels/cuda/roce_bulk.cu      |  4 +-
+ zig/kernels/cuda/roce_bulk_fp8.cuh | 69 +++++++++++++++++++-----------
+ zig/src/cuda/roce_bulk.zig         | 15 ++++++-
+ zig/src/cuda/roce_bulk_layout.zig  | 10 ++++-
+ zig/src/cuda/roce_bulk_test.zig    | 15 ++++++-
+ 5 files changed, 80 insertions(+), 33 deletions(-)
+
+diff --git a/zig/kernels/cuda/roce_bulk.cu b/zig/kernels/cuda/roce_bulk.cu
+index b5cfb73b66..d67aa14d8a 100644
+--- a/zig/kernels/cuda/roce_bulk.cu
++++ b/zig/kernels/cuda/roce_bulk.cu
+@@ -13,7 +13,7 @@ constexpr int kMaxHcas = 2;
+ constexpr int kSlots = 8;
+ constexpr uint32_t kSlotMask = static_cast<uint32_t>(kSlots - 1);
+ constexpr int kFlagStride = 128;
+-constexpr int kClasses = 5;
++constexpr int kClasses = 6;
+ 
+ // Control words in the 4 KiB ctrl page (128-byte cache-line separated; matches roce_bulk_layout.zig).
+ constexpr int C_SEQ = 0;
+@@ -568,7 +568,7 @@ extern "C" __global__ void __launch_bounds__(512) roce_moe_combine_rs_f32(
+ }
+ 
+ // Fused TP=2 BF16 all-gather with per-row E4M3FN wire quant in stage() and dequant in overlap()/consume().
+-extern "C" __global__ void __launch_bounds__(512, 1) roce_all_gather_fp8_bf16(
++extern "C" __global__ void __launch_bounds__(512, 2) roce_all_gather_fp8_bf16(
+     tf_roce_bulk::Fp8GatherParams p, tf_roce_bulk::BulkRegion reg) {
+     if (reg.world != 2 || p.pad_rows <= 0 || p.cols < 16 || (p.cols & 15) != 0 ||
+         p.row_stride < p.cols + 4 || (p.row_stride & 15) != 0 || reg.slot_bytes < p.row_stride) {
+diff --git a/zig/kernels/cuda/roce_bulk_fp8.cuh b/zig/kernels/cuda/roce_bulk_fp8.cuh
+index bca5523d8c..2e59a24f4d 100644
+--- a/zig/kernels/cuda/roce_bulk_fp8.cuh
++++ b/zig/kernels/cuda/roce_bulk_fp8.cuh
+@@ -19,7 +19,10 @@ static_assert(sizeof(Fp8GatherParams) == 72, "Fp8GatherParams ABI size");
+ namespace fp8 {
+ 
+ constexpr int kNt = 512;
+-constexpr int kMaxCacheVecs = 2;
++constexpr int kRowThreads = 128;
++constexpr int kRowWarps = kRowThreads / 32;
++constexpr int kRowGroups = kNt / kRowThreads;
++constexpr int kMaxCacheVecs = 5;
+ constexpr float kInvE4m3Max = 1.0f / 448.0f;
+ 
+ __device__ __forceinline__ uint4 ld_nc4(const uint4* p) {
+@@ -116,15 +119,20 @@ __device__ __forceinline__ float warp_max(float v) {
+     return v;
+ }
+ 
+-__device__ __forceinline__ float block_max(float v, float* sm_max) {
+-    const int lane = threadIdx.x & 31;
+-    const int w = threadIdx.x >> 5;
++__device__ __forceinline__ void group_sync(int rg) {
++    if (rg == 0) asm volatile("bar.sync 1, 128;" ::: "memory");
++    else if (rg == 1) asm volatile("bar.sync 2, 128;" ::: "memory");
++    else if (rg == 2) asm volatile("bar.sync 3, 128;" ::: "memory");
++    else asm volatile("bar.sync 4, 128;" ::: "memory");
++}
++
++__device__ __forceinline__ float group_max(float v, int rg, int rt, float* sm_row) {
++    const int lane = rt & 31;
++    const int rw = rt >> 5;
+     v = warp_max(v);
+-    if (lane == 0) sm_max[w] = v;
+-    __syncthreads();
+-    v = warp_max(lane < (kNt / 32) ? sm_max[lane] : -__int_as_float(0x7f800000));
+-    __syncthreads();
+-    return v;
++    if (lane == 0) sm_row[rw] = v;
++    group_sync(rg);
++    return fmaxf(fmaxf(sm_row[0], sm_row[1]), fmaxf(sm_row[2], sm_row[3]));
+ }
+ 
+ // Each CTA handles rows lr === blockIdx.x (mod gridDim.x), matching stage() so overlap() needs no grid barrier.
+@@ -158,39 +166,45 @@ struct Fp8GatherOp {
+     int64_t rows_per_piece;
+ 
+     __device__ __forceinline__ void stage(int64_t pi, uint32_t slot, uint32_t peer_bytes[kMaxPeers]) const {
+-        __shared__ float sm_max[fp8::kNt / 32];
++        __shared__ float sm_max[2][fp8::kRowGroups][fp8::kRowWarps];
+         const int64_t r0 = pi * rows_per_piece;
+         const int64_t rem = p.pad_rows - r0;
+-        const int64_t cnt = rem < rows_per_piece ? rem : rows_per_piece;
+-        const int t = threadIdx.x;
++        const int cnt = static_cast<int>(rem < rows_per_piece ? rem : rows_per_piece);
++        const int rg = threadIdx.x >> 7;
++        const int rt = threadIdx.x & 127;
++        const int g = static_cast<int>(gridDim.x);
+         uint8_t* dst_base = send_slot(reg, slot, 0);
+         const int64_t n8 = p.cols >> 3;
+-        const bool cached = n8 <= static_cast<int64_t>(fp8::kNt * fp8::kMaxCacheVecs);
+-        for (int64_t lr = blockIdx.x; lr < cnt; lr += gridDim.x) {
++        const bool cached = n8 <= static_cast<int64_t>(fp8::kRowThreads * fp8::kMaxCacheVecs);
++        int par = 0;
++#pragma unroll 1
++        for (int lr = static_cast<int>(blockIdx.x) + rg * g; lr < cnt; lr += fp8::kRowGroups * g) {
+             const int64_t r = r0 + lr;
+             uint8_t* out = dst_base + lr * p.row_stride;
+             if (r >= p.my_rows) {
+                 const int64_t n16 = p.row_stride >> 4;
+                 uint4* out4 = reinterpret_cast<uint4*>(out);
+-                for (int64_t q = t; q < n16; q += fp8::kNt) out4[q] = make_uint4(0u, 0u, 0u, 0u);
++                for (int64_t q = rt; q < n16; q += fp8::kRowThreads) out4[q] = make_uint4(0u, 0u, 0u, 0u);
+                 continue;
+             }
+             const uint4* in = reinterpret_cast<const uint4*>(p.in + r * p.cols);
+             uint4 cache[fp8::kMaxCacheVecs];
+             float amax = 0.0f;
+             if (cached) {
++                const int n8_i = static_cast<int>(n8);
+ #pragma unroll
+                 for (int k = 0; k < fp8::kMaxCacheVecs; ++k) {
+-                    const int64_t q = t + static_cast<int64_t>(k * fp8::kNt);
+-                    if (q < n8) {
++                    const int q = rt + k * fp8::kRowThreads;
++                    if (q < n8_i) {
+                         cache[k] = fp8::ld_nc4(in + q);
+                         amax = fp8::amax8(cache[k], amax);
+                     }
+                 }
+             } else {
+-                for (int64_t q = t; q < n8; q += fp8::kNt) amax = fp8::amax8(fp8::ld_nc4(in + q), amax);
++                for (int64_t q = rt; q < n8; q += fp8::kRowThreads) amax = fp8::amax8(fp8::ld_nc4(in + q), amax);
+             }
+-            const float row_max = fp8::block_max(amax, sm_max);
++            const float row_max = fp8::group_max(amax, rg, rt, sm_max[par][rg]);
++            par ^= 1;
+             float scale = 0.0f;
+             float inv = 0.0f;
+             if (isfinite(row_max) && row_max > 0.0f) {
+@@ -209,20 +223,23 @@ struct Fp8GatherOp {
+             }
+             uint2* out2 = reinterpret_cast<uint2*>(out);
+             if (cached) {
++                const int n8_i = static_cast<int>(n8);
+ #pragma unroll
+                 for (int k = 0; k < fp8::kMaxCacheVecs; ++k) {
+-                    const int64_t q = t + static_cast<int64_t>(k * fp8::kNt);
+-                    if (q < n8) out2[q] = fp8::quant8(cache[k], inv);
++                    const int q = rt + k * fp8::kRowThreads;
++                    if (q < n8_i) out2[q] = fp8::quant8(cache[k], inv);
+                 }
+             } else {
+-                for (int64_t q = t; q < n8; q += fp8::kNt) out2[q] = fp8::quant8(fp8::ld_nc4(in + q), inv);
++                for (int64_t q = rt; q < n8; q += fp8::kRowThreads) out2[q] = fp8::quant8(fp8::ld_nc4(in + q), inv);
+             }
+-            if (t == 0) {
+-                *reinterpret_cast<float*>(out + p.cols) = scale;
+-                for (int64_t b = p.cols + 4; b < p.row_stride; b += 4) *reinterpret_cast<uint32_t*>(out + b) = 0u;
++            if (rt == 0) {
++                *reinterpret_cast<uint4*>(out + p.cols) = make_uint4(__float_as_uint(scale), 0u, 0u, 0u);
++                for (int64_t b = p.cols + 16; b < p.row_stride; b += 16) {
++                    *reinterpret_cast<uint4*>(out + b) = make_uint4(0u, 0u, 0u, 0u);
++                }
+             }
+         }
+-        peer_bytes[0] = static_cast<uint32_t>(cnt * p.row_stride);
++        peer_bytes[0] = static_cast<uint32_t>(static_cast<int64_t>(cnt) * p.row_stride);
+     }
+ 
+     __device__ __forceinline__ void overlap(int64_t pi, uint32_t slot) const {
+diff --git a/zig/src/cuda/roce_bulk.zig b/zig/src/cuda/roce_bulk.zig
+index cb113d208f..3b24e43598 100644
+--- a/zig/src/cuda/roce_bulk.zig
++++ b/zig/src/cuda/roce_bulk.zig
+@@ -24,6 +24,7 @@ pub const flag_stride = lay.flag_stride;
+ pub const ctrl_bytes = lay.ctrl_bytes;
+ pub const default_slot_bytes = lay.default_slot_bytes;
+ pub const max_slot_bytes = lay.max_slot_bytes;
++pub const max_blocks = lay.max_blocks;
+ pub const peerIndex = lay.peerIndex;
+ pub const senderOf = lay.senderOf;
+ pub const c_seq = lay.c_seq;
+@@ -115,6 +116,7 @@ pub const BulkChannel = struct {
+     f_all_to_all: Function,
+     f_moe_combine_rs: Function,
+     f_all_gather_fp8: ?Function = null,
++    max_blocks: u32 = lay.max_blocks,
+     peer_addr: [max_peers]u64 = @splat(0),
+     peer_rkey: [max_peers][max_hcas]u32 = @splat(@splat(0)),
+     traffic_class: u8 = 0,
+@@ -209,6 +211,17 @@ pub const BulkChannel = struct {
+         ch.f_all_to_all = try ch.module.function("roce_all_to_all_u8");
+         ch.f_moe_combine_rs = try ch.module.function("roce_moe_combine_rs_f32");
+         ch.f_all_gather_fp8 = ch.module.function("roce_all_gather_fp8_bf16") catch null;
++        ch.max_blocks = lay.max_blocks;
++        var dev: abi.Device = 0;
++        var sms: c_int = 0;
++        if (ch.d.api.cuCtxGetDevice(&dev) == abi.success and ch.d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev) == abi.success and sms > 0) {
++            var resident: usize = std.math.maxInt(usize);
++            for ([_]?Function{ ch.f_all_gather, ch.f_reduce_scatter, ch.f_all_to_all, ch.f_moe_combine_rs, ch.f_all_gather_fp8 }) |maybe| if (maybe) |fun| {
++                const per = fun.occupancy(threads, 0) catch 0;
++                resident = @min(resident, @as(usize, @intCast(sms)) * @max(per, 1));
++            };
++            ch.max_blocks = std.math.floorPowerOfTwo(u32, @intCast(@max(1, @min(resident, lay.max_blocks))));
++        }
+         errdefer ch.closeHcas();
+         for (0..ch.n_hca) |h| try ch.openHca(io, ch.gpa, h, names[h][0..lens[h]], gids[h]);
+     }
+@@ -467,7 +480,7 @@ pub const BulkChannel = struct {
+     }
+     fn runWith(ch: *BulkChannel, f: Function, stream: abi.Stream, bytes: usize, cap: usize, tuple: anytype) !void {
+         try ch.usable();
+-        const plan = PiecePlan.of(bytes, cap);
++        const plan = PiecePlan.ofCapped(bytes, cap, ch.max_blocks);
+         const b = ch.region_dev;
+         var a: launch.Args = .{};
+         inline for (tuple) |v| a.add(v);
+diff --git a/zig/src/cuda/roce_bulk_layout.zig b/zig/src/cuda/roce_bulk_layout.zig
+index 00ce431576..a008c2158b 100644
+--- a/zig/src/cuda/roce_bulk_layout.zig
++++ b/zig/src/cuda/roce_bulk_layout.zig
+@@ -15,7 +15,7 @@ pub const ctrl_bytes: usize = 4096;
+ pub const default_slot_bytes: usize = 1 << 20;
+ pub const max_slot_bytes: usize = 2 << 20;
+ pub const threads: u32 = 512;
+-pub const max_blocks: u32 = 16;
++pub const max_blocks: u32 = 32;
+ pub const peerIndex = layout_base.peerIndex;
+ pub const senderOf = layout_base.senderOf;
+ 
+@@ -93,6 +93,8 @@ comptime {
+     std.debug.assert(@sizeOf(MoeCombineParams) == 96 and @offsetOf(MoeCombineParams, "topk") == 88);
+     std.debug.assert(@sizeOf(Fp8GatherParams) == 72 and @offsetOf(Fp8GatherParams, "write_self") == 64);
+     std.debug.assert(c_slot_meta + slots * c_meta_stride <= c_probe and c_probe + max_peers * probe_stride <= ctrl_bytes / 4);
++    std.debug.assert(std.math.isPowerOfTwo(max_blocks));
++    std.debug.assert(2 + 2 * (@as(usize, std.math.log2_int(u32, max_blocks)) + 1) * slots <= counter_words);
+ }
+ 
+ /// Pinned host memory layout shared between the GPU kernels and dual-HCA proxy (4 KiB aligned sections).
+@@ -176,11 +178,15 @@ pub const PiecePlan = struct {
+     grid: u32,
+     klass: i32,
+     pub fn of(total_bytes: usize, cap: usize) PiecePlan {
++        return ofCapped(total_bytes, cap, max_blocks);
++    }
++    pub fn ofCapped(total_bytes: usize, cap: usize, max_grid: u32) PiecePlan {
+         if (total_bytes == 0 or cap == 0) return .{ .pieces = 0, .grid = 1, .klass = 0 };
+         const pieces = (total_bytes + cap - 1) / cap;
+         const packs = @max(1, (@min(total_bytes, cap) + 15) / 16);
+         const need = @max(1, std.math.divCeil(usize, packs, 2 * threads) catch 1);
+-        const grid: u32 = @intCast(@min(std.math.ceilPowerOfTwo(usize, need) catch max_blocks, max_blocks));
++        const pow_lim: u32 = std.math.floorPowerOfTwo(u32, @max(1, @min(max_grid, max_blocks)));
++        const grid: u32 = @intCast(@min(std.math.ceilPowerOfTwo(usize, need) catch pow_lim, pow_lim));
+         return .{ .pieces = pieces, .grid = grid, .klass = @intCast(std.math.log2_int(u32, grid)) };
+     }
+ };
+diff --git a/zig/src/cuda/roce_bulk_test.zig b/zig/src/cuda/roce_bulk_test.zig
+index 56e51489ca..b7cb63ab3b 100644
+--- a/zig/src/cuda/roce_bulk_test.zig
++++ b/zig/src/cuda/roce_bulk_test.zig
+@@ -312,8 +312,11 @@ test "BulkLayout, piece splitting and balanced dual-HCA 50/50 split across world
+     try t.expect(bulk.c_abort - bulk.c_send_done >= 32 and bulk.c_error - bulk.c_abort >= 32);
+     try t.expect(bulk.c_slot_meta - bulk.c_error >= 32 and bulk.c_probe >= bulk.c_slot_meta + bulk.slots * bulk.c_meta_stride);
+     try t.expectEqual(@as(usize, 8), PiecePlan.of(8 << 20, bulk.default_slot_bytes).pieces);
+-    try t.expectEqual(@as(u32, 16), PiecePlan.of(bulk.default_slot_bytes, bulk.default_slot_bytes).grid);
+-    try t.expectEqual(@as(i32, 4), PiecePlan.of(bulk.default_slot_bytes, bulk.default_slot_bytes).klass);
++    try t.expectEqual(@as(u32, 32), PiecePlan.of(bulk.default_slot_bytes, bulk.default_slot_bytes).grid);
++    try t.expectEqual(@as(i32, 5), PiecePlan.of(bulk.default_slot_bytes, bulk.default_slot_bytes).klass);
++    try t.expectEqual(@as(u32, 16), PiecePlan.ofCapped(bulk.default_slot_bytes, bulk.default_slot_bytes, 24).grid);
++    try t.expectEqual(@as(u32, 32), PiecePlan.ofCapped(bulk.default_slot_bytes, bulk.default_slot_bytes, 48).grid);
++    try t.expectEqual(@as(u32, 1), PiecePlan.ofCapped(bulk.default_slot_bytes, bulk.default_slot_bytes, 0).grid);
+     try t.expectEqual([2]bulk.Stripe{ .{ .offset = 0, .len = 7 }, .{ .offset = 7, .len = 6 } }, bulk.splitBalanced(13, 2, 0, 0));
+     try t.expectEqual([2]bulk.Stripe{ .{ .offset = 0, .len = 6 }, .{ .offset = 6, .len = 7 } }, bulk.splitBalanced(13, 2, 1, 0));
+ }
+@@ -455,7 +458,15 @@ test "BulkChannel allGatherFp8Bf16 validates ABI, shape, alignment, missing symb
+     try t.expectEqual(@as(usize, 1), Seen.calls);
+     try t.expectEqual(@as(usize, 15), Seen.f);
+     try t.expectEqual(PiecePlan.of(257 * 5136, rpp * 5136).grid, Seen.grid);
++    try t.expectEqual(@as(u32, 32), Seen.grid);
++    try t.expectEqual(@as(i32, 5), Seen.region.klass);
+     try t.expect(std.mem.eql(u8, std.mem.asBytes(&ok), std.mem.asBytes(&Seen.fp8)));
++    ch.max_blocks = 16;
++    Seen.reset(1, false);
++    try ch.allGatherFp8Bf16(null, ok);
++    try t.expectEqual(@as(u32, 16), Seen.grid);
++    try t.expectEqual(@as(i32, 4), Seen.region.klass);
++    ch.max_blocks = bulk.max_blocks;
+     // swap mode (write_self=0) permits out_self=0.
+     var swap_p = ok;
+     swap_p.write_self = 0;

@@ -1,0 +1,658 @@
+From 21532cf3fab3ffdef1eed330100dd32c0ec5a549 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:38:29 +0700
+Subject: [PATCH 130/138] dsv41: fuse wo_a.0..3 rot_quant_e4m3 into attn_pf
+ epilogue (0 flags)
+
+Eliminate the intermediate BF16 L.o round-trip and standalone tf_dsv41_pfd_rot_quant_e4m3 launches for wo_a.0..3 on the native CUDA prefill attention path (TF_DSV41_ATTN_PF_CUDA=1 + TF_DSV41_PF_DENSE_FP8=1, k == 1, single segment, 4 groups x 8 heads, all 4 wo_a groups EXL3 FP8-eligible, 0 new env flags):
+- Extend PfArgs (176 -> 224 B) with optional x8, xsc, and suh[4] pointers. When x8 != nullptr, pf_store_rot_quant runs directly on the BF16-rounded so buffer in PF_SM_Q (2 warps/group, 16 blocks of 128/warp), reusing dsv41_attn::rot128, fp16-rn rounding in place, 32 B of dead PF_SM_TMAX for the 2-warp amax reduction (0 extra SMEM; 88,832 B total, 0 B static), __fdiv_rn(fmaxf(m, 1e-12f), 448.0f), __frcp_rn, cvt.rn.satfinite.e4m3x2.f32, k16 byte-perm shuffle matching pfdense_fp8.cuh, and L2::evict_first 32-bit stores.
+- Reuse the existing L.o role as [4, n, 4096] u8 (halving L.o from 252 MiB to 126 MiB at n=8064) plus L.osc [4, n] f32, and emit tf_dsv41_pfdense_v1.gemm_fp8_pre directly in block_prefill_attn.zig (without editing block_prefill.zig or kernels_replay_ops.zig). Keep the 17-arg BF16 L.o path unchanged whenever ineligible (k > 1, multi != null, padded heads, groups != 4, n < 128, non-FP8, plain or ineligible k2).
+- Dispatch 17-arg and 20-arg tf_dsv41_attn_cuda_v1.pf through kernels_attn_pf.pfExt (passing replay type via comptime parameter to add 0 import cycle edges).
+---
+ zig/kernels/cuda/deepseek_v41/attn_pf.cuh     |  94 ++++++-
+ .../deepseek_v41/block_prefill_attn.zig       | 243 ++++++++++++++----
+ .../families/deepseek_v41/kernels_attn_pf.zig | 153 ++++++++++-
+ .../families/deepseek_v41/kernels_replay.zig  |   2 +-
+ 4 files changed, 431 insertions(+), 61 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_pf.cuh b/zig/kernels/cuda/deepseek_v41/attn_pf.cuh
+index 33dc8a750f..bc2721cfe7 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_pf.cuh
++++ b/zig/kernels/cuda/deepseek_v41/attn_pf.cuh
+@@ -4,6 +4,9 @@
+ constexpr int PF_BMQ = 32;
+ constexpr int PF_KT = 32;
+ constexpr int PF_NT = 256;
++constexpr int PF_GROUPS = 4;
++constexpr int PF_HG = PF_BMQ / PF_GROUPS;
++constexpr int PF_GK = PF_HG * D;
+ 
+ constexpr int PF_SM_Q = 0;                        // [32, 512] bf16, swizzled 16B chunks (reused for OUT)   32,768
+ constexpr int PF_SM_KVBF = PF_SM_Q + 32768;       // [32, 512] bf16 dequantized tile, swizzled 16B chunks   32,768
+@@ -47,8 +50,11 @@ struct PfArgs {
+     int psh;
+     int hg;
+     int or_rows;
++    uint8_t* x8;
++    float* xsc;
++    const half* suh[PF_GROUPS];
+ };
+-static_assert(sizeof(PfArgs) == 176, "PfArgs ABI size");
++static_assert(sizeof(PfArgs) == 224, "PfArgs ABI size");
+ 
+ __device__ __forceinline__ int pf_swz512(int r, int c) { return (r * 64 + (c ^ (r & 7))) << 4; }
+ __device__ __forceinline__ int pf_swz32(int r, int c) { return (r * 4 + (c ^ ((r >> 1) & 3))) << 4; }
+@@ -156,6 +162,88 @@ __device__ __forceinline__ void pf_dequant_tile(uint8_t* sm, int tid) {
+     *reinterpret_cast<uint4*>(sm + PF_SM_KVBF + pf_swz512(key, 56 + lane8)) = rope8;
+ }
+ 
++__device__ __forceinline__ uint32_t pf_e4m3x4(float v0, float v1, float v2, float v3) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++    uint32_t out;
++    asm("{\n\t.reg .b16 lo, hi;\n\t"
++        "cvt.rn.satfinite.e4m3x2.f32 lo, %2, %1;\n\t"
++        "cvt.rn.satfinite.e4m3x2.f32 hi, %4, %3;\n\t"
++        "mov.b32 %0, {lo, hi};\n\t}\n"
++        : "=r"(out)
++        : "f"(v0), "f"(v1), "f"(v2), "f"(v3));
++    return out;
++#else
++    (void)v0; (void)v1; (void)v2; (void)v3;
++    __trap();
++    return 0u;
++#endif
++}
++
++__device__ __forceinline__ void pf_st_u32_l2(uint32_t* ptr, uint32_t val, uint64_t policy) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    if (policy) {
++        asm volatile("st.global.L2::cache_hint.u32 [%0], %1, %2;\n" :: "l"(ptr), "r"(val), "l"(policy) : "memory");
++        return;
++    }
++#else
++    (void)policy;
++#endif
++    *ptr = val;
++}
++
++__device__ __forceinline__ void pf_store_rot_quant(const PfArgs& a, uint8_t* sm, int r, int warp, int lane,
++                                                   uint64_t evict_pol) {
++    uint2* so2 = reinterpret_cast<uint2*>(sm + PF_SM_Q);
++    float* sm_red = reinterpret_cast<float*>(sm + PF_SM_TMAX);
++    const int gl = warp >> 1, wg = warp & 1;
++    const half* su_row = a.suh[gl];
++    float amax = 0.0f;
++#pragma unroll 1
++    for (int b = 0; b < 16; ++b) {
++        const int col = (b * 2 + wg) * 128 + 4 * lane;
++        const int idx = gl * (PF_GK >> 2) + (col >> 2);
++        const uint2 u = so2[idx];
++        const float2 xa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
++        const float2 xb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
++        const float x[4] = {xa.x, xa.y, xb.x, xb.y};
++        const uint2 su = __ldg(reinterpret_cast<const uint2*>(su_row + col));
++        const float2 sa = __half22float2(*reinterpret_cast<const half2*>(&su.x));
++        const float2 sb = __half22float2(*reinterpret_cast<const half2*>(&su.y));
++        const float sc[4] = {sa.x, sa.y, sb.x, sb.y};
++        float v[4];
++        rot128(x, sc, lane, v);
++        const half2 h0 = __floats2half2_rn(v[0], v[1]);
++        const half2 h1 = __floats2half2_rn(v[2], v[3]);
++        so2[idx] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
++        const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
++        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))));
++    }
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(FULL, amax, off));
++    if (lane == 0) sm_red[warp] = amax;
++    __syncthreads();
++    const float m = fmaxf(sm_red[gl * 2], sm_red[gl * 2 + 1]);
++    const float row_sc = __fdiv_rn(fmaxf(m, 1e-12f), 448.0f);
++    const float inv = __frcp_rn(row_sc);
++    const long long grow = static_cast<long long>(gl) * a.or_rows + r;
++    if (wg == 0 && lane == 0) a.xsc[grow] = row_sc;
++    uint8_t* orow = a.x8 + grow * PF_GK;
++    const int q = lane & 3, base = lane & ~3;
++    const uint32_t perm = (q & 1) ? 0x7632u : 0x5410u;
++#pragma unroll 2
++    for (int b = 0; b < 16; ++b) {
++        const int col = (b * 2 + wg) * 128 + 4 * lane;
++        const uint2 h = so2[gl * (PF_GK >> 2) + (col >> 2)];
++        const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&h.x));
++        const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&h.y));
++        const uint32_t p = pf_e4m3x4(__fmul_rn(f0.x, inv), __fmul_rn(f0.y, inv),
++                                     __fmul_rn(f1.x, inv), __fmul_rn(f1.y, inv));
++        const uint32_t pa = __shfl_sync(FULL, p, base | (q >> 1));
++        const uint32_t pb = __shfl_sync(FULL, p, base | ((q >> 1) + 2));
++        pf_st_u32_l2(reinterpret_cast<uint32_t*>(orow + col), __byte_perm(pa, pb, perm), evict_pol);
++    }
++}
++
+ template <bool COMP>
+ __device__ __forceinline__ void pf_body(PfArgs a) {
+     extern __shared__ __align__(16) uint8_t sm[];
+@@ -374,7 +462,9 @@ __device__ __forceinline__ void pf_body(PfArgs a) {
+     }
+     __syncthreads();
+ 
+-    {
++    if (a.x8 != nullptr) {
++        pf_store_rot_quant(a, sm, r, warp, lane, evict_pol);
++    } else {
+         const uint4* so4 = reinterpret_cast<const uint4*>(sm + PF_SM_Q);
+         const int hl = tid >> 3, lane8 = tid & 7;
+         const int h = hb * PF_BMQ + hl;
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index b3caefc433..9626521eb6 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -1,5 +1,7 @@
+ //! A prefill segment's attention: rope, the KV stores, the compressor, CSA2's core over the selected blocks.
+ 
++const dk = @import("dsv41_kernels");
++const PfDense = @import("knob_types.zig").PfDense;
+ const calls = @import("block_calls.zig");
+ const moe = @import("block_moe.zig");
+ const prefill = @import("block_prefill.zig");
+@@ -232,13 +234,53 @@ pub fn attention(s: *Seg, L: u32) !void {
+     }
+     // the CSA2 steps a segment at a time, into the group-major core output
+     const groups: i64 = try e.rankGroups();
+-    if ((!pf_heads.padded(H) and @mod(H, bmq) != 0) or @mod(H, groups) != 0) return error.Unsupported;
++    const pad = pf_heads.padded(H);
++    if ((!pad and @mod(H, bmq) != 0) or @mod(H, groups) != 0) return error.Unsupported;
+     // a padded share's groups must tile the core's 32 heads whole
+-    if (pf_heads.padded(H) and @mod(pf_heads.core_heads, @divExact(H, groups)) != 0) return error.Unsupported;
+-    const core_q = if (pf_heads.padded(H)) try pf_heads.query(e, q, hd) else q;
++    if (pad and @mod(pf_heads.core_heads, @divExact(H, groups)) != 0) return error.Unsupported;
++    const core_q = if (pad) try pf_heads.query(e, q, hd) else q;
+     const hg = @divExact(H, groups);
+-    const o = try e.buf("L.o", .{}, .bf16, &.{ groups, n, hg * hd });
+-    if (s.multi) |segs| {
++    const ol: i64 = e.cfg.o_lora;
++    const gk = hg * hd;
++    const z: Out = .{ .role = .{ .buf = "L.z" }, .dt = .bf16, .stride = groups * ol };
++    const k = s.pieces();
++    const W: i64 = e.cfg.window;
++    var woa_k2: [4]u32 = undefined;
++    var woa_names: [4][]const u8 = undefined;
++    var woa_fused: ?WoaFused = null;
++    if (k == 1 and s.multi == null and e.row0 == 0 and !pad and groups == 4 and hg == 8 and H == 32 and
++        e.o.attn_pf_cuda and hd == 512 and W == 128 and s.ring >= W and (s.ring & (s.ring - 1)) == 0 and
++        (e.o.pool == null or !e.o.pool.?.split) and e.o.pf_dense_fp8 and e.o.format != .release_fp8 and e.o.pfd != null)
++    {
++        var ok = true;
++        for (0..4) |g| {
++            const nm = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g });
++            woa_names[g] = nm;
++            if (e.w.plain(nm)) {
++                ok = false;
++                break;
++            }
++            const k2: u32 = try e.w.k2(nm);
++            if (!PfDense.eligible(gk, ol, k2, true) or !dk.ops.pfd.fp8Fits(n, gk, ol, k2)) {
++                ok = false;
++                break;
++            }
++            woa_k2[g] = k2;
++        }
++        if (ok) {
++            const suh = try e.a.alloc(Arg, 4);
++            for (0..4) |g| suh[g] = try e.weight("{s}.suh", .{woa_names[g]}, .f16, &.{gk});
++            woa_fused = .{
++                .x8 = try e.buf("L.o", .{}, .u8, &.{ groups, n, gk }),
++                .xsc = try e.buf("L.osc", .{}, .f32, &.{ groups, n }),
++                .suh = suh,
++            };
++        }
++    }
++    const o: Arg = if (woa_fused != null) .none else try e.buf("L.o", .{}, .bf16, &.{ groups, n, gk });
++    if (woa_fused) |wf| {
++        try coreInto(s, L, core_q, kv, cproj, own_kv, indexer, .none, n, wf);
++    } else if (s.multi) |segs| {
+         for (segs, 0..) |sp, j| {
+             try s.enter(sp, j);
+             try s.core(L, core_q, kv, cproj, own_kv, indexer, o, n);
+@@ -246,16 +288,44 @@ pub fn attention(s: *Seg, L: u32) !void {
+         try s.leave(n);
+     } else try s.core(L, core_q, kv, cproj, own_kv, indexer, o, n);
+     // _out_pf: each wo_a group's GEMM over its contiguous slice into its columns of z, then wo_b (bf16 partial)
+-    const ol: i64 = e.cfg.o_lora;
+-    const gk = hg * hd;
+-    const z: Out = .{ .role = .{ .buf = "L.z" }, .dt = .bf16, .stride = groups * ol };
+-    const k = s.pieces();
+     if (k == 1) {
+-        var g: i64 = 0;
+-        while (g < groups) : (g += 1) {
+-            var zg = z;
+-            zg.offset = g * ol * 2;
+-            try s.matmul(try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g }), .lanes, try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ gk, 1 }, g * n * gk * 2), gk, ol, zg);
++        if (woa_fused) |wf| {
++            const p = e.o.pfd.?;
++            const grp: i64 = if (p.override) |ov| ov[1] else blk: {
++                const pfd = dk.ops.pfd;
++                const sms = e.sms();
++                const bm = if (pfd.fp8Use256(@intCast(n), @intCast(ol), sms)) pfd.fp8_bm256 else pfd.fp8_bm;
++                break :blk pfd.fp8Group(@intCast(n), @intCast(gk), bm, sms);
++            };
++            const nb = @divExact(ol, 128);
++            for (0..4) |g| {
++                const gi: i64 = @intCast(g);
++                const k2 = woa_k2[g];
++                const tw: i64 = 4 * @as(i64, k2);
++                const blk_words = @divExact(gk, 16) * 8 * tw;
++                const st = dk.dense.strides(@intCast(gk), k2);
++                const words = try e.view(.{ .buf = try e.fmt("s.{s}.lanes", .{woa_names[g]}) }, .i32, &.{ nb, @divExact(gk, 16), 8, tw }, &.{ blk_words, 8 * tw, tw, 1 }, 0);
++                try e.ext("tf_dsv41_pfdense_v1.gemm_fp8_pre", &.{
++                    try e.view(wf.x8.t.role, .u8, &.{ n, gk }, &.{ gk, 1 }, gi * n * gk),
++                    try e.view(wf.xsc.t.role, .f32, &.{n}, &.{1}, gi * n * 4),
++                    words,
++                    .{ .i = st[0] },
++                    .{ .i = st[1] },
++                    try e.weight("{s}.svh", .{woa_names[g]}, .f16, &.{ol}),
++                    .none,
++                    try e.view(z.role, z.dt, &.{ n, ol }, &.{ z.stride, 1 }, gi * ol * 2),
++                    .{ .i = k2 },
++                    .{ .b = true },
++                    .{ .i = grp },
++                });
++            }
++        } else {
++            var g: i64 = 0;
++            while (g < groups) : (g += 1) {
++                var zg = z;
++                zg.offset = g * ol * 2;
++                try s.matmul(try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g }), .lanes, try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ gk, 1 }, g * n * gk * 2), gk, ol, zg);
++            }
+         }
+         return s.proj(try e.fmt("L{d}.attn.wo_b", .{L}), .lanes, try e.buf("L.z", .{}, .bf16, &.{ n, groups * ol }), groups * ol, D, try e.buf("L.part", .{}, .bf16, &.{ n, D }));
+     }
+@@ -282,8 +352,14 @@ pub fn attention(s: *Seg, L: u32) !void {
+     s.sent_attn = true;
+ }
+ 
++const WoaFused = struct { x8: Arg, xsc: Arg, suh: []const Arg };
++
+ /// The CSA2 steps of the current segment into rows [row0, row0 + n) of the run's group-major output `o`.
+ pub fn core(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer: bool, o: Arg, total: i64) !void {
++    return coreInto(s, L, q, kv, cproj, own_kv, indexer, o, total, null);
++}
++
++fn coreInto(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer: bool, o: Arg, total: i64, fused: ?WoaFused) !void {
+     const e = s.e;
+     const n = e.n;
+     const ratio: i64 = e.cfg.compressRatio(L);
+@@ -331,14 +407,12 @@ pub fn core(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer:
+     }
+     const real_sink = try e.weight("L{d}.attn.sink", .{L}, .f32, &.{real_heads});
+     const sink = if (pad) try pf_heads.sink(e, real_sink) else real_sink;
+-    // a padded rank's 32 heads are whole groups of its width (attention() refuses others): its own lead, zeros follow
+-    const output = if (pad) try e.buf("L.pf.o32", .{}, .bf16, &.{ @divExact(H, hg), total, hg * hd }) else o;
+-    const out_view = try e.view(output.t.role, .bf16, &.{ @divExact(H, hg), n, hg * hd }, &.{ total * hg * hd, hg * hd, 1 }, e.row0 * hg * hd * 2);
+     const q_view = try e.view(q.t.role, .bf16, &.{ n, H, hd }, &.{ H * hd, hd, 1 }, e.row0 * H * hd * 2);
+     const use_cuda_pf = e.o.attn_pf_cuda and hd == 512 and W == 128 and s.ring >= W and (s.ring & (s.ring - 1)) == 0 and
+         @mod(H, 32) == 0 and (e.o.pool == null or !e.o.pool.?.split);
+-    if (use_cuda_pf) {
+-        try e.ext("tf_dsv41_attn_cuda_v1.pf", &.{
++    if (fused != null or use_cuda_pf) {
++        const out_arg: Arg = if (fused != null) .none else try e.view(o.t.role, .bf16, &.{ groups, n, hg * hd }, &.{ total * hg * hd, hg * hd, 1 }, e.row0 * hg * hd * 2);
++        var pf_args: [20]Arg = .{
+             q_view,
+             if (ratio > 0) cv else .none,
+             if (ratio > 0) cs else .none,
+@@ -351,45 +425,66 @@ pub fn core(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer:
+             if (ratio > 0) fpg.pt else .none,
+             sink,
+             try e.ropeTable(),
+-            out_view,
++            out_arg,
+             .{ .i = s.ring },
+             .{ .i = if (ratio > 0) fpg.psh else 0 },
+             .{ .i = hg },
+             .{ .i = total },
++            .none,
++            .none,
++            .none,
++        };
++        if (fused) |wf| {
++            pf_args[17] = wf.x8;
++            pf_args[18] = wf.xsc;
++            pf_args[19] = .{ .list = wf.suh };
++            try e.ext("tf_dsv41_attn_cuda_v1.pf", pf_args[0..20]);
++        } else {
++            if (pad) {
++                const output = try e.buf("L.pf.o32", .{}, .bf16, &.{ @divExact(H, hg), total, hg * hd });
++                pf_args[12] = try e.view(output.t.role, .bf16, &.{ @divExact(H, hg), n, hg * hd }, &.{ total * hg * hd, hg * hd, 1 }, e.row0 * hg * hd * 2);
++            }
++            try e.ext("tf_dsv41_attn_cuda_v1.pf", pf_args[0..17]);
++            if (pad) try pf_heads.extract(e, pf_args[12], out_arg);
++        }
++    } else {
++        // padded rank: 32 heads are whole groups of its width (its own lead, zeros follow)
++        const output = if (pad) try e.buf("L.pf.o32", .{}, .bf16, &.{ @divExact(H, hg), total, hg * hd }) else o;
++        const out_view = try e.view(output.t.role, .bf16, &.{ @divExact(H, hg), n, hg * hd }, &.{ total * hg * hd, hg * hd, 1 }, e.row0 * hg * hd * 2);
++        try e.triton("_fused", .{ n, @divExact(H, bmq), 1 }, &.{
++            .{ .name = "Q", .arg = q_view },
++            .{ .name = "CV", .arg = cv },
++            .{ .name = "CSC", .arg = cs },
++            .{ .name = "cvs", .arg = .{ .i = cv.t.stride[0] } },
++            .{ .name = "css", .arg = .{ .i = cs.t.stride[0] } },
++            .{ .name = "TOK", .arg = tok },
++            .{ .name = "t_stride", .arg = .{ .i = t_stride } },
++            .{ .name = "CNT", .arg = cnt },
++            .{ .name = "SV", .arg = rows[0] },
++            .{ .name = "SSC", .arg = rows[1] },
++            .{ .name = "svs", .arg = .{ .i = 576 } },
++            .{ .name = "sss", .arg = .{ .i = 8 } },
++            .{ .name = "LO", .arg = lo },
++            .{ .name = "POS", .arg = try pos(e) },
++            .{ .name = "SINK", .arg = sink },
++            .{ .name = "CS", .arg = try e.ropeTable() },
++            .{ .name = "cs_stride", .arg = .{ .i = 64 } },
++            .{ .name = "OUT", .arg = out_view },
++            .{ .name = "H", .arg = .{ .i = H } },
++            .{ .name = "KT", .arg = .{ .i = kt } },
++            .{ .name = "BMQ", .arg = .{ .i = bmq } },
++            // D ** -0.5 (libm pow, correctly rounded): sqrt of the exact 1 / 512 rounds the same way
++            .{ .name = "SCALE", .arg = .{ .f = @sqrt(1.0 / @as(f64, @floatFromInt(hd))) } },
++            .{ .name = "RING", .arg = .{ .i = s.ring } },
++            .{ .name = "WINDOW", .arg = .{ .i = W } },
++            .{ .name = "COMP", .arg = .{ .b = ratio > 0 } },
++            .{ .name = "PT", .arg = fpg.pt },
++            .{ .name = "PSH", .arg = .{ .i = fpg.psh } },
++            .{ .name = "HG", .arg = .{ .i = hg } },
++            .{ .name = "OR", .arg = .{ .i = total } },
+         });
+-    } else try e.triton("_fused", .{ n, @divExact(H, bmq), 1 }, &.{
+-        .{ .name = "Q", .arg = q_view },
+-        .{ .name = "CV", .arg = cv },
+-        .{ .name = "CSC", .arg = cs },
+-        .{ .name = "cvs", .arg = .{ .i = cv.t.stride[0] } },
+-        .{ .name = "css", .arg = .{ .i = cs.t.stride[0] } },
+-        .{ .name = "TOK", .arg = tok },
+-        .{ .name = "t_stride", .arg = .{ .i = t_stride } },
+-        .{ .name = "CNT", .arg = cnt },
+-        .{ .name = "SV", .arg = rows[0] },
+-        .{ .name = "SSC", .arg = rows[1] },
+-        .{ .name = "svs", .arg = .{ .i = 576 } },
+-        .{ .name = "sss", .arg = .{ .i = 8 } },
+-        .{ .name = "LO", .arg = lo },
+-        .{ .name = "POS", .arg = try pos(e) },
+-        .{ .name = "SINK", .arg = sink },
+-        .{ .name = "CS", .arg = try e.ropeTable() },
+-        .{ .name = "cs_stride", .arg = .{ .i = 64 } },
+-        .{ .name = "OUT", .arg = out_view },
+-        .{ .name = "H", .arg = .{ .i = H } },
+-        .{ .name = "KT", .arg = .{ .i = kt } },
+-        .{ .name = "BMQ", .arg = .{ .i = bmq } },
+-        // D ** -0.5 (libm pow, correctly rounded): sqrt of the exact 1 / 512 rounds the same way
+-        .{ .name = "SCALE", .arg = .{ .f = @sqrt(1.0 / @as(f64, @floatFromInt(hd))) } },
+-        .{ .name = "RING", .arg = .{ .i = s.ring } },
+-        .{ .name = "WINDOW", .arg = .{ .i = W } },
+-        .{ .name = "COMP", .arg = .{ .b = ratio > 0 } },
+-        .{ .name = "PT", .arg = fpg.pt },
+-        .{ .name = "PSH", .arg = .{ .i = fpg.psh } },
+-        .{ .name = "HG", .arg = .{ .i = hg } },
+-        .{ .name = "OR", .arg = .{ .i = total } },
+-    });
+-    if (pad) try pf_heads.extract(e, out_view, try e.view(o.t.role, .bf16, &.{ groups, n, hg * hd }, &.{ total * hg * hd, hg * hd, 1 }, e.row0 * hg * hd * 2));
++        if (pad) try pf_heads.extract(e, out_view, try e.view(o.t.role, .bf16, &.{ groups, n, hg * hd }, &.{ total * hg * hd, hg * hd, 1 }, e.row0 * hg * hd * 2));
++    }
+     if (s.staged) try e.glue("stage_out", &.{ slot[0], slot[1], .{ .i = ring0 }, rows[0], rows[1], .{ .i = s.ring }, .{ .i = @max(0, e.end() - W) }, .{ .i = e.end() } });
+ }
+ 
+@@ -441,3 +536,45 @@ test "prefill attention emits tf_dsv41_attn_cuda_v1.pf when TF_DSV41_ATTN_PF_CUD
+         try std.testing.expectEqualStrings(tc.want, found.?);
+     }
+ }
++
++test "prefill attention fuses wo_a.0..3 rot_quant_e4m3 into attn_pf only when eligible" {
++    const std = @import("std");
++    const cfg: @import("config.zig").Config = .{};
++    const dense_cfg: PfDense = .{};
++    const sp = [_]prefill.Span{.{ .slot = 0, .start = 0, .n = 129 }};
++    const cases = [_]struct { n: i64, world: u32, ov: u32, multi: bool, fp8: bool, k2_2: u32, want: bool }{
++        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = true, .k2_2 = 10, .want = true },
++        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = true, .k2_2 = 12, .want = true },
++        .{ .n = 64, .world = 2, .ov = 0, .multi = false, .fp8 = true, .k2_2 = 10, .want = false },
++        .{ .n = 129, .world = 1, .ov = 0, .multi = false, .fp8 = true, .k2_2 = 10, .want = false },
++        .{ .n = 129, .world = 3, .ov = 0, .multi = false, .fp8 = true, .k2_2 = 10, .want = false },
++        .{ .n = 512, .world = 2, .ov = 2, .multi = false, .fp8 = true, .k2_2 = 10, .want = false },
++        .{ .n = 129, .world = 2, .ov = 0, .multi = true, .fp8 = true, .k2_2 = 10, .want = false },
++        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = false, .k2_2 = 10, .want = false },
++        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = true, .k2_2 = 0, .want = false },
++        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = true, .k2_2 = 8, .want = false },
++    };
++    for (cases) |tc| {
++        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        var w: @import("block.zig").Widths = .{};
++        for ([_][]const u8{ "wq_a", "wkv", "wq_b", "wo_b", "wo_a.0", "wo_a.1", "wo_a.2", "wo_a.3", "wo_a.4", "wo_a.5", "wo_a.6", "wo_a.7" }) |nm|
++            try w.dense.put(a, try std.fmt.allocPrint(a, "L0.attn.{s}", .{nm}), if (std.mem.eql(u8, nm, "wo_a.2")) tc.k2_2 else 10);
++        const o: @import("block.zig").Options = .{ .world = tc.world, .branches = tc.ov > 0, .pf_overlap = tc.ov, .pfd = &dense_cfg, .pf_dense_fp8 = tc.fp8, .attn_pf_cuda = true };
++        var e: E = .{ .a = a, .cfg = &cfg, .w = &w, .o = o, .n = tc.n, .start = 0 };
++        var seg: Seg = .{ .e = &e, .staged = true, .ring = 1024, .multi = if (tc.multi) &sp else null };
++        try seg.attention(0);
++        var pf_len: usize = 0;
++        var pre_z: usize = 0;
++        var lo_u8 = false;
++        for (e.out.items) |c| {
++            if (std.mem.eql(u8, c.name, "tf_dsv41_attn_cuda_v1.pf")) {
++                pf_len = c.args.len;
++                lo_u8 = pf_len == 20 and c.args[17].arg.t.dt == .u8 and c.args[12].arg == .none;
++            }
++            if (std.mem.eql(u8, c.name, "tf_dsv41_pfdense_v1.gemm_fp8_pre") and std.mem.eql(u8, c.args[7].arg.t.role.buf, "L.z")) pre_z += 1;
++        }
++        try std.testing.expectEqual(tc.want, pf_len == 20 and lo_u8 and pre_z == 4);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_attn_pf.zig b/zig/src/families/deepseek_v41/kernels_attn_pf.zig
+index 680136cb33..9e3ca42e49 100644
+--- a/zig/src/families/deepseek_v41/kernels_attn_pf.zig
++++ b/zig/src/families/deepseek_v41/kernels_attn_pf.zig
+@@ -14,6 +14,9 @@ pub const D: u32 = 512;
+ pub const WINDOW: u32 = 128;
+ pub const BMQ: u32 = 32;
+ pub const NT: u32 = 256;
++pub const GROUPS: u32 = 4;
++pub const HG: u32 = BMQ / GROUPS;
++pub const GK: u32 = HG * D;
+ pub const smem: u32 = 88832; // Q 32768 + KVBF 32768 + KVRAW 18432 + SC 256 + P 2048 + scratch 2560 (<= 101376)
+ 
+ pub const Error = error{ Shape, Unsupported, AttnPfNotLoaded, SharedMemoryTooSmall };
+@@ -45,11 +48,14 @@ pub const Args = extern struct {
+     psh: c_int = 0,
+     hg: c_int = 0,
+     or_rows: c_int = 0,
++    x8: u64 = 0,
++    xsc: u64 = 0,
++    suh: [GROUPS]u64 = .{ 0, 0, 0, 0 },
+ };
+ 
+ comptime {
+-    std.debug.assert(@sizeOf(Args) == 176);
+-    std.debug.assert(@offsetOf(Args, "R") == 152 and @offsetOf(Args, "or_rows") == 172);
++    std.debug.assert(@sizeOf(Args) == 224);
++    std.debug.assert(@offsetOf(Args, "R") == 152 and @offsetOf(Args, "or_rows") == 172 and @offsetOf(Args, "x8") == 176 and @offsetOf(Args, "suh") == 192);
+     std.debug.assert(smem <= 101376 and smem % 128 == 0);
+ }
+ 
+@@ -75,8 +81,16 @@ pub fn validate(a: Args, comp: bool) Error!void {
+     if (a.R < 1 or a.H < @as(c_int, @intCast(BMQ)) or @rem(a.H, @as(c_int, @intCast(BMQ))) != 0) return error.Shape;
+     if (a.ring < @as(c_int, @intCast(WINDOW)) or (a.ring & (a.ring - 1)) != 0) return error.Shape;
+     if (a.hg < 0 or (a.hg > 0 and (@rem(a.H, a.hg) != 0 or a.or_rows < a.R))) return error.Shape;
+-    if (a.q == 0 or a.sv == 0 or a.ssc == 0 or a.lo == 0 or a.pos == 0 or a.sink == 0 or a.cs == 0 or a.out == 0) return error.Shape;
+-    if ((a.q & 15) != 0 or (a.out & 15) != 0) return error.Shape;
++    if (a.q == 0 or a.sv == 0 or a.ssc == 0 or a.lo == 0 or a.pos == 0 or a.sink == 0 or a.cs == 0) return error.Shape;
++    if ((a.q & 15) != 0) return error.Shape;
++    if (a.x8 != 0) {
++        if (a.out != 0 or a.xsc == 0 or (a.x8 & 15) != 0 or (a.xsc & 3) != 0) return error.Shape;
++        if (a.H != @as(c_int, @intCast(BMQ)) or a.hg != @as(c_int, @intCast(HG)) or a.or_rows < a.R) return error.Shape;
++        for (a.suh) |sp| if (sp == 0 or (sp & 7) != 0) return error.Shape;
++    } else {
++        if (a.out == 0 or (a.out & 15) != 0 or a.xsc != 0) return error.Shape;
++        for (a.suh) |sp| if (sp != 0) return error.Shape;
++    }
+     if ((a.sv & 7) != 0 or (a.ssc & 7) != 0 or (a.svs & 7) != 0 or (a.sss & 7) != 0) return error.Shape;
+     if (comp) {
+         if (a.cv == 0 or a.csc == 0 or a.tok == 0 or a.cnt == 0) return error.Shape;
+@@ -95,10 +109,112 @@ pub fn launch(o: ops.Ops, set: ?Set, a: Args, comp: bool) !void {
+     try o.go(if (comp) s.comp else s.swa, .{ R, hb, 1 }, NT, smem, null, &args);
+ }
+ 
++fn tensorDim(t: anytype, i: usize) error{WrongArgument}!usize {
++    if (i >= t.shape.len or t.shape[i] < 0) return error.WrongArgument;
++    return @intCast(t.shape[i]);
++}
++
++fn tensorNumel(t: anytype) i64 {
++    var n: i64 = 1;
++    for (t.shape) |d| n *= d;
++    return n;
++}
++
++fn tensorPtr(t: anytype) u64 {
++    return if (tensorNumel(t) == 0) 0 else t.ptr;
++}
++
++/// tf_dsv41_attn_cuda_v1.pf replay dispatch (17-arg bf16 `out` or 20-arg fused wo_a.0..3 `x8`/`xsc`/`suh`).
++pub fn pfExt(o: ops.Ops, set: ?Set, args: anytype, kwargs: anytype, comptime rp: type) !bool {
++    const c: rp.Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "q", "cv", "csc", "tok", "cnt", "sv", "ssc", "lo", "pos", "pt", "sink", "cs", "out", "ring", "psh", "hg", "or_rows", "x8", "xsc", "suh" } };
++    const q = try c.tensor(0);
++    if (q.dtype != .bf16 or try tensorDim(q, 2) != D) return error.WrongArgument;
++    const R = try tensorDim(q, 0);
++    const or_rows = try c.int(16);
++    const cv_opt = try c.opt(1);
++    const has_comp = if (cv_opt) |v| switch (v) {
++        .tensor => |t| tensorNumel(t) != 0,
++        else => return error.WrongArgument,
++    } else false;
++    const sv = try c.tensor(5);
++    const ssc = try c.tensor(6);
++    const cs = try c.tensor(11);
++    const out_opt = try c.opt(12);
++    const x8_opt = try c.opt(17);
++    const xsc_opt = try c.opt(18);
++    const suh_opt = try c.opt(19);
++    var a: Args = .{
++        .q = tensorPtr(q),
++        .sv = tensorPtr(sv),
++        .ssc = tensorPtr(ssc),
++        .svs = if (sv.stride.len > 0) sv.stride[0] else 0,
++        .sss = if (ssc.stride.len > 0) ssc.stride[0] else 0,
++        .lo = try c.ptr(7),
++        .pos = try c.ptr(8),
++        .pt = try c.ptrOrNull(9),
++        .sink = try c.ptr(10),
++        .cs = tensorPtr(cs),
++        .csst = if (cs.stride.len > 0) cs.stride[0] else 0,
++        .R = @intCast(R),
++        .H = @intCast(try tensorDim(q, 1)),
++        .ring = @intCast(try c.int(13)),
++        .psh = @intCast(try c.int(14)),
++        .hg = @intCast(try c.int(15)),
++        .or_rows = @intCast(or_rows),
++    };
++    if (x8_opt != null or xsc_opt != null or suh_opt != null) {
++        if (out_opt != null or x8_opt == null or xsc_opt == null or suh_opt == null) return error.WrongArgument;
++        const x8 = switch (x8_opt.?) {
++            .tensor => |t| t,
++            else => return error.WrongArgument,
++        };
++        const xsc = switch (xsc_opt.?) {
++            .tensor => |t| t,
++            else => return error.WrongArgument,
++        };
++        const suh = switch (suh_opt.?) {
++            .list => |l| l,
++            else => return error.WrongArgument,
++        };
++        if (x8.dtype != .u8 or x8.shape.len != 3 or x8.stride.len != 3 or x8.shape[0] != GROUPS or x8.shape[1] != @as(i64, @intCast(R)) or x8.shape[2] != GK or x8.stride[0] != or_rows * GK or x8.stride[1] != GK or x8.stride[2] != 1) return error.WrongArgument;
++        if (xsc.dtype != .f32 or xsc.shape.len != 2 or xsc.stride.len != 2 or xsc.shape[0] != GROUPS or xsc.shape[1] != @as(i64, @intCast(R)) or xsc.stride[0] != or_rows or xsc.stride[1] != 1) return error.WrongArgument;
++        if (suh.len != GROUPS) return error.WrongArgument;
++        a.x8 = tensorPtr(x8);
++        a.xsc = tensorPtr(xsc);
++        for (suh, 0..) |sa, i| {
++            const st = switch (sa) {
++                .tensor => |t| t,
++                else => return error.WrongArgument,
++            };
++            if (st.dtype != .f16 or tensorNumel(st) < GK or st.stride.len == 0 or st.stride[st.stride.len - 1] != 1) return error.WrongArgument;
++            a.suh[i] = tensorPtr(st);
++        }
++    } else {
++        const out = try c.tensor(12);
++        if (out.dtype != .bf16) return error.WrongArgument;
++        a.out = tensorPtr(out);
++    }
++    if (has_comp) {
++        const cv = cv_opt.?.tensor;
++        const csc = try c.tensor(2);
++        const tok = try c.tensor(3);
++        const cnt = try c.tensor(4);
++        a.cv = tensorPtr(cv);
++        a.csc = tensorPtr(csc);
++        a.cvs = if (cv.stride.len > 0) cv.stride[0] else 0;
++        a.css = if (csc.stride.len > 0) csc.stride[0] else 0;
++        a.tok = tensorPtr(tok);
++        a.ts = if (tok.stride.len > 0) tok.stride[0] else 0;
++        a.cnt = tensorPtr(cnt);
++    }
++    try launch(o, set, a, has_comp);
++    return true;
++}
++
+ test "attn_pf: ABI layout, SMEM bound, symbols, knob and argument validation" {
+     _ = stream;
+     const t = std.testing;
+-    try t.expectEqual(@as(usize, 176), @sizeOf(Args));
++    try t.expectEqual(@as(usize, 224), @sizeOf(Args));
+     try t.expectEqual(@as(u32, 88832), smem);
+     try t.expectEqualStrings("tf_dsv41_attn_pf_swa", swa_symbol);
+     try t.expectEqualStrings("tf_dsv41_attn_pf_comp", comp_symbol);
+@@ -156,4 +272,31 @@ test "attn_pf: ABI layout, SMEM bound, symbols, knob and argument validation" {
+     bad = base;
+     bad.or_rows = 8000;
+     try t.expectError(error.Shape, validate(bad, true));
++    var fused = base;
++    fused.out = 0;
++    fused.x8 = 0x1000;
++    fused.xsc = 0x2000;
++    fused.suh = .{ 0x3000, 0x3100, 0x3200, 0x3300 };
++    try validate(fused, true);
++    bad = fused;
++    bad.out = 0xd00;
++    try t.expectError(error.Shape, validate(bad, true));
++    bad = fused;
++    bad.H = 64;
++    try t.expectError(error.Shape, validate(bad, true));
++    bad = fused;
++    bad.hg = 4;
++    try t.expectError(error.Shape, validate(bad, true));
++    bad = fused;
++    bad.xsc = 0;
++    try t.expectError(error.Shape, validate(bad, true));
++    bad = fused;
++    bad.suh[2] = 0;
++    try t.expectError(error.Shape, validate(bad, true));
++    bad = fused;
++    bad.suh[1] = 0x3104;
++    try t.expectError(error.Shape, validate(bad, true));
++    bad = base;
++    bad.xsc = 0x2000;
++    try t.expectError(error.Shape, validate(bad, true));
+ }
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index f3ac5924be..60d521d4bb 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -196,7 +196,7 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
+     if (is(ext, "tf_dsv41_x3ld_v1") or is(ext, "tf_dsv41_x3pf_v1")) return groupedExt(k.experts(s), ext, func, args, kwargs);
+     if (is(ext, "tf_dsv41_x3gm_v1")) return x3gmExt(k.experts(s), func, args, kwargs, k.gm_v3, k.gm_fp8);
+     if (is(ext, "tf_dsv41_x3ld_epi_v1")) return x3ldEpiExt(k.experts(s), func, args, kwargs);
+-    if (is(ext, "tf_dsv41_attn_cuda_v1") and is(func, "pf")) return replay_ops.attnPfExt(k.others(s), k.attn_pf, args, kwargs);
++    if (is(ext, "tf_dsv41_attn_cuda_v1") and is(func, "pf")) return kernels.attn_pf.pfExt(k.others(s), k.attn_pf, args, kwargs, @This());
+     if (is(ext, "tf_dsv41_attn_cuda_v1") and is(func, "stream_topk")) return replay_ops.streamTopkExt(k.others(s), k.attn_pf, args, kwargs);
+     if (is(ext, "tf_dsv41_attn_cuda_v1")) return attnExt(k.others(s), func, args, kwargs, k.attn_swa_direct);
+     if (is(ext, "tf_dsv41_topk_b_v1") and is(func, "topk")) return topkCall(k.others(s), args, kwargs, true);
