@@ -1,0 +1,926 @@
+From e739fd891ce5d36bfa5f123fa5c1a99816db4dff Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 13:30:31 +0700
+Subject: [PATCH 117/119] cuda(roce_bulk): 8-slot ring, dedicated ack QP,
+ cache-line ctrl, and unrolled copies
+
+Expand BulkChannel from 4 to 8 slots (kLead=3, 128 counter words) while keeping
+1 MiB default slots so first-piece latency stays unchanged and credit cushion
+doubles from 4 MiB to 8 MiB. Add a dedicated per-peer RC ack QP (exchanged via
+Blob.ack_qpn and verified in probe) so 4-byte credit ACKs bypass queued data
+writes instead of waiting behind multiple 512 KiB stripe transfers.
+
+Separate hot control words onto distinct 128-byte cache lines inside the 4 KiB
+ctrl page, throttle GPU-side poison/abort polling to every 64 iterations with
+nanosleep.u32 64 on sm_70+, drop redundant fence.sc.sys barriers immediately
+preceding st.release.sys, replace power-of-two grid modulo with a bitmask, and
+4x-unroll aligned copy_u8 loops for higher memory-level parallelism. On the
+proxy side, cache peer_ack locally, hoist c_send_done release stores out of the
+drain loop, reset idle on drained completions, and use monotonic meta loads
+after acquiring c_seq.
+
+Extract layout, planning, and ABI declarations into roce_bulk_layout.zig to
+stay under the 600-line cap, with full re-exports from roce_bulk.zig.
+---
+ zig/kernels/cuda/roce_bulk.cu              | 142 +++++-----
+ zig/src/cuda/roce_bulk.zig                 | 285 ++++++++-------------
+ zig/src/cuda/roce_bulk_layout.zig          | 171 +++++++++++++
+ zig/src/cuda/roce_bulk_test.zig            |   9 +-
+ zig/src/fabric/tp/roce_bulk_route_test.zig |   2 +-
+ 5 files changed, 349 insertions(+), 260 deletions(-)
+ create mode 100644 zig/src/cuda/roce_bulk_layout.zig
+
+diff --git a/zig/kernels/cuda/roce_bulk.cu b/zig/kernels/cuda/roce_bulk.cu
+index 6e6ee64ed0..84c5beb369 100644
+--- a/zig/kernels/cuda/roce_bulk.cu
++++ b/zig/kernels/cuda/roce_bulk.cu
+@@ -8,31 +8,31 @@ namespace tf_roce_bulk {
+ constexpr int kMaxWorld = 8;
+ constexpr int kMaxPeers = kMaxWorld - 1;
+ constexpr int kMaxHcas = 2;
+-constexpr int kSlots = 4;
++constexpr int kSlots = 8;
+ constexpr uint32_t kSlotMask = static_cast<uint32_t>(kSlots - 1);
+ constexpr int kFlagStride = 128;
+ constexpr int kClasses = 5;
+ 
+-// Control words in the 4 KiB ctrl page shared with the host proxy (roce_bulk.zig).
++// Control words in the 4 KiB ctrl page (128-byte cache-line separated; matches roce_bulk_layout.zig).
+ constexpr int C_SEQ = 0;
+-constexpr int C_CONSUMED = 1;
+-constexpr int C_SEND_DONE = 2;
+-constexpr int C_ERROR = 3;
+-constexpr int C_HCA = 4;
+-constexpr int C_PEER = 5;
+-constexpr int C_ABORT = 6;
+-constexpr int C_SLOT_META = 16;
++constexpr int C_CONSUMED = 32;
++constexpr int C_SEND_DONE = 64;
++constexpr int C_ABORT = 96;
++constexpr int C_ERROR = 128;
++constexpr int C_HCA = 129;
++constexpr int C_PEER = 130;
++constexpr int C_SLOT_META = 160;
+ constexpr int C_META_STRIDE = 16;
+ 
+ constexpr uint32_t kModeBroadcast = 0u;
+ constexpr uint32_t kModePersonalized = 1u;
+ 
+-// Device counters (u32): [0] epoch, [1] poison, then stage[klass][slot] and consume[klass][slot] (<= 64 total).
++// Device counters (u32): [0] epoch, [1] poison, then stage[klass][slot] and consume[klass][slot] (<= 128 total).
+ constexpr int K_EPOCH = 0;
+ constexpr int K_POISON = 1;
+ constexpr int K_STAGE = 2;
+ constexpr int K_CONSUME = K_STAGE + kClasses * kSlots;
+-static_assert(K_CONSUME + kClasses * kSlots <= 64, "Bulk counters ABI size");
++static_assert(K_CONSUME + kClasses * kSlots <= 128, "Bulk counters ABI size");
+ 
+ struct BulkRegion {
+     uint8_t* recv;
+@@ -69,73 +69,34 @@ struct MoeCombineParams {
+ 
+ static_assert(sizeof(MoeCombineParams) == 96, "MoeCombineParams ABI size");
+ 
+-__device__ __forceinline__ uint32_t ld_relaxed_gpu(const uint32_t* p) {
+-    uint32_t v;
+-    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+-    return v;
+-}
+-
+-__device__ __forceinline__ uint32_t ld_relaxed_sys(const uint32_t* p) {
+-    uint32_t v;
+-    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+-    return v;
+-}
+-
+-__device__ __forceinline__ uint32_t ld_acquire_sys(const uint32_t* p) {
+-    uint32_t v;
+-    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+-    return v;
+-}
+-
+-__device__ __forceinline__ uint32_t ld_relaxed_sys_u8(const uint8_t* p) {
+-    uint32_t v;
+-    asm volatile("ld.relaxed.sys.global.u8 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+-    return v;
+-}
+-
+-__device__ __forceinline__ float ld_relaxed_sys_f32(const float* p) {
+-    return __uint_as_float(ld_relaxed_sys(reinterpret_cast<const uint32_t*>(p)));
+-}
+-
++__device__ __forceinline__ uint32_t ld_relaxed_gpu(const uint32_t* p) { uint32_t v; asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
++__device__ __forceinline__ uint32_t ld_relaxed_sys(const uint32_t* p) { uint32_t v; asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
++__device__ __forceinline__ uint32_t ld_acquire_sys(const uint32_t* p) { uint32_t v; asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
++__device__ __forceinline__ uint32_t ld_relaxed_sys_u8(const uint8_t* p) { uint32_t v; asm volatile("ld.relaxed.sys.global.u8 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
++__device__ __forceinline__ float ld_relaxed_sys_f32(const float* p) { return __uint_as_float(ld_relaxed_sys(reinterpret_cast<const uint32_t*>(p))); }
+ __device__ __forceinline__ uint4 ld_relaxed_sys4(const uint4* p) {
+     uint4 v;
+-    asm volatile("ld.relaxed.sys.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+-                 : "l"(p)
+-                 : "memory");
++    asm volatile("ld.relaxed.sys.global.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
+     return v;
+ }
++__device__ __forceinline__ void st_relaxed_sys(uint32_t* p, uint32_t v) { asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory"); }
++__device__ __forceinline__ void st_release_sys(uint32_t* p, uint32_t v) { asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory"); }
++__device__ __forceinline__ void st_release_gpu(uint32_t* p, uint32_t v) { asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory"); }
++__device__ __forceinline__ uint32_t arrive_acq_rel_gpu(uint32_t* p) { uint32_t o; asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(o) : "l"(p) : "memory"); return o; }
++__device__ __forceinline__ uint32_t cas_gpu(uint32_t* p, uint32_t c, uint32_t v) { uint32_t o; asm volatile("atom.relaxed.gpu.global.cas.b32 %0, [%1], %2, %3;" : "=r"(o) : "l"(p), "r"(c), "r"(v) : "memory"); return o; }
+ 
+-__device__ __forceinline__ void st_relaxed_sys(uint32_t* p, uint32_t v) {
+-    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+-}
+-
+-__device__ __forceinline__ void st_release_sys(uint32_t* p, uint32_t v) {
+-    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+-}
+-
+-__device__ __forceinline__ void st_release_gpu(uint32_t* p, uint32_t v) {
+-    asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+-}
+-
+-__device__ __forceinline__ uint32_t arrive_acq_rel_gpu(uint32_t* p) {
+-    uint32_t old;
+-    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(p) : "memory");
+-    return old;
+-}
++__device__ __forceinline__ void fence_sys() { asm volatile("fence.sc.sys;" ::: "memory"); }
+ 
+-__device__ __forceinline__ uint32_t cas_gpu(uint32_t* p, uint32_t cmp, uint32_t v) {
+-    uint32_t old;
+-    asm volatile("atom.relaxed.gpu.global.cas.b32 %0, [%1], %2, %3;" : "=r"(old) : "l"(p), "r"(cmp), "r"(v) : "memory");
+-    return old;
++__device__ __forceinline__ void poll_pause() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
++    asm volatile("nanosleep.u32 64;" ::: "memory");
++#endif
+ }
+ 
+-__device__ __forceinline__ void fence_sys() { asm volatile("fence.sc.sys;" ::: "memory"); }
+-
+ __device__ __forceinline__ bool region_valid(const BulkRegion& reg) {
+     return reg.world >= 2 && reg.world <= kMaxWorld && reg.rank >= 0 && reg.rank < reg.world &&
+            reg.stripes >= 1 && reg.stripes <= kMaxHcas && reg.klass >= 0 && reg.klass < kClasses &&
+-           reg.slot_bytes >= 16;
++           reg.slot_bytes >= 16 && (gridDim.x & (gridDim.x - 1u)) == 0u;
+ }
+ 
+ __device__ __forceinline__ int32_t sender_of(int32_t rank, int32_t peer) {
+@@ -183,11 +144,18 @@ __device__ __forceinline__ void copy_u8(uint8_t* dst, const uint8_t* src, int64_
+         const int64_t packs = n >> 4;
+         uint4* dst4 = reinterpret_cast<uint4*>(dst);
+         const uint4* src4 = reinterpret_cast<const uint4*>(src);
+-        for (int64_t i = at; i < packs; i += stride) {
+-            dst4[i] = SysSrc ? ld_relaxed_sys4(src4 + i) : src4[i];
++        const int64_t s4 = stride * 4;
++        int64_t i = at;
++        for (; i + stride * 3 < packs; i += s4) {
++            const uint4 v0 = SysSrc ? ld_relaxed_sys4(src4 + i) : src4[i];
++            const uint4 v1 = SysSrc ? ld_relaxed_sys4(src4 + i + stride) : src4[i + stride];
++            const uint4 v2 = SysSrc ? ld_relaxed_sys4(src4 + i + stride * 2) : src4[i + stride * 2];
++            const uint4 v3 = SysSrc ? ld_relaxed_sys4(src4 + i + stride * 3) : src4[i + stride * 3];
++            dst4[i] = v0; dst4[i + stride] = v1; dst4[i + stride * 2] = v2; dst4[i + stride * 3] = v3;
+         }
+-        for (int64_t i = (packs << 4) + at; i < n; i += stride) {
+-            dst[i] = static_cast<uint8_t>(SysSrc ? ld_relaxed_sys_u8(src + i) : src[i]);
++        for (; i < packs; i += stride) dst4[i] = SysSrc ? ld_relaxed_sys4(src4 + i) : src4[i];
++        for (int64_t j = (packs << 4) + at; j < n; j += stride) {
++            dst[j] = static_cast<uint8_t>(SysSrc ? ld_relaxed_sys_u8(src + j) : src[j]);
+         }
+     } else {
+         for (int64_t i = at; i < n; i += stride) {
+@@ -203,11 +171,15 @@ __device__ __forceinline__ void wait_send_done(const BulkRegion& reg, uint32_t s
+         while (true) {
+             const uint32_t done = ld_acquire_sys(reg.ctrl + C_SEND_DONE);
+             if (static_cast<int32_t>(done - need) >= 0) break;
+-            if (ld_relaxed_gpu(reg.counters + K_POISON) != 0u) break;
+-            if (ld_relaxed_sys(reg.ctrl + C_ABORT) != 0u || ++polls >= reg.spin_limit) {
+-                record_error(reg, seq, 0u, static_cast<uint32_t>(reg.rank));
+-                break;
++            ++polls;
++            if ((polls & 63u) == 0u || polls >= reg.spin_limit) {
++                if (ld_relaxed_gpu(reg.counters + K_POISON) != 0u) break;
++                if (ld_relaxed_sys(reg.ctrl + C_ABORT) != 0u || polls >= reg.spin_limit) {
++                    record_error(reg, seq, 0u, static_cast<uint32_t>(reg.rank));
++                    break;
++                }
+             }
++            poll_pause();
+         }
+     }
+     __syncthreads();
+@@ -221,13 +193,12 @@ __device__ __forceinline__ void publish_piece(const BulkRegion& reg, uint32_t se
+     if (threadIdx.x == 0) {
+         fence_sys();
+         uint32_t* cnt = reg.counters + K_STAGE + reg.klass * kSlots + slot;
+-        if ((arrive_acq_rel_gpu(cnt) + 1u) % gridDim.x == 0u) {
++        if (((arrive_acq_rel_gpu(cnt) + 1u) & (gridDim.x - 1u)) == 0u) {
+             uint32_t* meta = reg.ctrl + C_SLOT_META + slot * C_META_STRIDE;
+             st_relaxed_sys(meta + 0, mode);
+             st_relaxed_sys(meta + 1, seq);
+             for (int32_t p = 0; p < peers; ++p) st_relaxed_sys(meta + 2 + p, peer_bytes[p]);
+             st_relaxed_sys(meta + 10, piece_idx);
+-            fence_sys();
+             st_release_sys(reg.ctrl + C_SEQ, seq);
+         }
+     }
+@@ -244,11 +215,15 @@ __device__ __forceinline__ void wait_peer_flags(const BulkRegion& reg, uint32_t
+             reg.flags + ((static_cast<int64_t>(slot) * peers + p) * reg.stripes + s) * kFlagStride);
+         uint32_t polls = 0u;
+         while (ld_acquire_sys(flag) != seq) {
+-            if (ld_relaxed_gpu(reg.counters + K_POISON) != 0u) break;
+-            if (ld_relaxed_sys(reg.ctrl + C_ABORT) != 0u || ++polls >= reg.spin_limit) {
+-                record_error(reg, seq, static_cast<uint32_t>(s), static_cast<uint32_t>(sender_of(reg.rank, p)));
+-                break;
++            ++polls;
++            if ((polls & 63u) == 0u || polls >= reg.spin_limit) {
++                if (ld_relaxed_gpu(reg.counters + K_POISON) != 0u) break;
++                if (ld_relaxed_sys(reg.ctrl + C_ABORT) != 0u || polls >= reg.spin_limit) {
++                    record_error(reg, seq, static_cast<uint32_t>(s), static_cast<uint32_t>(sender_of(reg.rank, p)));
++                    break;
++                }
+             }
++            poll_pause();
+         }
+     }
+     __syncthreads();
+@@ -260,8 +235,7 @@ __device__ __forceinline__ void mark_consumed(const BulkRegion& reg, uint32_t se
+     if (threadIdx.x == 0) {
+         fence_sys();
+         uint32_t* cnt = reg.counters + K_CONSUME + reg.klass * kSlots + slot;
+-        if ((arrive_acq_rel_gpu(cnt) + 1u) % gridDim.x == 0u) {
+-            fence_sys();
++        if (((arrive_acq_rel_gpu(cnt) + 1u) & (gridDim.x - 1u)) == 0u) {
+             st_release_sys(reg.ctrl + C_CONSUMED, seq);
+             if (is_last && ld_relaxed_sys(reg.ctrl + C_ERROR) == 0u) {
+                 st_release_gpu(reg.counters + K_EPOCH, seq);
+@@ -277,7 +251,7 @@ __device__ __forceinline__ void run_pipelined(const BulkRegion& reg, int64_t num
+     if (ld_relaxed_gpu(reg.counters + K_POISON) != 0u) return;
+     const uint32_t base_seq = ld_relaxed_gpu(reg.counters + K_EPOCH);
+     uint32_t peer_bytes[kMaxPeers];
+-    constexpr int64_t kLead = kSlots - 2;
++    constexpr int64_t kLead = 3;
+ #pragma unroll 1
+     for (int64_t pi = -kLead; pi < num_pieces; ++pi) {
+         const int64_t ps = pi + kLead;
+diff --git a/zig/src/cuda/roce_bulk.zig b/zig/src/cuda/roce_bulk.zig
+index c8492829a0..ba91361226 100644
+--- a/zig/src/cuda/roce_bulk.zig
++++ b/zig/src/cuda/roce_bulk.zig
+@@ -1,4 +1,4 @@
+-//! Bulk 4-slot pipelined RoCE collectives with balanced dual-HCA striping and direct switch mode.
++//! Bulk 8-slot pipelined RoCE collectives with dual-HCA striping, dedicated ACK QP, and direct switch mode.
+ const std = @import("std");
+ const platform = @import("sys");
+ const abi = @import("abi.zig");
+@@ -12,158 +12,60 @@ const Stream = @import("stream.zig").Stream;
+ const kernels = @import("kernels.zig");
+ const nap = @import("roce_nap.zig");
+ const verbs = @import("roce_verbs.zig");
+-const layout_base = @import("roce_layout.zig");
+ const roce_pairs = @import("roce_pairs.zig");
+-const rank_scatter = @import("rank_scatter.zig");
++const lay = @import("roce_bulk_layout.zig");
+ 
+-pub const max_world = layout_base.max_world;
+-pub const max_peers = max_world - 1;
+-pub const max_hcas = verbs.max_hcas;
+-pub const slots = 4;
+-pub const flag_stride = layout_base.flag_stride;
+-pub const ctrl_bytes: usize = 4096;
+-pub const default_slot_bytes: usize = 1 << 20;
+-pub const max_slot_bytes: usize = 2 << 20;
+-pub const peerIndex = layout_base.peerIndex;
+-pub const senderOf = layout_base.senderOf;
++pub const max_world = lay.max_world;
++pub const max_peers = lay.max_peers;
++pub const max_hcas = lay.max_hcas;
++pub const slots = lay.slots;
++pub const counter_words = lay.counter_words;
++pub const flag_stride = lay.flag_stride;
++pub const ctrl_bytes = lay.ctrl_bytes;
++pub const default_slot_bytes = lay.default_slot_bytes;
++pub const max_slot_bytes = lay.max_slot_bytes;
++pub const peerIndex = lay.peerIndex;
++pub const senderOf = lay.senderOf;
++pub const c_seq = lay.c_seq;
++pub const c_consumed = lay.c_consumed;
++pub const c_send_done = lay.c_send_done;
++pub const c_abort = lay.c_abort;
++pub const c_proxy_err = lay.c_proxy_err;
++pub const c_error = lay.c_error;
++pub const c_hca = lay.c_hca;
++pub const c_peer = lay.c_peer;
++pub const c_slot_meta = lay.c_slot_meta;
++pub const c_meta_stride = lay.c_meta_stride;
++pub const c_probe = lay.c_probe;
++pub const mode_broadcast = lay.mode_broadcast;
++pub const mode_personalized = lay.mode_personalized;
++
++pub const Error = @import("roce_bulk_bounds.zig").Error;
++pub const Stripe = lay.Stripe;
++pub const HcaSpec = lay.HcaSpec;
++pub const Options = lay.Options;
++pub const CollectiveKind = lay.CollectiveKind;
++pub const HcaBalance = lay.HcaBalance;
++pub const BulkRegion = lay.BulkRegion;
++pub const MoeCombineParams = lay.MoeCombineParams;
++pub const BulkLayout = lay.BulkLayout;
++pub const PiecePlan = lay.PiecePlan;
++pub const splitBalanced = lay.splitBalanced;
++pub const cyclicPeer = lay.cyclicPeer;
++pub const accountDirectSwitch = lay.accountDirectSwitch;
++pub const extent = @import("roce_bulk_bounds.zig").extent;
++pub const checkCombine = @import("roce_bulk_bounds.zig").checkCombine;
+ 
+ const send_depth: u32 = 256;
+ const port_num: u8 = 1;
+-const threads: u32 = 512;
+-const max_blocks: u32 = 16;
++const threads: u32 = lay.threads;
+ const idle_spins: u64 = 20_000_000;
+ const spin_limit: u32 = 200_000_000;
+ const probe_naps: u32 = 250_000;
+ const ack_wr_bit: u64 = 1 << 63;
+ 
+-// Control word offsets in the 4 KiB ctrl page (matching zig/kernels/cuda/roce_bulk.cu).
+-pub const c_seq = 0;
+-pub const c_consumed = 1;
+-pub const c_send_done = 2;
+-pub const c_error = 3;
+-pub const c_hca = 4;
+-pub const c_peer = 5;
+-pub const c_abort = 6;
+-pub const c_proxy_err = 7;
+-pub const c_slot_meta = 16;
+-pub const c_meta_stride = 16;
+-pub const c_probe = 128;
+-pub const mode_broadcast: u32 = 0;
+-pub const mode_personalized: u32 = 1;
+-
+-pub const Error = @import("roce_bulk_bounds.zig").Error;
+-pub const Stripe = struct { offset: u32 = 0, len: u32 = 0 };
+-pub const HcaSpec = struct { name: [64]u8 = @splat(0), name_len: usize = 0, gid: ?c_int = null };
+-pub const Options = struct { slot_bytes: usize = default_slot_bytes, hcas: []const HcaSpec = &.{}, traffic_class: u8 = 0, cpu: ?u32 = null };
+-pub const CollectiveKind = enum { all_gather, reduce_scatter, all_to_all, moe_combine_rs };
+-pub const HcaBalance = struct { bytes: [max_hcas]u64 = .{ 0, 0 }, direct_bytes: u64 = 0, relay_bytes: u64 = 0, pieces: usize = 0 };
+-
+-/// Device ABI struct passed to every roce_bulk.cu kernel (must match tf_roce_bulk::BulkRegion).
+-pub const BulkRegion = extern struct { recv: abi.DevicePtr, flags: abi.DevicePtr, send: abi.DevicePtr, ctrl: abi.DevicePtr, counters: abi.DevicePtr, slot_bytes: i64, spin_limit: u32, rank: i32, world: i32, stripes: i32, klass: i32, pad_: u32 = 0 };
+-
+-/// Device ABI struct for fused MoE combine + reduce-scatter (must match tf_roce_bulk::MoeCombineParams).
+-pub const MoeCombineParams = extern struct { dout: abi.DevicePtr, wts: abi.DevicePtr = 0, order: abi.DevicePtr = 0, shout: abi.DevicePtr = 0, out: abi.DevicePtr, rows: i64, col0: i64 = 0, cols: i64, dout_stride: i64, shout_stride: i64 = 0, out_stride: i64, topk: i32, out_bf16: i32 = 1 };
+-
+-comptime {
+-    std.debug.assert(@sizeOf(BulkRegion) == 72 and @offsetOf(BulkRegion, "slot_bytes") == 40);
+-    std.debug.assert(@sizeOf(MoeCombineParams) == 96 and @offsetOf(MoeCombineParams, "topk") == 88);
+-    std.debug.assert(c_slot_meta + slots * c_meta_stride <= c_probe and c_probe + max_peers * max_hcas <= ctrl_bytes / 4);
+-}
+-
+-/// Pinned host memory layout shared between the GPU kernels and dual-HCA proxy (4 KiB aligned sections).
+-pub const BulkLayout = struct {
+-    slot_bytes: usize,
+-    peers: usize,
+-    recv: usize,
+-    flags: usize,
+-    acks: usize,
+-    send: usize,
+-    ctrl: usize,
+-    total: usize,
+-    pub fn of(slot_cap: usize, world: usize) BulkLayout {
+-        const peers = world - 1;
+-        const s = std.mem.alignForward(usize, @min(@max(slot_cap, 4096), max_slot_bytes), 4096);
+-        const flags = slots * peers * s;
+-        const acks = flags + std.mem.alignForward(usize, slots * peers * max_hcas * flag_stride, 4096);
+-        const send = acks + std.mem.alignForward(usize, peers * flag_stride, 4096);
+-        const ctrl = send + slots * peers * s;
+-        return .{ .slot_bytes = s, .peers = peers, .recv = 0, .flags = flags, .acks = acks, .send = send, .ctrl = ctrl, .total = ctrl + ctrl_bytes };
+-    }
+-    pub fn recvAt(l: BulkLayout, slot: usize, peer: usize) usize {
+-        return l.recv + (slot * l.peers + peer) * l.slot_bytes;
+-    }
+-    pub fn sendAt(l: BulkLayout, slot: usize, peer: usize) usize {
+-        return l.send + (slot * l.peers + peer) * l.slot_bytes;
+-    }
+-    pub fn flagAt(l: BulkLayout, slot: usize, peer: usize, stripe: usize, stripes: usize) usize {
+-        return l.flags + ((slot * l.peers + peer) * stripes + stripe) * flag_stride;
+-    }
+-    pub fn ackAt(l: BulkLayout, peer: usize) usize {
+-        return l.acks + peer * flag_stride;
+-    }
+-};
+-
+-/// Splits nbytes 50/50 across stripes (1 or 2), alternating odd remainder by (peer_idx + piece_idx) parity.
+-pub fn splitBalanced(nbytes: u32, stripes: u32, peer_idx: u32, piece_idx: u32) [max_hcas]Stripe {
+-    if (stripes <= 1 or nbytes == 0) return .{ .{ .offset = 0, .len = nbytes }, .{} };
+-    const heavy: u32 = (peer_idx +% piece_idx) & 1;
+-    const len0: u32 = if (nbytes % 16 == 0) blk: {
+-        const packs = nbytes / 16;
+-        break :blk (if (heavy == 0) packs - packs / 2 else packs / 2) * 16;
+-    } else if (heavy == 0) nbytes - nbytes / 2 else nbytes / 2;
+-    return .{ .{ .offset = 0, .len = len0 }, .{ .offset = len0, .len = nbytes - len0 } };
+-}
+-
+-/// Cyclic peer order starting at (rank + 1) % world to prevent switch incast across ranks.
+-pub fn cyclicPeer(rank: usize, world: usize, step: usize) usize {
+-    return (rank + 1 + step) % world;
+-}
+-
+-/// Computes exact per-HCA byte balance for rank `rank` in direct switch mode over `world` ranks and `stripes` HCAs.
+-pub fn accountDirectSwitch(kind: CollectiveKind, world: usize, rank: usize, stripes: u32, slot_bytes: usize, rows: usize, row_bytes: usize) HcaBalance {
+-    var bal: HcaBalance = .{};
+-    if (world < 2 or rows == 0 or row_bytes == 0) return bal;
+-    const cap: usize = if (kind == .reduce_scatter or kind == .moe_combine_rs) (slot_bytes / 16) * 16 else slot_bytes;
+-    const max_bytes: usize = if (kind == .all_gather) rows * row_bytes else ((rows + world - 1) / world) * row_bytes;
+-    bal.pieces = (max_bytes + cap - 1) / cap;
+-    for (0..bal.pieces) |pi| {
+-        const off = pi * cap;
+-        for (0..world - 1) |step| {
+-            const dst = cyclicPeer(rank, world, step);
+-            const p = peerIndex(rank, dst);
+-            const total: usize = if (kind == .all_gather) rows * row_bytes else blk: {
+-                const s = rank_scatter.share(rows, world, dst);
+-                break :blk (s[1] - s[0]) * row_bytes;
+-            };
+-            const len: u32 = if (off < total) @intCast(@min(cap, total - off)) else 0;
+-            const sp = splitBalanced(len, stripes, @intCast(p), @intCast(pi));
+-            for (0..stripes) |h| bal.bytes[h] += sp[h].len;
+-            bal.direct_bytes += len;
+-        }
+-    }
+-    return bal;
+-}
+-
+-pub const extent = @import("roce_bulk_bounds.zig").extent;
+-pub const checkCombine = @import("roce_bulk_bounds.zig").checkCombine;
+-
+-/// Piece count and launch grid for a bulk collective with piece capacity `cap` and largest share `total_bytes`.
+-pub const PiecePlan = struct {
+-    pieces: usize,
+-    grid: u32,
+-    klass: i32,
+-    pub fn of(total_bytes: usize, cap: usize) PiecePlan {
+-        if (total_bytes == 0 or cap == 0) return .{ .pieces = 0, .grid = 1, .klass = 0 };
+-        const pieces = (total_bytes + cap - 1) / cap;
+-        const packs = @max(1, (@min(total_bytes, cap) + 15) / 16);
+-        const need = @max(1, std.math.divCeil(usize, packs, 2 * threads) catch 1);
+-        const grid: u32 = @intCast(@min(std.math.ceilPowerOfTwo(usize, need) catch max_blocks, max_blocks));
+-        return .{ .pieces = pieces, .grid = grid, .klass = @intCast(std.math.log2_int(u32, grid)) };
+-    }
+-};
+-
+-const Blob = extern struct { ok: u32, n_hca: u32, slot_bytes: u64, addr: u64, rkey: [max_hcas]u32, mtu: [max_hcas]u32, lid: [max_hcas]u16, gid: [max_hcas][16]u8, qpn: [max_hcas][max_peers]u32 };
+-const Hca = struct { ctx: ?*verbs.Context = null, pd: ?*verbs.Pd = null, mr: ?*verbs.Mr = null, cq: ?*verbs.Cq = null, qp: [max_peers]?*verbs.Qp = @splat(null), gid: [16]u8 = @splat(0), gid_index: c_int = 0, lid: u16 = 0, mtu: u32 = 0, outstanding: u32 = 0 };
++const Blob = extern struct { ok: u32, n_hca: u32, slot_bytes: u64, addr: u64, rkey: [max_hcas]u32, mtu: [max_hcas]u32, lid: [max_hcas]u16, gid: [max_hcas][16]u8, qpn: [max_hcas][max_peers]u32, ack_qpn: [max_hcas][max_peers]u32 };
++const Hca = struct { ctx: ?*verbs.Context = null, pd: ?*verbs.Pd = null, mr: ?*verbs.Mr = null, cq: ?*verbs.Cq = null, qp: [max_peers]?*verbs.Qp = @splat(null), ack_qp: [max_peers]?*verbs.Qp = @splat(null), gid: [16]u8 = @splat(0), gid_index: c_int = 0, lid: u16 = 0, mtu: u32 = 0, outstanding: u32 = 0 };
+ 
+ fn agreeOver(ex: anytype, ok: bool) !bool {
+     var words: [max_world]u32 = undefined;
+@@ -218,6 +120,7 @@ pub const BulkChannel = struct {
+     last_posted: u32 = 0,
+     done_seq: u32 = 0,
+     last_acked: u32 = 0,
++    peer_ack: [max_peers]u32 = @splat(0),
+     pending_rem: [2 * slots]u32 = @splat(0),
+     running: std.atomic.Value(bool) = .init(false),
+     failed: std.atomic.Value(bool) = .init(false),
+@@ -293,9 +196,9 @@ pub const BulkChannel = struct {
+         errdefer ch.region.free();
+         @memset(ch.region.bytes, 0);
+         ch.region_dev = try ch.region.device();
+-        ch.counters = try memory.DeviceBuffer.alloc(ch.d, 64 * 4);
++        ch.counters = try memory.DeviceBuffer.alloc(ch.d, counter_words * 4);
+         errdefer ch.counters.free();
+-        try ch.counters.upload(0, &@as([64 * 4]u8, @splat(0)));
++        try ch.counters.upload(0, &@as([counter_words * 4]u8, @splat(0)));
+         ch.module = try Module.load(ch.d, kernels.roce_bulk);
+         errdefer ch.module.unload();
+         ch.f_all_gather = try ch.module.function("roce_all_gather_bulk");
+@@ -310,6 +213,9 @@ pub const BulkChannel = struct {
+             for (x.qp) |maybe| if (maybe) |q| {
+                 _ = ch.api.ibv_destroy_qp(q);
+             };
++            for (x.ack_qp) |maybe| if (maybe) |q| {
++                _ = ch.api.ibv_destroy_qp(q);
++            };
+             if (x.cq) |q| _ = ch.api.ibv_destroy_cq(q);
+             if (x.mr) |m| _ = ch.api.ibv_dereg_mr(m);
+             if (x.pd) |p| _ = ch.api.ibv_dealloc_pd(p);
+@@ -337,14 +243,29 @@ pub const BulkChannel = struct {
+         if (a.ibv_query_gid(hca.ctx.?, port_num, hca.gid_index, &hca.gid) != 0) return error.HcaFailed;
+         hca.pd = a.ibv_alloc_pd(hca.ctx.?) orelse return error.HcaFailed;
+         hca.mr = a.ibv_reg_mr(hca.pd.?, ch.region.bytes.ptr, ch.region.bytes.len, verbs.access_local_write | verbs.access_remote_write) orelse return error.HcaFailed;
+-        hca.cq = a.ibv_create_cq(hca.ctx.?, @intCast(send_depth * ch.world), null, null, 0) orelse return error.HcaFailed;
++        hca.cq = a.ibv_create_cq(hca.ctx.?, @intCast(send_depth * ch.world * 2), null, null, 0) orelse return error.HcaFailed;
+         for (0..ch.world - 1) |p| {
+-            var attr: verbs.QpInitAttr = .{ .send_cq = hca.cq, .recv_cq = hca.cq, .qp_type = verbs.qpt_rc, .cap = .{ .max_send_wr = send_depth, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = 16 } };
+-            hca.qp[p] = a.ibv_create_qp(hca.pd.?, &attr) orelse return error.HcaFailed;
+-            var init_attr: verbs.QpAttr = .{ .qp_state = verbs.qps_init, .port_num = port_num, .qp_access_flags = verbs.access_remote_write };
+-            if (a.ibv_modify_qp(hca.qp[p].?, &init_attr, verbs.qp_state | verbs.qp_pkey_index | verbs.qp_port | verbs.qp_access_flags) != 0) return error.HcaFailed;
++            hca.qp[p] = try ch.createQp(hca, send_depth);
++            hca.ack_qp[p] = try ch.createQp(hca, send_depth);
+         }
+     }
++    fn createQp(ch: *BulkChannel, hca: *const Hca, depth: u32) !*verbs.Qp {
++        const a = &ch.api;
++        var attr: verbs.QpInitAttr = .{ .send_cq = hca.cq, .recv_cq = hca.cq, .qp_type = verbs.qpt_rc, .cap = .{ .max_send_wr = depth, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = 16 } };
++        const q = a.ibv_create_qp(hca.pd.?, &attr) orelse return error.HcaFailed;
++        var init_attr: verbs.QpAttr = .{ .qp_state = verbs.qps_init, .port_num = port_num, .qp_access_flags = verbs.access_remote_write };
++        if (a.ibv_modify_qp(q, &init_attr, verbs.qp_state | verbs.qp_pkey_index | verbs.qp_port | verbs.qp_access_flags) != 0) {
++            _ = a.ibv_destroy_qp(q);
++            return error.HcaFailed;
++        }
++        return q;
++    }
++    fn connectQp(ch: *BulkChannel, q: *verbs.Qp, x: *const Hca, peer: *const Blob, t: usize, dest_qpn: u32) !void {
++        var rtr: verbs.QpAttr = .{ .qp_state = verbs.qps_rtr, .path_mtu = @min(peer.mtu[t], x.mtu), .dest_qp_num = dest_qpn, .max_dest_rd_atomic = 1, .min_rnr_timer = 12, .ah_attr = .{ .is_global = 1, .dlid = peer.lid[t], .port_num = port_num, .grh = .{ .dgid = peer.gid[t], .sgid_index = @intCast(x.gid_index), .hop_limit = 64, .traffic_class = ch.traffic_class } } };
++        if (ch.api.ibv_modify_qp(q, &rtr, verbs.qp_state | verbs.qp_av | verbs.qp_path_mtu | verbs.qp_dest_qpn | verbs.qp_rq_psn | verbs.qp_max_dest_rd_atomic | verbs.qp_min_rnr_timer) != 0) return error.PeerRefused;
++        var rts: verbs.QpAttr = .{ .qp_state = verbs.qps_rts, .timeout = 14, .retry_cnt = 7, .rnr_retry = 7, .max_rd_atomic = 1 };
++        if (ch.api.ibv_modify_qp(q, &rts, verbs.qp_state | verbs.qp_timeout | verbs.qp_retry_cnt | verbs.qp_rnr_retry | verbs.qp_sq_psn | verbs.qp_max_qp_rd_atomic) != 0) return error.PeerRefused;
++    }
+     fn fillBlob(ch: *BulkChannel, b: *Blob) void {
+         b.ok = 1;
+         b.n_hca = ch.n_hca;
+@@ -356,7 +277,10 @@ pub const BulkChannel = struct {
+             b.mtu[h] = x.mtu;
+             b.lid[h] = x.lid;
+             b.gid[h] = x.gid;
+-            for (0..ch.world - 1) |p| b.qpn[h][p] = x.qp[p].?.qp_num;
++            for (0..ch.world - 1) |p| {
++                b.qpn[h][p] = x.qp[p].?.qp_num;
++                b.ack_qpn[h][p] = x.ack_qp[p].?.qp_num;
++            }
+         }
+     }
+     fn connect(ch: *BulkChannel, all: []const Blob) !void {
+@@ -369,43 +293,48 @@ pub const BulkChannel = struct {
+             for (ch.plan.pairs[r].mine[0..ch.plan.stripes], ch.plan.pairs[r].theirs[0..ch.plan.stripes], 0..) |h, t, s| {
+                 const x = &ch.hcas[h];
+                 ch.peer_rkey[p][s] = peer.rkey[t];
+-                var rtr: verbs.QpAttr = .{ .qp_state = verbs.qps_rtr, .path_mtu = @min(peer.mtu[t], x.mtu), .dest_qp_num = peer.qpn[t][me], .max_dest_rd_atomic = 1, .min_rnr_timer = 12, .ah_attr = .{ .is_global = 1, .dlid = peer.lid[t], .port_num = port_num, .grh = .{ .dgid = peer.gid[t], .sgid_index = @intCast(x.gid_index), .hop_limit = 64, .traffic_class = ch.traffic_class } } };
+-                if (ch.api.ibv_modify_qp(x.qp[p].?, &rtr, verbs.qp_state | verbs.qp_av | verbs.qp_path_mtu | verbs.qp_dest_qpn | verbs.qp_rq_psn | verbs.qp_max_dest_rd_atomic | verbs.qp_min_rnr_timer) != 0) return error.PeerRefused;
+-                var rts: verbs.QpAttr = .{ .qp_state = verbs.qps_rts, .timeout = 14, .retry_cnt = 7, .rnr_retry = 7, .max_rd_atomic = 1 };
+-                if (ch.api.ibv_modify_qp(x.qp[p].?, &rts, verbs.qp_state | verbs.qp_timeout | verbs.qp_retry_cnt | verbs.qp_rnr_retry | verbs.qp_sq_psn | verbs.qp_max_qp_rd_atomic) != 0) return error.PeerRefused;
++                try ch.connectQp(x.qp[p].?, x, peer, t, peer.qpn[t][me]);
++                try ch.connectQp(x.ack_qp[p].?, x, peer, t, peer.ack_qpn[t][me]);
+             }
+         };
+     }
+-    fn postInline(ch: *BulkChannel, dst: usize, stripe: usize, wr_id: u64, val: u32, remote_off: usize) !void {
++    fn postInline(ch: *BulkChannel, dst: usize, stripe: usize, use_ack_qp: bool, wr_id: u64, val: u32, remote_off: usize) !void {
+         const p = peerIndex(ch.rank, dst);
+         const hi = ch.plan.pairs[dst].mine[stripe];
+         const x = &ch.hcas[hi];
+         while (x.outstanding >= send_depth / 2) {
+             if (@atomicLoad(u32, &ch.ctrl()[c_abort], .monotonic) != 0) return error.ChannelAborted;
+-            try ch.drain(hi);
++            _ = try ch.drain(hi);
+         }
+         var word = val;
+         var sge: verbs.Sge = .{ .addr = @intFromPtr(&word), .length = 4, .lkey = 0 };
+         var wr: verbs.SendWr = .{ .wr_id = wr_id, .sg_list = &sge, .num_sge = 1, .opcode = verbs.wr_rdma_write, .send_flags = verbs.send_signaled | verbs.send_inline, .remote_addr = ch.peer_addr[p] + remote_off, .rkey = ch.peer_rkey[p][stripe] };
++        const q = if (use_ack_qp) x.ack_qp[p].? else x.qp[p].?;
+         var bad: ?*verbs.SendWr = null;
+-        if (verbs.opsCall(verbs.PostSend, x.ctx.?, verbs.ops_post_send)(x.qp[p].?, &wr, &bad) != 0) return error.ProxyFailed;
++        if (verbs.opsCall(verbs.PostSend, x.ctx.?, verbs.ops_post_send)(q, &wr, &bad) != 0) return error.ProxyFailed;
+         x.outstanding += 1;
+     }
+     fn probe(ch: *BulkChannel) !void {
+         const c = ch.ctrl();
+-        for (0..ch.world) |r| if (r != ch.rank) for (0..ch.plan.stripes) |s| {
+-            try ch.postInline(r, s, ack_wr_bit | r, @as(u32, ch.rank) + 1, ch.layout.ctrl + 4 * (c_probe + peerIndex(r, ch.rank) * max_hcas + s));
++        for (0..ch.world) |r| if (r != ch.rank) {
++            const base_idx = c_probe + peerIndex(r, ch.rank) * lay.probe_stride;
++            for (0..ch.plan.stripes) |s| try ch.postInline(r, s, false, ack_wr_bit | r, @as(u32, ch.rank) + 1, ch.layout.ctrl + 4 * (base_idx + s));
++            try ch.postInline(r, 0, true, ack_wr_bit | r, @as(u32, ch.rank) + 1, ch.layout.ctrl + 4 * (base_idx + max_hcas));
+         };
+         var naps: u32 = 0;
+         while (true) {
+             var pending: u32 = 0;
+             for (0..ch.n_hca) |h| {
+-                ch.drain(h) catch return error.PeerUnreachable;
++                _ = ch.drain(h) catch return error.PeerUnreachable;
+                 pending += ch.hcas[h].outstanding;
+             }
+             var ok = true;
+-            for (0..ch.world) |r| if (r != ch.rank) for (0..ch.plan.stripes) |s| {
+-                if (@atomicLoad(u32, &c[c_probe + peerIndex(ch.rank, r) * max_hcas + s], .acquire) != r + 1) ok = false;
++            for (0..ch.world) |r| if (r != ch.rank) {
++                const base_idx = c_probe + peerIndex(ch.rank, r) * lay.probe_stride;
++                for (0..ch.plan.stripes) |s| {
++                    if (@atomicLoad(u32, &c[base_idx + s], .acquire) != r + 1) ok = false;
++                }
++                if (@atomicLoad(u32, &c[base_idx + max_hcas], .acquire) != r + 1) ok = false;
+             };
+             if (pending == 0 and ok) return;
+             if (naps >= probe_naps) return error.PeerUnreachable;
+@@ -419,38 +348,47 @@ pub const BulkChannel = struct {
+     fn ackWord(ch: *BulkChannel, peer: usize) *u32 {
+         return @ptrCast(@alignCast(ch.region.bytes.ptr + ch.layout.ackAt(peer)));
+     }
+-    fn drain(ch: *BulkChannel, h: usize) !void {
++    fn drain(ch: *BulkChannel, h: usize) !bool {
+         const x = &ch.hcas[h];
+         var wc: [32]verbs.Wc = undefined;
+         const n = verbs.opsCall(verbs.PollCq, x.ctx.?, verbs.ops_poll_cq)(x.cq.?, wc.len, &wc);
+         if (n < 0) return error.ProxyFailed;
++        if (n == 0) return false;
+         for (wc[0..@intCast(n)]) |w| {
+             if (w.status != 0) return error.ProxyFailed;
+             x.outstanding -= 1;
+             if ((w.wr_id & ack_wr_bit) == 0) ch.pending_rem[@as(u32, @truncate(w.wr_id >> 8)) & (2 * slots - 1)] -|= 1;
+         }
++        const prev = ch.done_seq;
+         while (ch.done_seq != ch.last_posted and ch.pending_rem[(ch.done_seq +% 1) & (2 * slots - 1)] == 0) {
+             ch.done_seq +%= 1;
+-            @atomicStore(u32, &ch.ctrl()[c_send_done], ch.done_seq, .release);
+         }
++        if (ch.done_seq != prev) @atomicStore(u32, &ch.ctrl()[c_send_done], ch.done_seq, .release);
++        return true;
+     }
+     fn postAcks(ch: *BulkChannel, consumed: u32) !void {
+         for (0..ch.world - 1) |step| {
+             const dst = cyclicPeer(ch.rank, ch.world, step);
+-            try ch.postInline(dst, 0, ack_wr_bit | dst, consumed, ch.layout.ackAt(peerIndex(dst, ch.rank)));
++            try ch.postInline(dst, 0, true, ack_wr_bit | dst, consumed, ch.layout.ackAt(peerIndex(dst, ch.rank)));
+         }
+         ch.last_acked = consumed;
+     }
+     fn peersHaveCredit(ch: *BulkChannel, seq: u32) bool {
+         const need = seq -% slots;
+-        for (0..ch.world - 1) |p| if (@as(i32, @bitCast(@atomicLoad(u32, ch.ackWord(p), .acquire) -% need)) < 0) return false;
++        for (0..ch.world - 1) |p| {
++            if (@as(i32, @bitCast(ch.peer_ack[p] -% need)) < 0) {
++                const fresh = @atomicLoad(u32, ch.ackWord(p), .acquire);
++                ch.peer_ack[p] = fresh;
++                if (@as(i32, @bitCast(fresh -% need)) < 0) return false;
++            }
++        }
+         return true;
+     }
+     fn postPiece(ch: *BulkChannel, seq: u32) !void {
+         const slot: usize = seq & (slots - 1);
+         const meta = ch.ctrl() + c_slot_meta + slot * c_meta_stride;
+-        const mode = @atomicLoad(u32, &meta[0], .acquire);
+-        const piece_idx = @atomicLoad(u32, &meta[10], .acquire);
++        const mode = @atomicLoad(u32, &meta[0], .monotonic);
++        const piece_idx = @atomicLoad(u32, &meta[10], .monotonic);
+         const base = @intFromPtr(ch.region.bytes.ptr);
+         ch.pending_rem[seq & (2 * slots - 1)] = (@as(u32, ch.world) - 1) * ch.plan.stripes;
+         var seq_copy: u32 = seq;
+@@ -458,7 +396,7 @@ pub const BulkChannel = struct {
+             const dst = cyclicPeer(ch.rank, ch.world, step);
+             const p = peerIndex(ch.rank, dst);
+             const me = peerIndex(dst, ch.rank);
+-            const nbytes = @atomicLoad(u32, &meta[2 + p], .acquire);
++            const nbytes = @atomicLoad(u32, &meta[2 + p], .monotonic);
+             if (nbytes > ch.layout.slot_bytes) return error.ProxyFailed;
+             const src_peer: usize = if (mode == mode_broadcast) 0 else p;
+             const sp = splitBalanced(nbytes, ch.plan.stripes, @intCast(p), piece_idx);
+@@ -467,7 +405,7 @@ pub const BulkChannel = struct {
+                 const x = &ch.hcas[hi];
+                 while (x.outstanding >= send_depth / 2) {
+                     if (@atomicLoad(u32, &ch.ctrl()[c_abort], .monotonic) != 0) return error.ChannelAborted;
+-                    try ch.drain(hi);
++                    _ = try ch.drain(hi);
+                 }
+                 const id: u64 = (@as(u64, seq) << 8) | dst;
+                 var flag_sge: verbs.Sge = .{ .addr = @intFromPtr(&seq_copy), .length = 4, .lkey = 0 };
+@@ -487,7 +425,10 @@ pub const BulkChannel = struct {
+         var idle: u64 = 0;
+         while (ch.running.load(.monotonic)) {
+             if (@atomicLoad(u32, &c[c_abort], .monotonic) != 0) return;
+-            for (0..ch.n_hca) |h| if (ch.hcas[h].outstanding > 0) ch.drain(h) catch return ch.failProxy();
++            for (0..ch.n_hca) |h| if (ch.hcas[h].outstanding > 0) {
++                const reaped = ch.drain(h) catch return ch.failProxy();
++                if (reaped) idle = 0;
++            };
+             const consumed = @atomicLoad(u32, &c[c_consumed], .acquire);
+             if (consumed != ch.last_acked) {
+                 ch.postAcks(consumed) catch return ch.failProxy();
+diff --git a/zig/src/cuda/roce_bulk_layout.zig b/zig/src/cuda/roce_bulk_layout.zig
+new file mode 100644
+index 0000000000..7ddab45888
+--- /dev/null
++++ b/zig/src/cuda/roce_bulk_layout.zig
+@@ -0,0 +1,171 @@
++//! Layout, piece planning, dual-HCA stripe splitting, and device ABI structs for BulkChannel.
++const std = @import("std");
++const abi = @import("abi.zig");
++const verbs = @import("roce_verbs.zig");
++const layout_base = @import("roce_layout.zig");
++const rank_scatter = @import("rank_scatter.zig");
++
++pub const max_world = layout_base.max_world;
++pub const max_peers = max_world - 1;
++pub const max_hcas = verbs.max_hcas;
++pub const slots = 8;
++pub const counter_words: usize = 128;
++pub const flag_stride = layout_base.flag_stride;
++pub const ctrl_bytes: usize = 4096;
++pub const default_slot_bytes: usize = 1 << 20;
++pub const max_slot_bytes: usize = 2 << 20;
++pub const threads: u32 = 512;
++pub const max_blocks: u32 = 16;
++pub const peerIndex = layout_base.peerIndex;
++pub const senderOf = layout_base.senderOf;
++
++// Control word offsets in the 4 KiB ctrl page (128-byte cache-line separated; matches roce_bulk.cu).
++pub const c_seq = 0;
++pub const c_consumed = 32;
++pub const c_send_done = 64;
++pub const c_abort = 96;
++pub const c_proxy_err = 97;
++pub const c_error = 128;
++pub const c_hca = 129;
++pub const c_peer = 130;
++pub const c_slot_meta = 160;
++pub const c_meta_stride = 16;
++pub const c_probe = 320;
++pub const probe_stride = max_hcas + 1;
++pub const mode_broadcast: u32 = 0;
++pub const mode_personalized: u32 = 1;
++
++pub const Stripe = struct { offset: u32 = 0, len: u32 = 0 };
++pub const HcaSpec = struct { name: [64]u8 = @splat(0), name_len: usize = 0, gid: ?c_int = null };
++pub const Options = struct { slot_bytes: usize = default_slot_bytes, hcas: []const HcaSpec = &.{}, traffic_class: u8 = 0, cpu: ?u32 = null };
++pub const CollectiveKind = enum { all_gather, reduce_scatter, all_to_all, moe_combine_rs };
++pub const HcaBalance = struct { bytes: [max_hcas]u64 = .{ 0, 0 }, direct_bytes: u64 = 0, relay_bytes: u64 = 0, pieces: usize = 0 };
++
++/// Device ABI struct passed to every roce_bulk.cu kernel (must match tf_roce_bulk::BulkRegion).
++pub const BulkRegion = extern struct {
++    recv: abi.DevicePtr,
++    flags: abi.DevicePtr,
++    send: abi.DevicePtr,
++    ctrl: abi.DevicePtr,
++    counters: abi.DevicePtr,
++    slot_bytes: i64,
++    spin_limit: u32,
++    rank: i32,
++    world: i32,
++    stripes: i32,
++    klass: i32,
++    pad_: u32 = 0,
++};
++
++/// Device ABI struct for fused MoE combine + reduce-scatter (must match tf_roce_bulk::MoeCombineParams).
++pub const MoeCombineParams = extern struct {
++    dout: abi.DevicePtr,
++    wts: abi.DevicePtr = 0,
++    order: abi.DevicePtr = 0,
++    shout: abi.DevicePtr = 0,
++    out: abi.DevicePtr,
++    rows: i64,
++    col0: i64 = 0,
++    cols: i64,
++    dout_stride: i64,
++    shout_stride: i64 = 0,
++    out_stride: i64,
++    topk: i32,
++    out_bf16: i32 = 1,
++};
++
++comptime {
++    std.debug.assert(@sizeOf(BulkRegion) == 72 and @offsetOf(BulkRegion, "slot_bytes") == 40);
++    std.debug.assert(@sizeOf(MoeCombineParams) == 96 and @offsetOf(MoeCombineParams, "topk") == 88);
++    std.debug.assert(c_slot_meta + slots * c_meta_stride <= c_probe and c_probe + max_peers * probe_stride <= ctrl_bytes / 4);
++}
++
++/// Pinned host memory layout shared between the GPU kernels and dual-HCA proxy (4 KiB aligned sections).
++pub const BulkLayout = struct {
++    slot_bytes: usize,
++    peers: usize,
++    recv: usize,
++    flags: usize,
++    acks: usize,
++    send: usize,
++    ctrl: usize,
++    total: usize,
++
++    pub fn of(slot_cap: usize, world: usize) BulkLayout {
++        const peers = world - 1;
++        const s = std.mem.alignForward(usize, @min(@max(slot_cap, 4096), max_slot_bytes), 4096);
++        const flags = slots * peers * s;
++        const acks = flags + std.mem.alignForward(usize, slots * peers * max_hcas * flag_stride, 4096);
++        const send = acks + std.mem.alignForward(usize, peers * flag_stride, 4096);
++        const ctrl = send + slots * peers * s;
++        return .{ .slot_bytes = s, .peers = peers, .recv = 0, .flags = flags, .acks = acks, .send = send, .ctrl = ctrl, .total = ctrl + ctrl_bytes };
++    }
++    pub fn recvAt(l: BulkLayout, slot: usize, peer: usize) usize {
++        return l.recv + (slot * l.peers + peer) * l.slot_bytes;
++    }
++    pub fn sendAt(l: BulkLayout, slot: usize, peer: usize) usize {
++        return l.send + (slot * l.peers + peer) * l.slot_bytes;
++    }
++    pub fn flagAt(l: BulkLayout, slot: usize, peer: usize, stripe: usize, stripes: usize) usize {
++        return l.flags + ((slot * l.peers + peer) * stripes + stripe) * flag_stride;
++    }
++    pub fn ackAt(l: BulkLayout, peer: usize) usize {
++        return l.acks + peer * flag_stride;
++    }
++};
++
++/// Splits nbytes 50/50 across stripes (1 or 2), alternating odd remainder by (peer_idx + piece_idx) parity.
++pub fn splitBalanced(nbytes: u32, stripes: u32, peer_idx: u32, piece_idx: u32) [max_hcas]Stripe {
++    if (stripes <= 1 or nbytes == 0) return .{ .{ .offset = 0, .len = nbytes }, .{} };
++    const heavy: u32 = (peer_idx +% piece_idx) & 1;
++    const len0: u32 = if (nbytes % 16 == 0) blk: {
++        const packs = nbytes / 16;
++        break :blk (if (heavy == 0) packs - packs / 2 else packs / 2) * 16;
++    } else if (heavy == 0) nbytes - nbytes / 2 else nbytes / 2;
++    return .{ .{ .offset = 0, .len = len0 }, .{ .offset = len0, .len = nbytes - len0 } };
++}
++
++/// Cyclic peer order starting at (rank + 1) % world to prevent switch incast across ranks.
++pub fn cyclicPeer(rank: usize, world: usize, step: usize) usize {
++    return (rank + 1 + step) % world;
++}
++
++/// Computes exact per-HCA byte balance for rank `rank` in direct switch mode over `world` ranks and `stripes` HCAs.
++pub fn accountDirectSwitch(kind: CollectiveKind, world: usize, rank: usize, stripes: u32, slot_bytes: usize, rows: usize, row_bytes: usize) HcaBalance {
++    var bal: HcaBalance = .{};
++    if (world < 2 or rows == 0 or row_bytes == 0) return bal;
++    const cap: usize = if (kind == .reduce_scatter or kind == .moe_combine_rs) (slot_bytes / 16) * 16 else slot_bytes;
++    const max_bytes: usize = if (kind == .all_gather) rows * row_bytes else ((rows + world - 1) / world) * row_bytes;
++    bal.pieces = (max_bytes + cap - 1) / cap;
++    for (0..bal.pieces) |pi| {
++        const off = pi * cap;
++        for (0..world - 1) |step| {
++            const dst = cyclicPeer(rank, world, step);
++            const p = peerIndex(rank, dst);
++            const total: usize = if (kind == .all_gather) rows * row_bytes else blk: {
++                const s = rank_scatter.share(rows, world, dst);
++                break :blk (s[1] - s[0]) * row_bytes;
++            };
++            const len: u32 = if (off < total) @intCast(@min(cap, total - off)) else 0;
++            const sp = splitBalanced(len, stripes, @intCast(p), @intCast(pi));
++            for (0..stripes) |h| bal.bytes[h] += sp[h].len;
++            bal.direct_bytes += len;
++        }
++    }
++    return bal;
++}
++
++/// Piece count and launch grid for a bulk collective with piece capacity `cap` and largest share `total_bytes`.
++pub const PiecePlan = struct {
++    pieces: usize,
++    grid: u32,
++    klass: i32,
++    pub fn of(total_bytes: usize, cap: usize) PiecePlan {
++        if (total_bytes == 0 or cap == 0) return .{ .pieces = 0, .grid = 1, .klass = 0 };
++        const pieces = (total_bytes + cap - 1) / cap;
++        const packs = @max(1, (@min(total_bytes, cap) + 15) / 16);
++        const need = @max(1, std.math.divCeil(usize, packs, 2 * threads) catch 1);
++        const grid: u32 = @intCast(@min(std.math.ceilPowerOfTwo(usize, need) catch max_blocks, max_blocks));
++        return .{ .pieces = pieces, .grid = grid, .klass = @intCast(std.math.log2_int(u32, grid)) };
++    }
++};
+diff --git a/zig/src/cuda/roce_bulk_test.zig b/zig/src/cuda/roce_bulk_test.zig
+index 863cfee0e6..f9350998cb 100644
+--- a/zig/src/cuda/roce_bulk_test.zig
++++ b/zig/src/cuda/roce_bulk_test.zig
+@@ -73,7 +73,7 @@ fn fakeChannel(d: *Driver, region_mem: []align(4096) u8, rank: u8, world: u8, sl
+         .layout = layout,
+         .region = .{ .d = d, .bytes = region_mem[0..layout.total] },
+         .region_dev = 0x2000_0000,
+-        .counters = .{ .d = d, .ptr = 0x3000_0000, .len = 256 },
++        .counters = .{ .d = d, .ptr = 0x3000_0000, .len = bulk.counter_words * 4 },
+         .module = undefined,
+         .f_all_gather = .{ .d = d, .handle = @ptrFromInt(11) },
+         .f_reduce_scatter = .{ .d = d, .handle = @ptrFromInt(12) },
+@@ -176,7 +176,7 @@ test "BulkChannel refuses unsupported world sizes and propagates abort or proxy
+     ch.abort();
+     try t.expect(!ch.running.load(.acquire));
+     const ctrl: [*]u32 = @ptrCast(@alignCast(ch.region.bytes.ptr + layout.ctrl));
+-    try t.expectEqual(@as(u32, 1), ctrl[6]);
++    try t.expectEqual(@as(u32, 1), ctrl[bulk.c_abort]);
+ 
+     // Proxy or device error surfaces via check() and blocks further collective launches.
+     ch.failed.store(true, .release);
+@@ -298,7 +298,10 @@ test "BulkLayout, piece splitting and balanced dual-HCA 50/50 split across world
+             if (w == 4 and kind != .all_gather) try t.expectEqual(@as(u64, 3 * (64 * 4096) / 2), bal.bytes[0]);
+         };
+     }
+-    try t.expectEqual(@as(usize, 4), bulk.slots);
++    try t.expectEqual(@as(usize, 8), bulk.slots);
++    try t.expect(bulk.c_consumed - bulk.c_seq >= 32 and bulk.c_send_done - bulk.c_consumed >= 32);
++    try t.expect(bulk.c_abort - bulk.c_send_done >= 32 and bulk.c_error - bulk.c_abort >= 32);
++    try t.expect(bulk.c_slot_meta - bulk.c_error >= 32 and bulk.c_probe >= bulk.c_slot_meta + bulk.slots * bulk.c_meta_stride);
+     try t.expectEqual(@as(usize, 8), PiecePlan.of(8 << 20, bulk.default_slot_bytes).pieces);
+     try t.expectEqual(@as(u32, 16), PiecePlan.of(bulk.default_slot_bytes, bulk.default_slot_bytes).grid);
+     try t.expectEqual(@as(i32, 4), PiecePlan.of(bulk.default_slot_bytes, bulk.default_slot_bytes).klass);
+diff --git a/zig/src/fabric/tp/roce_bulk_route_test.zig b/zig/src/fabric/tp/roce_bulk_route_test.zig
+index 77a9cc2cb7..4abe0be571 100644
+--- a/zig/src/fabric/tp/roce_bulk_route_test.zig
++++ b/zig/src/fabric/tp/roce_bulk_route_test.zig
+@@ -93,7 +93,7 @@ fn makeBulk(d: *cuda.Driver, mem: []align(4096) u8, rank: u8, world: u8, slot_by
+         .layout = layout,
+         .region = .{ .d = d, .bytes = mem[0..layout.total] },
+         .region_dev = 0x2000_0000,
+-        .counters = .{ .d = d, .ptr = 0x3000_0000, .len = 256 },
++        .counters = .{ .d = d, .ptr = 0x3000_0000, .len = cuda.roce_bulk.counter_words * 4 },
+         .module = undefined,
+         .f_all_gather = .{ .d = d, .handle = @ptrFromInt(bulk_fn) },
+         .f_reduce_scatter = .{ .d = d, .handle = @ptrFromInt(0x203) },
