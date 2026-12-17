@@ -1,0 +1,389 @@
+From cf4905ee3ceb3e4ecbb27f08c4f558371f7f65cf Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 18:10:26 +0700
+Subject: [PATCH 123/127] cuda(exl3_block): add running-pointer double-buffered
+ gu_v2 path (0/0/0 spills)
+
+Add x3gm_fp8_gu128.cuh for BM=128 BN=128 K_STEP=64 non-ACC16 gate/up (leaving gu_v2_acc16, gu, dn, dn_v2_acc16 untouched): running byte pointers xp0/xp1/wptr0/wptr1, running ring offsets cur_off/fill_off/nxt_off, closed-form wdst_of and compile-time CNT16, packed aok, K2 in {3,4,8} closed-form bit-window prep, 4-phase interleaved DecStepGu, double-buffered ldmatrix4 with first load before cp.async, and epilogue metadata reload from meta_sh. Strictly bit-exact, 0 new env flags, 128r / 1056 B static SMEM / 0-0-0 spills on sm_121a and sm_120a.
+---
+ zig/kernels/cuda/exl3_block/x3gm_fp8.cuh      |   3 +
+ .../cuda/exl3_block/x3gm_fp8_gu128.cuh        | 349 ++++++++++++++++++
+ 2 files changed, 352 insertions(+)
+ create mode 100644 zig/kernels/cuda/exl3_block/x3gm_fp8_gu128.cuh
+
+diff --git a/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh b/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh
+index 0f851b8215..23279fc4c8 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh
++++ b/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh
+@@ -320,6 +320,7 @@ __device__ __forceinline__ void item(const Fp8Args& a, unsigned char* smem, cons
+ }  // namespace fp8
+ }  // namespace dsv41_x3gm
+ #include "x3gm_fp8_dn256.cuh"
++#include "x3gm_fp8_gu128.cuh"
+ namespace dsv41_x3gm {
+ namespace fp8 {
+ 
+@@ -532,6 +533,8 @@ __device__ __forceinline__ void persistent_loop(const Fp8Args& a) {
+             }                                                                                                         \
+         } else if constexpr (DN128) {                                                                                 \
+             item_dn128<K, ACC16>(a, smem, rows_sh[cur], sc_sh, e, cnt, nb, side, true);                               \
++        } else if constexpr (MATS == 2 && BM == 128 && !ACC16) {                                                      \
++            item_gu128<K>(a, smem, rows_sh[cur], e, cnt, nb, side);                                                   \
+         } else {                                                                                                      \
+             item<MATS, BM, K, NGR, ACC16>(a, smem, rows_sh[cur], sc_sh, e, cnt, nb, side);                            \
+         }                                                                                                             \
+diff --git a/zig/kernels/cuda/exl3_block/x3gm_fp8_gu128.cuh b/zig/kernels/cuda/exl3_block/x3gm_fp8_gu128.cuh
+new file mode 100644
+index 0000000000..f4d4577073
+--- /dev/null
++++ b/zig/kernels/cuda/exl3_block/x3gm_fp8_gu128.cuh
+@@ -0,0 +1,349 @@
++// Running-pointer, double-buffered, 4-phase-decoded BM=128 BN=128 K_STEP=64 E4M3 gate/up path (bit-exact, 0 flags).
++#pragma once
++
++namespace dsv41_x3gm {
++namespace fp8 {
++
++template <int K2>
++struct LoaderGu128 {
++    using C = Cfg<2, 128, K2, 8>;
++    static constexpr int THREADS = C::THREADS, WCH = 2 * KS * NB * K2;
++    static constexpr int WPT = (WCH + THREADS - 1) / THREADS;
++    static_assert(WPT == 1 || WPT == 2, "at most two weight chunks per thread");
++    const uint8_t* xp0;
++    const uint8_t* xp1;
++    const uint8_t* wptr0;
++    const uint8_t* wptr1;
++    uint32_t aok;
++
++    __device__ __forceinline__ static uint32_t adst_of(int tid) {
++        const int am = tid >> 8, ar0 = (tid >> 2) & 63, ac = tid & 3;
++        return (uint32_t)((am * 128 + ar0) * K_STEP + swz<CPR>(ar0, ac) * 16);
++    }
++
++    __device__ __forceinline__ static uint32_t wdst_of(int i) {
++        return (uint32_t)C::A_BYTES + (uint32_t)i * 16u;
++    }
++
++    template <int N8>
++    __device__ __forceinline__ void load(uint32_t smem_u32, uint32_t slot_off, uint32_t ws_bytes, int tid) {
++        constexpr int CNT16 = ((N8 + 1) & ~1) * 8;
++        const uint32_t st = smem_u32 + slot_off;
++        if (CNT16 >= 64 || ((tid >> 2) & 63) < CNT16) {
++            tf_common::cp16z(st + adst_of(tid), xp0, (aok & 1u) != 0u);
++            xp0 += K_STEP;
++        }
++        if constexpr (CNT16 > 64) {
++            if (CNT16 >= 128 || ((tid >> 2) & 63) < CNT16 - 64) {
++                tf_common::cp16z(st + adst_of(tid) + (uint32_t)(64 * K_STEP), xp1, (aok & 2u) != 0u);
++                xp1 += K_STEP;
++            }
++        }
++        if (WCH >= THREADS || tid < WCH) {
++            tf_common::cp16z(st + wdst_of(tid), wptr0, true);
++            wptr0 += ws_bytes;
++        }
++        if constexpr (WPT == 2) {
++            if (WCH % THREADS == 0 || tid + THREADS < WCH) {
++                tf_common::cp16z(st + wdst_of(tid + THREADS), wptr1, true);
++                wptr1 += ws_bytes;
++            }
++        }
++    }
++};
++
++template <int K2>
++__device__ __forceinline__ void decode_half_prep(const uint32_t* tile, const FastMap<K2>& m, int lane,
++                                                 uint32_t& hi, uint32_t& m2) {
++    if constexpr (K2 == 8) {
++        (void)m;
++        const uint32_t w0 = tile[(lane + 31) & 31], w1 = tile[lane];
++        hi = __funnelshift_l(w1, w0, 20);
++        m2 = w1;
++    } else if constexpr (K2 == 4) {
++        (void)m;
++        const uint32_t w0 = tile[((lane + 31) >> 1) & 15], w1 = tile[((lane + 1) >> 1) & 15];
++        hi = __funnelshift_l(w1, w0, (lane & 1) ? 2 : 18);
++        m2 = 0u;
++    } else if constexpr (K2 == 3) {
++        (void)m;
++        const int u = (3 * lane + 4) >> 3;
++        const uint32_t w0 = tile[u == 0 ? 11 : u - 1], w1 = tile[u == 12 ? 0 : u];
++        hi = __funnelshift_l(w1, w0, (12 * lane + 17) & 31);
++        m2 = 0u;
++    } else {
++        (void)lane;
++        using M = FastMap<K2>;
++        const uint32_t w0 = tile[m.w[0]], w1 = tile[m.w[1]];
++        hi = __funnelshift_l(w1, w0, m.off);
++        m2 = 0u;
++        if constexpr (M::SPLIT > 0) {
++            const uint32_t mid = (M::LW == 3) ? __funnelshift_l(tile[m.w[2]], w1, m.off) : (w1 << m.off);
++            m2 = __funnelshift_l(mid, hi, M::SPLIT);
++        }
++    }
++}
++
++template <int K2>
++__device__ __forceinline__ uint32_t decode_half_lo(uint32_t hi, uint32_t m2) {
++    if constexpr (K2 == 8) {
++        return e4m3x4(cb_pair<MUL1>(hi >> 16, (hi >> 12) & 0xffffu),
++                      cb_pair<MUL1>(__byte_perm(hi, 0u, 0x4421), m2 >> 16));
++    } else {
++        using M = FastMap<K2>;
++        return e4m3x4(cb_pair<MUL1>(ext16<d_off<K2>(0), M::SPLIT>(hi, m2), ext16<d_off<K2>(1), M::SPLIT>(hi, m2)),
++                      cb_pair<MUL1>(ext16<d_off<K2>(2), M::SPLIT>(hi, m2), ext16<d_off<K2>(3), M::SPLIT>(hi, m2)));
++    }
++}
++
++template <int K2>
++__device__ __forceinline__ uint32_t decode_half_hi(uint32_t hi, uint32_t m2) {
++    if constexpr (K2 == 8) {
++        (void)hi;
++        return e4m3x4(cb_pair<MUL1>((m2 >> 12) & 0xffffu, __byte_perm(m2, 0u, 0x4421)),
++                      cb_pair<MUL1>((m2 >> 4) & 0xffffu, m2 & 0xffffu));
++    } else {
++        using M = FastMap<K2>;
++        return e4m3x4(cb_pair<MUL1>(ext16<d_off<K2>(4), M::SPLIT>(hi, m2), ext16<d_off<K2>(5), M::SPLIT>(hi, m2)),
++                      cb_pair<MUL1>(ext16<d_off<K2>(6), M::SPLIT>(hi, m2), ext16<d_off<K2>(7), M::SPLIT>(hi, m2)));
++    }
++}
++
++template <int K2>
++struct DecStepGu {
++    uint32_t hi, m2;
++    __device__ __forceinline__ void p0(const uint32_t* w0, const FastMap<K2>& map, int lane, uint32_t& d0) {
++        decode_half_prep<K2>(w0, map, lane, hi, m2);
++        d0 = decode_half_lo<K2>(hi, m2);
++    }
++    __device__ __forceinline__ void p1(uint32_t& d1) const { d1 = decode_half_hi<K2>(hi, m2); }
++    __device__ __forceinline__ void p2(const uint32_t* w1, const FastMap<K2>& map, int lane, uint32_t& d2) {
++        decode_half_prep<K2>(w1, map, lane, hi, m2);
++        d2 = decode_half_lo<K2>(hi, m2);
++    }
++    __device__ __forceinline__ void p3(uint32_t& d3) const { d3 = decode_half_hi<K2>(hi, m2); }
++};
++
++template <int N8, int K2, bool DBL_B, bool PRE_B0>
++__device__ __forceinline__ void mma_n8_gu(float (&acc)[16][4], const uint32_t (&ae)[4], uint32_t a_addr,
++                                          uint32_t (&b_init)[4], const uint32_t* w0, const uint32_t* w1,
++                                          const FastMap<K2>& map, int lane, uint32_t (&dst)[4]) {
++    constexpr int PAIRS = N8 / 2;
++    DecStepGu<K2> ds{};
++    if constexpr (PAIRS >= 4 && DBL_B) {
++        uint32_t b[2][4];
++        if constexpr (PRE_B0) {
++#pragma unroll
++            for (int i = 0; i < 4; ++i) b[0][i] = b_init[i];
++        } else {
++            qmm_frag::ldmatrix4(b[0], a_addr);
++        }
++#pragma unroll
++        for (int np = 0; np < PAIRS; ++np) {
++            const int cur = np & 1, nxt = cur ^ 1;
++            if (np + 1 < PAIRS) qmm_frag::ldmatrix4(b[nxt], a_addr + (uint32_t)((np + 1) * 16 * K_STEP));
++            mma16832(acc[2 * np], ae, b[cur][0], b[cur][1]);
++            mma16832(acc[2 * np + 1], ae, b[cur][2], b[cur][3]);
++            if (np == 0) ds.p0(w0, map, lane, dst[0]);
++            else if (np == (PAIRS >= 6 ? 2 : 1)) ds.p1(dst[1]);
++            else if (np == PAIRS / 2) ds.p2(w1, map, lane, dst[2]);
++            else if (np == (PAIRS >= 6 ? PAIRS - 2 : 3)) ds.p3(dst[3]);
++        }
++    } else if constexpr (PAIRS > 0) {
++#pragma unroll
++        for (int np = 0; np < PAIRS; ++np) {
++            uint32_t b[4];
++            if (PRE_B0 && np == 0) {
++#pragma unroll
++                for (int i = 0; i < 4; ++i) b[i] = b_init[i];
++            } else {
++                qmm_frag::ldmatrix4(b, a_addr + (uint32_t)(np * 16 * K_STEP));
++            }
++            mma16832(acc[2 * np], ae, b[0], b[1]);
++            mma16832(acc[2 * np + 1], ae, b[2], b[3]);
++            if (PAIRS >= 4) {
++                if (np == 0) ds.p0(w0, map, lane, dst[0]);
++                else if (np == (PAIRS >= 6 ? 2 : 1)) ds.p1(dst[1]);
++                else if (np == PAIRS / 2) ds.p2(w1, map, lane, dst[2]);
++                else if (np == (PAIRS >= 6 ? PAIRS - 2 : 3)) ds.p3(dst[3]);
++            } else {
++                if (np == 0) decode_tile_e4m3<K2>(w0, map, lane, dst[0], dst[1]);
++                if (np == PAIRS / 2) decode_tile_e4m3<K2>(w1, map, lane, dst[2], dst[3]);
++            }
++        }
++    }
++    if constexpr ((N8 & 1) != 0) {
++        uint32_t bt[2];
++        qmm_frag::ldmatrix2(bt, a_addr + (uint32_t)(PAIRS * 16 * K_STEP));
++        mma16832(acc[2 * PAIRS], ae, bt[0], bt[1]);
++    }
++    if constexpr (PAIRS == 0) {
++        decode_tile_e4m3<K2>(w0, map, lane, dst[0], dst[1]);
++        decode_tile_e4m3<K2>(w1, map, lane, dst[2], dst[3]);
++    }
++}
++
++template <int N8, int K2, bool DBL_B, typename Side>
++__device__ __forceinline__ void kloop_gu128(float (&acc)[16][4], const unsigned char* smem, uint32_t smem_u32,
++                                            int S, uint32_t a_base, uint32_t w_off, int tid, int lane,
++                                            const FastMap<K2>& map, LoaderGu128<K2>& loader, Side& side) {
++    using C = Cfg<2, 128, K2, 8>;
++    constexpr int TW = C::TW, NSA = C::NSA;
++    constexpr uint32_t STAGE = (uint32_t)C::STAGE, RING_END = (uint32_t)C::RING;
++    const uint32_t ws_bytes = (uint32_t)((side.a.N >> 4) * (KS * TW * 4));
++#pragma unroll
++    for (int s = 0; s < NSA - 1; ++s) {
++        if (s < S) loader.template load<N8>(smem_u32, (uint32_t)s * STAGE, ws_bytes, tid);
++        cp_commit();
++    }
++    cp_wait<NSA - 3>();
++    __syncthreads();
++    if (S > 0) {
++        uint32_t ae0[4];
++        const uint32_t* W0 = reinterpret_cast<const uint32_t*>(smem + w_off);
++        decode_tile_e4m3<K2>(W0, map, lane, ae0[0], ae0[1]);
++        decode_tile_e4m3<K2>(W0 + NB * TW, map, lane, ae0[2], ae0[3]);
++        uint32_t cur_off = 0u, fill_off = (uint32_t)(NSA - 1) * STAGE;
++        int s = 0;
++        do {
++            if (s < 5) side.step(s);
++            const uint32_t stage_base = smem_u32 + cur_off;
++            uint32_t b_init[4];
++            constexpr bool HAS_B0 = (N8 >= 2);
++            if constexpr (HAS_B0) qmm_frag::ldmatrix4(b_init, stage_base + a_base);
++            if (s + NSA - 1 < S) loader.template load<N8>(smem_u32, fill_off, ws_bytes, tid);
++            cp_commit();
++            uint32_t nxt_off = cur_off + STAGE;
++            if (nxt_off == RING_END) nxt_off = 0u;
++            const uint32_t stn_off = (s + 1 < S) ? nxt_off : cur_off;
++            const uint32_t* Wd = reinterpret_cast<const uint32_t*>(smem + cur_off + w_off);
++            const uint32_t* Wn = reinterpret_cast<const uint32_t*>(smem + stn_off + w_off);
++            uint32_t ae1[4];
++            mma_n8_gu<N8, K2, DBL_B, HAS_B0>(acc, ae0, stage_base + a_base, b_init,
++                                             Wd + 2 * NB * TW, Wd + 3 * NB * TW, map, lane, ae1);
++            mma_n8_gu<N8, K2, DBL_B, false>(acc, ae1, stage_base + (a_base ^ 32u), b_init,
++                                            Wn, Wn + NB * TW, map, lane, ae0);
++            fill_off = cur_off;
++            cur_off = nxt_off;
++            cp_wait<NSA - 3>();
++            __syncthreads();
++        } while (++s < S);
++    }
++    cp_wait<0>();
++}
++
++template <int K2, typename Side>
++__device__ __forceinline__ void item_gu128(const Fp8Args& a, unsigned char* smem, const int* rows_sh, int e,
++                                           int cnt, int nb, Side& side) {
++    using C = Cfg<2, 128, K2, 8>;
++    using L = LoaderGu128<K2>;
++    constexpr int TW = C::TW, ER = C::ER, W = C::W;
++    const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int mat = warp >> 3, slice = warp & 7, g = lane >> 2, t = lane & 3;
++    const int K = a.K, N = a.N, NTILES = N >> 4, S = K / K_STEP;
++    const int lr = (lane & 7) + ((lane >> 4) << 3), lc = (lane >> 3) & 1;
++    const uint32_t a_base = (uint32_t)(mat * 128 * K_STEP + lr * K_STEP + swz<CPR>(lr, lc) * 16);
++    const uint32_t w_off = (uint32_t)C::A_BYTES + (uint32_t)((mat * KS * NB + slice) * TW) * (uint32_t)sizeof(uint32_t);
++    const uint32_t smem_u32 = tf_common::smem(smem);
++    const FastMap<K2> map(lane);
++    const uint8_t* te0 = reinterpret_cast<const uint8_t*>(a.tp0[e]);
++    const uint8_t* te1 = reinterpret_cast<const uint8_t*>(a.tp1[e]);
++    const int cnt16 = (cnt + 15) & ~15;
++
++    const int am = tid >> 8, ar0 = (tid >> 2) & 63, ac = tid & 3;
++    const int arow0 = ar0 < cnt16 ? rows_sh[ar0] : -1;
++    const int arow1 = (ar0 + 64) < cnt16 ? rows_sh[ar0 + 64] : -1;
++    const uint8_t* abase = (am ? a.x1 : a.x0) + ac * 16;
++    const int q0 = tid % K2, n0 = (tid / K2) % NB, kk0 = (tid / (K2 * NB)) % KS, m0 = tid / (K2 * NB * KS);
++    const uint8_t* wptr1 = te0;
++    if constexpr (L::WPT == 2) {
++        const int i1 = tid + C::THREADS;
++        if (L::WCH % C::THREADS == 0 || i1 < L::WCH) {
++            const int q1 = i1 % K2, n1 = (i1 / K2) % NB, kk1 = (i1 / (K2 * NB)) % KS, m1 = i1 / (K2 * NB * KS);
++            wptr1 = (m1 ? te1 : te0) + (size_t)((kk1 * NTILES + nb * NB + n1) * TW + q1 * 4) * 4u;
++        }
++    }
++    L loader{
++        arow0 >= 0 ? abase + (size_t)arow0 * (size_t)K : abase,
++        arow1 >= 0 ? abase + (size_t)arow1 * (size_t)K : abase,
++        (L::WCH >= C::THREADS || tid < L::WCH)
++            ? (m0 ? te1 : te0) + (size_t)((kk0 * NTILES + nb * NB + n0) * TW + q0 * 4) * 4u
++            : te0,
++        wptr1,
++        (arow0 >= 0 ? 1u : 0u) | (arow1 >= 0 ? 2u : 0u),
++    };
++
++    float acc[16][4];
++#pragma unroll
++    for (int n = 0; n < 16; ++n)
++#pragma unroll
++        for (int c = 0; c < 4; ++c) acc[n][c] = 0.f;
++
++    const int n8 = (cnt + 7) >> 3;
++#define X3GM_FP8_GU128(G)                                                                                             \
++    kloop_gu128<G, K2, (G <= 16)>(acc, smem, smem_u32, S, a_base, w_off, tid, lane, map, loader, side)
++    switch (n8 <= 8 ? n8 : (n8 + 1) & ~1) {
++        case 1: X3GM_FP8_GU128(1); break;  case 2: X3GM_FP8_GU128(2); break;
++        case 3: X3GM_FP8_GU128(3); break;  case 4: X3GM_FP8_GU128(4); break;
++        case 5: X3GM_FP8_GU128(5); break;  case 6: X3GM_FP8_GU128(6); break;
++        case 7: X3GM_FP8_GU128(7); break;  case 8: X3GM_FP8_GU128(8); break;
++        case 10: X3GM_FP8_GU128(10); break; case 12: X3GM_FP8_GU128(12); break;
++        case 14: X3GM_FP8_GU128(14); break; default: X3GM_FP8_GU128(16); break;
++    }
++#undef X3GM_FP8_GU128
++
++    const int cur = side.nx ^ 1;
++    const volatile int* meta = side.meta_sh[cur];
++    const int ep_it = meta[0], ep_e = meta[1], ep_raw = meta[3];
++    const int ep_cnt = ep_raw > 128 ? 128 : ep_raw;
++    const int ep_nb = ep_it % (N >> 7);
++    float* ep = reinterpret_cast<float*>(smem);
++    float* E0 = ep + ((size_t)(mat * ER + 2 * t) * LDE + slice * 16 + g);
++    const int c0 = 4 * lane;
++    const size_t col = (size_t)ep_e * N + ep_nb * 128 + c0;
++    float sv0[4], sv1[4], sd[4];
++    load_sv4(a.sv0, col, sv0);
++    load_sv4(a.sv1, col, sv1);
++    load_sv4(a.sd, col, sd);
++#pragma unroll
++    for (int rd = 0; rd < C::ROUNDS; ++rd) {
++        if (rd) __syncthreads();
++        if (ER * rd < ep_cnt) {
++#pragma unroll
++            for (int n = 0; n < 8; ++n) {
++                const int ng = rd * 8 + n;
++                float* E = E0 + n * (8 * LDE);
++                E[0] = acc[ng][0]; E[LDE] = acc[ng][1]; E[8] = acc[ng][2]; E[LDE + 8] = acc[ng][3];
++            }
++        }
++        __syncthreads();
++        for (int r = warp; r < ER && ER * rd + r < ep_cnt; r += W) {
++            const int row = side.rows_sh[cur][ER * rd + r];
++            float v[4];
++            *reinterpret_cast<float4*>(v) = *reinterpret_cast<const float4*>(ep + (size_t)r * LDE + c0);
++            tf_exl3::fwht128(v, lane);
++            const float s0 = a.sc0[row] * HAD, s1 = a.sc1[row] * HAD;
++            float u[4];
++            *reinterpret_cast<float4*>(u) = *reinterpret_cast<const float4*>(ep + ((size_t)ER + r) * LDE + c0);
++            tf_exl3::fwht128(u, lane);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float gg = fminf(v[j] * s0 * sv0[j], a.limit);
++                const float uu = fminf(fmaxf(u[j] * s1 * sv1[j], -a.limit), a.limit);
++                v[j] = (gg / (1.f + expf(-gg)) * uu) * sd[j];
++            }
++            tf_exl3::fwht128(v, lane);
++            const float f0 = v[0] * HAD, f1 = v[1] * HAD, f2 = v[2] * HAD, f3 = v[3] * HAD;
++            float amax = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
++#pragma unroll
++            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
++            const float sc = fmaxf(amax, 1e-12f) / 448.f;
++            if (lane == 0) a.xsd[(size_t)row * (N >> 7) + ep_nb] = sc;
++            st_cs_u32(reinterpret_cast<uint32_t*>(a.xd + (size_t)row * N + ep_nb * 128 + c0),
++                      pack_k16_e4m3(f0, f1, f2, f3, 1.f / sc, lane));
++        }
++    }
++}
++
++}  // namespace fp8
++}  // namespace dsv41_x3gm

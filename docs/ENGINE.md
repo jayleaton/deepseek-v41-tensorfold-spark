@@ -2,7 +2,7 @@
 
 The recipe builds unmodified upstream [TensorFold](https://github.com/ashhart/TensorFold) at the exact commit in
 [`config/tensorfold.rev`](../config/tensorfold.rev) (`1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`, tree
-`883e2e253237e0a6390bbeb35da4686271973138` after patches `0001`–`0119`, including Wave 4B `0033`–`0035`, patch `0036`
+`944228a2794a1db38a4927db64d597227118d6c4` after patches `0001`–`0127`, including Wave 4B `0033`–`0035`, patch `0036`
 forwarding `-Dsm` into `dsv41_images.zig`, Wave 5A `0037`–`0038`, Wave 5D `0039`–`0045`, Wave 6A–6E `0046`–`0067`,
 clean-room Apache-2.0 Wave 7A–7C `0068`–`0075` (routed-MoE `x3gm_fp8` BF16 down/combine, fused `1x128` gateup E4M3
 quant, pipelined decode + opt-in `BM=128` `TF_DSV41_GM_FP8_V2`, opt-in bit-exact fused/row-sharded prefill mHC
@@ -30,15 +30,21 @@ parity fixes + explicit `TF_DSV41_DENSE3_MINB4` precedence over `LIN2_CLUSTER` a
 tail waiters + adaptive non-fused `x3ld` gate/up `SK` at `R >= 8` on `sms >= 128`), clean-room Apache-2.0 Wave 10.1
 Zig-only CPU-affinity fixes `0107`–`0108` (`roce_bulk` proxy CPU selection avoids both `roce_cpu` and resolved
 `TF_TP_PLAN_PIN` with unpinned fallback when fewer cores remain, and Linux Engram `WorkerPool` restores the saved
-pre-pin allowed CPU mask minus recorded `plan`/`roce`/`bulk` pinned cores when at least 2 CPUs remain), and clean-room
+pre-pin allowed CPU mask minus recorded `plan`/`roce`/`bulk` pinned cores when at least 2 CPUs remain), clean-room
 Apache-2.0 Unified Wave 11 `0109`–`0119` (`Session.open` `errdefer` `clearPinned(.roce/.bulk)` fix, Wave 11A bit-exact
 `x3gm_fp8_gu_v2` L2-cached weights/spill removal + `pfdense_fp8` interleaved unpack + `x3gm_fp8_dn_v2` wide `BM=128`
 `BN=256` `K_STEP=128` path, Wave 11B `attn_pf` `pf_deq2_ue8m0` + 512-thread `Q`-in-regs `87,296 B` + native CUDA
 `tf_dsv41_stream_topk_rb4` gated by existing `TF_DSV41_ATTN_PF_CUDA` / `TF_DSV41_STREAM_RB=4` + bit-exact
 `top_positions_kernel` `42,016 B` static SMEM key cache, and Wave 11C `roce_bulk` 8-slot ring/dedicated ack QP/cache-line
 ctrl/unrolled copies + bit-exact `mhc_pf::site_finish_kernel` coalesced `fn` loads/balanced warps/42-barrier `POST=1`
-store + opt-in fused FP8 `roce_all_gather_fp8_bf16` under `TF_DSV41_MHC_PF_FP8_COMM`; zero new env flags; historical
-notes below
+store + opt-in fused FP8 `roce_all_gather_fp8_bf16` under `TF_DSV41_MHC_PF_FP8_COMM`), and clean-room Apache-2.0
+Unified Wave 12 `0120`–`0127` (Wave 12A revert of `0114` back to `0113` 256-thread / `88,832 B` `attn_pf` while keeping
+shared PTX helpers for `0115` + `top_positions_kernel` `sm_121` `.usage` refresh to `50r` / `42,016 B`, Wave 12B
+bit-exact `x3gm_fp8_dn_v2` live-range trim `8/8/220 -> 8/4/4 B` + running-pointer double-buffered `x3gm_fp8_gu128.cuh`
+`0/0/0` + register-cached `rot_quant_fast.cuh` `K <= 5120`, and Wave 12C bit-exact `roce_reduce_scatter_f32` spill
+removal + opt-in fused FP8 TP=2 mailbox all-gather `tp_mailbox_gather_fp8_bf16` under `TF_DSV41_MHC_PF_FP8_COMM`
+requiring `tp_mailbox.fatbin` rebuild on bare-metal builds + `common/cp_async.cuh` `ld_nc` wrapper reuse; zero new env
+flags; historical notes below
 describe the earlier `f212eeabd` pin), fetched from
 [`config/tensorfold.repo`](../config/tensorfold.repo), and applies this recipe's patch series over it:
 [`patches/`](../patches/) `0001` to the number in [`config/tensorfold.patches`](../config/tensorfold.patches), in

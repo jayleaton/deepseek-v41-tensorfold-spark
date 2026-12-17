@@ -1,0 +1,54 @@
+From 210d609f786ed874e826f4f761d81c756303ea3f Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 17:22:45 +0700
+Subject: [PATCH 125/127] cuda(roce_bulk): eliminate roce_reduce_scatter_f32
+ stack spill
+
+Replace the 56-byte runtime-indexed recv_ptrs[kMaxPeers] local array in
+ReduceScatterF32Op::consume with a running pointer stepped by reg.slot_bytes
+across ascending rank order 0..world-1 (strictly 0-ULP bit-exact).
+
+Removes the 80 B stack frame and 20 B spill stores / 20 B spill loads on
+sm_121a and sm_120a under nvcc 13.0.88 (40r 80/20/20 -> 64r 0/0/0, 2 CTAs/SM),
+leaving all other kernels in roce_bulk.cu unchanged.
+---
+ zig/kernels/cuda/roce_bulk.cu | 24 ++++++++++++++++--------
+ 1 file changed, 16 insertions(+), 8 deletions(-)
+
+diff --git a/zig/kernels/cuda/roce_bulk.cu b/zig/kernels/cuda/roce_bulk.cu
+index 416b9ac707..70abddbd2b 100644
+--- a/zig/kernels/cuda/roce_bulk.cu
++++ b/zig/kernels/cuda/roce_bulk.cu
+@@ -353,16 +353,24 @@ struct ReduceScatterF32Op {
+         const int64_t e0 = pi * piece_elems;
+         const int64_t ne = elems_for(reg.rank, e0);
+         const int64_t my_base = share_lo(rows, reg.world, reg.rank) * cols + e0;
+-        const float* recv_ptrs[kMaxPeers];
+-        const int32_t peers = reg.world - 1;
+-        for (int32_t p = 0; p < peers; ++p) {
+-            recv_ptrs[p] = reinterpret_cast<const float*>(recv_slot(reg, slot, p));
+-        }
++        const uint8_t* slot_base = recv_slot(reg, slot, 0);
+         for (int64_t i = at; i < ne; i += stride) {
+-            float acc = reg.rank == 0 ? partial[my_base + i] : ld_relaxed_sys_f32(recv_ptrs[0] + i);
++            const uint8_t* pp = slot_base;
++            float acc;
++            if (reg.rank == 0) {
++                acc = partial[my_base + i];
++            } else {
++                acc = ld_relaxed_sys_f32(reinterpret_cast<const float*>(pp) + i);
++                pp += reg.slot_bytes;
++            }
+             for (int32_t r = 1; r < reg.world; ++r) {
+-                const float term = r == reg.rank ? partial[my_base + i]
+-                                                 : ld_relaxed_sys_f32(recv_ptrs[peer_of(reg.rank, r)] + i);
++                float term;
++                if (r == reg.rank) {
++                    term = partial[my_base + i];
++                } else {
++                    term = ld_relaxed_sys_f32(reinterpret_cast<const float*>(pp) + i);
++                    pp += reg.slot_bytes;
++                }
+                 acc = __fadd_rn(acc, term);
+             }
+             if (out_bf16 != 0) {

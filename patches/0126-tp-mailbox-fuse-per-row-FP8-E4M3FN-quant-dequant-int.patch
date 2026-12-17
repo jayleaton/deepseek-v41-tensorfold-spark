@@ -1,0 +1,707 @@
+From 177dddf7670a7c0fe7fa104f2fc62dcc2d9d2b41 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 17:26:35 +0700
+Subject: [PATCH 126/127] tp(mailbox): fuse per-row FP8 E4M3FN quant/dequant
+ into TP=2 all-gather
+
+Add tp_mailbox_gather_fp8_bf16 to mailbox.cu and wire it into
+mhc_split_glue.swap and gatherOut behind the existing default-OFF
+TF_DSV41_MHC_PF_FP8_COMM=1 flag (0 new env flags).
+
+Each CTA owns strictly rows r === blockIdx.x (mod gridDim.x) across both
+staging (1-pass register-cached for cols <= 8192, 2-pass fallback above,
+single 16-byte scale+pad store, in-register self-dequant when write_self=1
+with zero peer-slot readback) and 2x-unrolled peer consume (4 row-groups of
+128 threads, warp-broadcast scale load, streaming st.global.cs.v4.u32 stores).
+Uses explicit __fmul_rn, __fdiv_rn, and E4M3FN PTX conversions for 0-ULP
+parity with mhc_pf_fp8.cuh under nvcc -O3 -std=c++17 (0 stack/spill across
+sm_80/86/89/120/120a/121/121a).
+
+Dispatch in mhc_split_glue.mailboxFor checks exact Hybrid.mailbox_vtable
+pointer identity, TP=2 rank agreement, and max_bytes/slot_bytes bounds,
+falling back cleanly to the unfused path when the loaded fatbin lacks
+tp_mailbox_gather_fp8_bf16. Placed directly in mailbox.cu so
+zig/build/tp.zig's addFileArg tracks it automatically.
+---
+ zig/src/fabric/tp/mailbox.cu                  | 316 ++++++++++++++++++
+ zig/src/fabric/tp/mailbox.zig                 |  22 +-
+ zig/src/fabric/tp/mailbox_abi.zig             |  54 +++
+ zig/src/fabric/tp/mailbox_test.zig            |  87 +++++
+ .../families/deepseek_v41/mhc_pf_opt_test.zig |  45 +++
+ .../families/deepseek_v41/mhc_split_glue.zig  |  40 ++-
+ 6 files changed, 552 insertions(+), 12 deletions(-)
+
+diff --git a/zig/src/fabric/tp/mailbox.cu b/zig/src/fabric/tp/mailbox.cu
+index 332d9ccc6d..4ef213f843 100644
+--- a/zig/src/fabric/tp/mailbox.cu
++++ b/zig/src/fabric/tp/mailbox.cu
+@@ -108,3 +108,319 @@ extern "C" __global__ void __launch_bounds__(512) tp_mailbox(MailArgs a) {
+ #include "mailbox_ce.cuh"
+ #include "roce_device.cuh"
+ #include "mailbox_n.cuh"
++#include <cuda_fp8.h>
++
++namespace tftp {
++
++struct MailFp8GatherArgs {
++    const uint16_t *in;
++    uint16_t *out_self;
++    uint16_t *out_peer;
++    uint8_t *peer_slots;
++    uint32_t *peer_flags;
++    const uint8_t *my_slots;
++    const uint32_t *my_flags;
++    uint32_t *state;
++    uint32_t *ctrl;
++    uint64_t slot_bytes;
++    uint64_t timeout_ns;
++    int64_t my_rows;
++    int64_t peer_rows;
++    int64_t pad_rows;
++    int64_t cols;
++    int64_t row_stride;
++    uint32_t rank;
++    int32_t write_self;
++};
++static_assert(sizeof(MailFp8GatherArgs) == 136, "MailFp8GatherArgs ABI size");
++
++namespace fp8 {
++
++constexpr int kNt = 512;
++constexpr int kMaxCacheVecs = 2;
++constexpr float kInvE4m3Max = 1.0f / 448.0f;
++
++__device__ __forceinline__ uint4 ld_nc4(const uint4 *p) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    uint4 r;
++    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
++                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
++                 : "l"(p));
++    return r;
++#else
++    return __ldg(p);
++#endif
++}
++
++__device__ __forceinline__ void st_cs4(void *p, const uint4 v) {
++    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
++                 ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
++}
++
++__device__ __forceinline__ uint32_t bfbits(float f) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    unsigned short h;
++    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(h) : "f"(f));
++    return h;
++#else
++    return __bfloat16_as_ushort(__float2bfloat16_rn(f));
++#endif
++}
++
++__device__ __forceinline__ void widen8(const uint4 v, float (&f)[8]) {
++    f[0] = __uint_as_float(v.x << 16);
++    f[1] = __uint_as_float(v.x & 0xffff0000u);
++    f[2] = __uint_as_float(v.y << 16);
++    f[3] = __uint_as_float(v.y & 0xffff0000u);
++    f[4] = __uint_as_float(v.z << 16);
++    f[5] = __uint_as_float(v.z & 0xffff0000u);
++    f[6] = __uint_as_float(v.w << 16);
++    f[7] = __uint_as_float(v.w & 0xffff0000u);
++}
++
++__device__ __forceinline__ uint32_t f32x2_to_e4m3(float x0, float x1) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++    unsigned short h;
++    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(h) : "f"(x0), "f"(x1));
++    return h;
++#else
++    const uint32_t b0 = __nv_cvt_float_to_fp8(x0, __NV_SATFINITE, __NV_E4M3);
++    const uint32_t b1 = __nv_cvt_float_to_fp8(x1, __NV_SATFINITE, __NV_E4M3);
++    return b0 | (b1 << 8);
++#endif
++}
++
++__device__ __forceinline__ uint2 quant8(const uint4 v, float inv) {
++    float f[8];
++    widen8(v, f);
++    const uint32_t lo = f32x2_to_e4m3(__fmul_rn(f[0], inv), __fmul_rn(f[1], inv)) |
++                        (f32x2_to_e4m3(__fmul_rn(f[2], inv), __fmul_rn(f[3], inv)) << 16);
++    const uint32_t hi = f32x2_to_e4m3(__fmul_rn(f[4], inv), __fmul_rn(f[5], inv)) |
++                        (f32x2_to_e4m3(__fmul_rn(f[6], inv), __fmul_rn(f[7], inv)) << 16);
++    return make_uint2(lo, hi);
++}
++
++__device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t two, float scale) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++    uint32_t h2;
++    float f0, f1;
++    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(static_cast<unsigned short>(two)));
++    asm("{ .reg .b16 lo, hi; mov.b32 {lo, hi}, %2; cvt.f32.f16 %0, lo; cvt.f32.f16 %1, hi; }"
++        : "=f"(f0), "=f"(f1)
++        : "r"(h2));
++    return bfbits(__fmul_rn(f0, scale)) | (bfbits(__fmul_rn(f1, scale)) << 16);
++#else
++    const __half_raw h0 = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(two & 0xffu), __NV_E4M3);
++    const __half_raw h1 = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>((two >> 8) & 0xffu), __NV_E4M3);
++    float f0, f1;
++    asm("cvt.f32.f16 %0, %1;" : "=f"(f0) : "h"(h0.x));
++    asm("cvt.f32.f16 %0, %1;" : "=f"(f1) : "h"(h1.x));
++    return bfbits(__fmul_rn(f0, scale)) | (bfbits(__fmul_rn(f1, scale)) << 16);
++#endif
++}
++
++__device__ __forceinline__ uint4 dequant8(uint32_t lo, uint32_t hi, float scale) {
++    return make_uint4(e4m3x2_to_bf16x2(lo & 0xffffu, scale), e4m3x2_to_bf16x2(lo >> 16, scale),
++                      e4m3x2_to_bf16x2(hi & 0xffffu, scale), e4m3x2_to_bf16x2(hi >> 16, scale));
++}
++
++__device__ __forceinline__ float amax8(const uint4 v, float cur) {
++    float f[8];
++    widen8(v, f);
++#pragma unroll
++    for (int i = 0; i < 8; ++i) cur = fmaxf(cur, fabsf(f[i]));
++    return cur;
++}
++
++__device__ __forceinline__ float warp_max(float v) {
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
++    return v;
++}
++
++__device__ __forceinline__ float block_max(float v, float *sm_max) {
++    const int lane = threadIdx.x & 31;
++    const int w = threadIdx.x >> 5;
++    v = warp_max(v);
++    if (lane == 0) sm_max[w] = v;
++    __syncthreads();
++    v = warp_max(lane < (kNt / 32) ? sm_max[lane] : -__int_as_float(0x7f800000));
++    __syncthreads();
++    return v;
++}
++
++__device__ __forceinline__ void row_scale(float row_max, float *scale_out, float *inv_out) {
++    float scale = 0.0f;
++    float inv = 0.0f;
++    if (isfinite(row_max) && row_max > 0.0f) {
++        const float cand = __fmul_rn(row_max, kInvE4m3Max);
++        const float icand = __fdiv_rn(1.0f, cand);
++        if (isfinite(icand) && cand > 0.0f) {
++            scale = cand;
++            inv = icand;
++        } else {
++            scale = 1.0f;
++            inv = 1.0f;
++        }
++    } else if (!isfinite(row_max)) {
++        scale = 1.0f;
++        inv = 1.0f;
++    }
++    *scale_out = scale;
++    *inv_out = inv;
++}
++
++__device__ __forceinline__ void emit_quant8(uint2 *out2, uint16_t *self_row, int64_t q, const uint4 v, float inv,
++                                            float scale, bool do_self) {
++    const uint2 qv = quant8(v, inv);
++    out2[q] = qv;
++    if (do_self) st_cs4(self_row + q * 8, dequant8(qv.x, qv.y, scale));
++}
++
++// Inline single-flag wait (keeps wait_flag's local-pointer ABI unchanged for sibling kernels and avoids a stack frame).
++__device__ __forceinline__ bool wait_seq(const uint32_t *flag, uint32_t seq, uint32_t *ctrl, uint32_t *poison,
++                                         uint32_t rank, uint32_t blk, uint64_t timeout_ns) {
++    const uint64_t t0 = globaltimer();
++    uint32_t polls = 0u;
++    while (true) {
++        if (ld_acquire_sys(flag) == seq) return true;
++        if ((++polls & 63u) == 0u) {
++            const uint64_t now = globaltimer();
++            const bool aborted = ld_relaxed_sys(ctrl + kCtrlAbort) != 0u;
++            const bool late = now > t0 && now - t0 > timeout_ns;
++            if (aborted || late) {
++                const uint32_t seen = ld_acquire_sys(flag);
++                const uint32_t why = aborted ? 1u : 2u;
++                const uint32_t waited = now > t0 ? static_cast<uint32_t>((now - t0) / 1000u) : 0u;
++                if (seen == seq) return true;
++                fail_record(poison, ctrl + kCtrlRank + 8u * rank, seq, seen, blk, why, waited);
++                return false;
++            }
++        }
++    }
++}
++
++}  // namespace fp8
++}  // namespace tftp
++
++// Fused TP=2 BF16 all-gather with per-row E4M3FN wire quant (0-ULP vs mhc_pf_fp8.cuh) and strict CTA-local ownership.
++extern "C" __global__ void __launch_bounds__(512, 1) tp_mailbox_gather_fp8_bf16(MailFp8GatherArgs a) {
++    __shared__ uint32_t s_head[2];
++    __shared__ uint32_t s_bad;
++    __shared__ float sm_max[tftp::fp8::kNt / 32];
++    const uint32_t tid = threadIdx.x;
++    const uint32_t gdim = gridDim.x;
++    if (gdim == 0u || gdim > static_cast<uint32_t>(kMaxBlocks) || a.pad_rows <= 0 || a.my_rows < 0 ||
++        a.peer_rows < 0 || a.my_rows > a.pad_rows || a.peer_rows > a.pad_rows || a.cols < 16 || (a.cols & 15) != 0 ||
++        a.row_stride < a.cols + 4 || (a.row_stride & 15) != 0 ||
++        static_cast<uint64_t>(a.pad_rows) > a.slot_bytes / static_cast<uint64_t>(a.row_stride) ||
++        (a.my_rows > 0 && a.in == nullptr) || (a.peer_rows > 0 && a.out_peer == nullptr) ||
++        (a.write_self != 0 && a.my_rows > 0 && a.out_self == nullptr)) {
++        return;
++    }
++    if (tid == 0u) {
++        s_head[0] = ld_relaxed_gpu(a.state + 2);
++        s_head[1] = ld_relaxed_gpu(a.state) + 1u;
++        s_bad = 0u;
++    }
++    __syncthreads();
++    if (s_head[0] != 0u) return;
++    const uint32_t seq = s_head[1];
++    const uint64_t slot = seq & 1u;
++    const uint64_t flag_at = (slot * kMaxBlocks + blockIdx.x) * kFlagStride;
++    uint8_t *peer_slot = a.peer_slots + slot * a.slot_bytes;
++    const int64_t n8 = a.cols >> 3;
++    const bool cached = n8 <= static_cast<int64_t>(tftp::fp8::kNt * tftp::fp8::kMaxCacheVecs);
++    const bool do_self = a.write_self != 0 && a.out_self != nullptr;
++
++    for (int64_t r = blockIdx.x; r < a.pad_rows; r += gdim) {
++        uint8_t *out = peer_slot + r * a.row_stride;
++        if (r >= a.my_rows) {
++            const int64_t n16 = a.row_stride >> 4;
++            uint4 *out4 = reinterpret_cast<uint4 *>(out);
++            for (int64_t q = tid; q < n16; q += tftp::fp8::kNt) out4[q] = make_uint4(0u, 0u, 0u, 0u);
++            continue;
++        }
++        const uint4 *in = reinterpret_cast<const uint4 *>(a.in + r * a.cols);
++        uint4 cache[tftp::fp8::kMaxCacheVecs];
++        float amax = 0.0f;
++        if (cached) {
++#pragma unroll
++            for (int k = 0; k < tftp::fp8::kMaxCacheVecs; ++k) {
++                const int64_t q = static_cast<int64_t>(tid) + static_cast<int64_t>(k * tftp::fp8::kNt);
++                if (q < n8) {
++                    cache[k] = tftp::fp8::ld_nc4(in + q);
++                    amax = tftp::fp8::amax8(cache[k], amax);
++                }
++            }
++        } else {
++            for (int64_t q = tid; q < n8; q += tftp::fp8::kNt) amax = tftp::fp8::amax8(tftp::fp8::ld_nc4(in + q), amax);
++        }
++        float scale = 0.0f, inv = 0.0f;
++        tftp::fp8::row_scale(tftp::fp8::block_max(amax, sm_max), &scale, &inv);
++        uint2 *out2 = reinterpret_cast<uint2 *>(out);
++        uint16_t *self_row = do_self ? (a.out_self + r * a.cols) : nullptr;
++        if (cached) {
++#pragma unroll
++            for (int k = 0; k < tftp::fp8::kMaxCacheVecs; ++k) {
++                const int64_t q = static_cast<int64_t>(tid) + static_cast<int64_t>(k * tftp::fp8::kNt);
++                if (q < n8) tftp::fp8::emit_quant8(out2, self_row, q, cache[k], inv, scale, do_self);
++            }
++        } else {
++            for (int64_t q = tid; q < n8; q += tftp::fp8::kNt) {
++                tftp::fp8::emit_quant8(out2, self_row, q, tftp::fp8::ld_nc4(in + q), inv, scale, do_self);
++            }
++        }
++        if (tid == 0u) {
++            *reinterpret_cast<uint4 *>(out + a.cols) = make_uint4(__float_as_uint(scale), 0u, 0u, 0u);
++            for (int64_t b = a.cols + 16; b < a.row_stride; b += 16) {
++                *reinterpret_cast<uint4 *>(out + b) = make_uint4(0u, 0u, 0u, 0u);
++            }
++        }
++    }
++    __syncthreads();
++    if (tid == 0u) st_release_sys(a.peer_flags + flag_at, seq);
++
++    if (tid == 0u && !tftp::fp8::wait_seq(a.my_flags + flag_at, seq, a.ctrl, a.state + 2, a.rank, blockIdx.x, a.timeout_ns)) {
++        s_bad = 1u;
++    }
++    __syncthreads();
++
++    if (s_bad == 0u) {
++        const uint8_t *my_slot = a.my_slots + slot * a.slot_bytes;
++        const int64_t rg = static_cast<int64_t>(tid >> 7);
++        const int64_t rt = static_cast<int64_t>(tid & 127u);
++        const uint32_t lane = tid & 31u;
++        const int64_t n16 = a.cols >> 4;
++        const int64_t g = static_cast<int64_t>(gdim);
++        for (int64_t r = static_cast<int64_t>(blockIdx.x) + rg * g; r < a.peer_rows; r += 4 * g) {
++            const uint8_t *in_row = my_slot + r * a.row_stride;
++            uint16_t *out_row = a.out_peer + r * a.cols;
++            uint32_t sb = 0u;
++            if (lane == 0u) sb = ld_relaxed_sys(reinterpret_cast<const uint32_t *>(in_row + a.cols));
++            const float scale = __uint_as_float(__shfl_sync(0xffffffffu, sb, 0));
++            int64_t q = rt;
++            for (; q + 128 < n16; q += 256) {
++                const uint4 v0 = ld_relaxed_sys_v4(in_row + (q << 4));
++                const uint4 v1 = ld_relaxed_sys_v4(in_row + ((q + 128) << 4));
++                tftp::fp8::st_cs4(out_row + q * 16, tftp::fp8::dequant8(v0.x, v0.y, scale));
++                tftp::fp8::st_cs4(out_row + q * 16 + 8, tftp::fp8::dequant8(v0.z, v0.w, scale));
++                tftp::fp8::st_cs4(out_row + (q + 128) * 16, tftp::fp8::dequant8(v1.x, v1.y, scale));
++                tftp::fp8::st_cs4(out_row + (q + 128) * 16 + 8, tftp::fp8::dequant8(v1.z, v1.w, scale));
++            }
++            if (q < n16) {
++                const uint4 v0 = ld_relaxed_sys_v4(in_row + (q << 4));
++                tftp::fp8::st_cs4(out_row + q * 16, tftp::fp8::dequant8(v0.x, v0.y, scale));
++                tftp::fp8::st_cs4(out_row + q * 16 + 8, tftp::fp8::dequant8(v0.z, v0.w, scale));
++            }
++        }
++    }
++
++    __syncthreads();
++    if (tid == 0u) {
++        const bool last = gdim == 1u || atom_add_acq_rel_gpu(a.state + 1, 1u) == gdim - 1u;
++        const bool ok = gdim == 1u ? s_bad == 0u : ld_relaxed_gpu(a.state + 2) == 0u;
++        if (last && gdim > 1u) st_release_gpu(a.state + 1, 0u);
++        if (last && ok) st_release_gpu(a.state, seq);
++    }
++}
+diff --git a/zig/src/fabric/tp/mailbox.zig b/zig/src/fabric/tp/mailbox.zig
+index 12b14be300..d1a1a1e368 100644
+--- a/zig/src/fabric/tp/mailbox.zig
++++ b/zig/src/fabric/tp/mailbox.zig
+@@ -39,6 +39,7 @@ pub const blocksFor = abi.blocksFor;
+ pub const Peers = abi.Peers;
+ pub const possible = abi.possible;
+ pub const Options = abi.Options;
++pub const Fp8Gather = abi.Fp8Gather;
+ 
+ pub const Mailbox = struct {
+     d: *const cuda.Driver,
+@@ -61,6 +62,8 @@ pub const Mailbox = struct {
+     moe_wb_fn: ?cuda.Function = null,
+     /// Optional lossless BF16 packed kGatherRows (`tp_mailbox_gather_ep32`, 2 ranks, row_bytes % 1024 == 0).
+     gather_ep32_fn: ?cuda.Function = null,
++    /// Optional fused per-row FP8 E4M3FN 2-rank all-gather (`tp_mailbox_gather_fp8_bf16`).
++    gather_fp8_fn: ?cuda.Function = null,
+     /// Optional Q16 packer (`tp_ce_pack_q16`, 2 ranks, 256-col slices -> 528 B/slice) for CE/flag `sumQ16`.
+     pack_q16_fn: ?cuda.Function = null,
+     /// Optional fused masked MoE slot sum + vectorized Q16 packer (`tp_ce_moe_pack_q16_fast`).
+@@ -98,6 +101,7 @@ pub const Mailbox = struct {
+         const moe_sum_fn: ?cuda.Function = if (peers.world == 2) module.function("tp_mailbox_moe_sum") catch null else null;
+         const moe_wb_fn: ?cuda.Function = if (peers.world == 2) module.function("tp_mailbox_moe_wb") catch null else null;
+         const gather_ep32_fn: ?cuda.Function = if (peers.world == 2) module.function("tp_mailbox_gather_ep32") catch null else null;
++        const gather_fp8_fn: ?cuda.Function = if (peers.world == 2) module.function("tp_mailbox_gather_fp8_bf16") catch null else null;
+         const pack_q16_fn: ?cuda.Function = if (peers.world == 2) module.function("tp_ce_pack_q16") catch null else null;
+         const moe_pack_q16_fn: ?cuda.Function = if (peers.world == 2) module.function("tp_ce_moe_pack_q16_fast") catch null else null;
+         const rows = if (module.function("tp_mailbox_rows_abi")) |_| true else |_| false;
+@@ -114,7 +118,7 @@ pub const Mailbox = struct {
+         std.mem.writeInt(u64, agreed[10..18], ce_min, .little);
+         std.mem.writeInt(u64, agreed[18..26], lay.slot_bytes, .little);
+         try peers.same(&agreed, "TF_TP_INBOX, TF_TP_MAILBOX_LL_KB, TF_TP_MAILBOX_CE_KB, slot size or the mailbox image");
+-        var m: Mailbox = .{ .d = d, .me = peers.rank, .world = peers.world, .lay = lay, .slot_bytes = lay.slot_bytes, .timeout_ns = opts.timeout_ns, .region = undefined, .places = undefined, .hr = hr, .state = state, .module = module, .func = func, .moe_sum_fn = moe_sum_fn, .moe_wb_fn = moe_wb_fn, .gather_ep32_fn = gather_ep32_fn, .pack_q16_fn = pack_q16_fn, .moe_pack_q16_fn = moe_pack_q16_fn, .ll = ll, .ce = ce, .ce_min = ce_min, .rows = rows };
++        var m: Mailbox = .{ .d = d, .me = peers.rank, .world = peers.world, .lay = lay, .slot_bytes = lay.slot_bytes, .timeout_ns = opts.timeout_ns, .region = undefined, .places = undefined, .hr = hr, .state = state, .module = module, .func = func, .moe_sum_fn = moe_sum_fn, .moe_wb_fn = moe_wb_fn, .gather_ep32_fn = gather_ep32_fn, .gather_fp8_fn = gather_fp8_fn, .pack_q16_fn = pack_q16_fn, .moe_pack_q16_fn = moe_pack_q16_fn, .ll = ll, .ce = ce, .ce_min = ce_min, .rows = rows };
+         if (opts.inbox != .host) {
+             if (try m.openDirect(peers, opts)) {
+                 errdefer m.closeDirect();
+@@ -401,6 +405,22 @@ pub const Mailbox = struct {
+         m.d.check(r, "cuLaunchKernel tp_mailbox_moe_sum") catch return error.BackendFailed;
+     }
+ 
++    /// Whether `allGatherFp8Bf16` can run in one fused launch over this mailbox's two-rank data slot.
++    pub fn canAllGatherFp8Bf16(m: *const Mailbox, g: Fp8Gather) bool {
++        return m.world == 2 and m.gather_fp8_fn != null and abi.fp8GatherFits(m.slot_bytes, g);
++    }
++
++    /// Fused 2-rank BF16 all-gather with per-row E4M3FN wire quant/dequant (`tp_mailbox_gather_fp8_bf16`).
++    pub fn allGatherFp8Bf16(m: *Mailbox, g: Fp8Gather, stream: collective.Stream) Error!void {
++        if (m.aborted.load(.acquire)) return error.Aborted;
++        const f = m.gather_fp8_fn orelse return error.Unsupported;
++        if (m.world != 2 or !abi.fp8GatherFits(m.slot_bytes, g)) return error.Unsupported;
++        var a = abi.fp8GatherArgs(m.lay, m.places, m.me, m.state.ptr, m.timeout_ns, g);
++        var params = [1]?*anyopaque{@ptrCast(&a)};
++        const r = m.d.api.cuLaunchKernel(f.handle, abi.fp8GridFor(g.pad_rows), 1, 1, threads, 1, 1, 0, stream, &params, null);
++        m.d.check(r, "cuLaunchKernel tp_mailbox_gather_fp8_bf16") catch return error.BackendFailed;
++    }
++
+     /// Whether `gatherRowsEp32` can run in one lossless BF16-EP32 packed launch for `rows` × `row_bytes`.
+     pub fn canGatherRowsEp32(m: *const Mailbox, rows: usize, row_bytes: usize) bool {
+         if (m.world != 2 or m.gather_ep32_fn == null or rows == 0 or row_bytes == 0 or row_bytes % 1024 != 0) return false;
+diff --git a/zig/src/fabric/tp/mailbox_abi.zig b/zig/src/fabric/tp/mailbox_abi.zig
+index 49ebd8e70a..5a526faa1f 100644
+--- a/zig/src/fabric/tp/mailbox_abi.zig
++++ b/zig/src/fabric/tp/mailbox_abi.zig
+@@ -537,3 +537,57 @@ pub const Parts = struct {
+         return .{ .at = p.at, .len = len };
+     }
+ };
++
++/// Host parameters for fused 2-rank per-row FP8 E4M3FN mailbox all-gather (`tp_mailbox_gather_fp8_bf16`).
++pub const Fp8Gather = struct {
++    in: DevicePtr,
++    out_self: DevicePtr = 0,
++    out_peer: DevicePtr,
++    my_rows: i64,
++    peer_rows: i64,
++    pad_rows: i64,
++    cols: i64,
++    row_stride: i64,
++    write_self: bool = false,
++};
++
++/// mailbox.cu's `MailFp8GatherArgs`, field for field (136 B).
++pub const MailFp8GatherArgs = extern struct {
++    in: DevicePtr,
++    out_self: DevicePtr,
++    out_peer: DevicePtr,
++    peer_slots: DevicePtr,
++    peer_flags: DevicePtr,
++    my_slots: DevicePtr,
++    my_flags: DevicePtr,
++    state: DevicePtr,
++    ctrl: DevicePtr,
++    slot_bytes: u64,
++    timeout_ns: u64,
++    my_rows: i64,
++    peer_rows: i64,
++    pad_rows: i64,
++    cols: i64,
++    row_stride: i64,
++    rank: u32,
++    write_self: i32,
++};
++
++pub fn fp8GridFor(pad_rows: i64) u32 {
++    return @intCast(@min(@as(i64, max_blocks), @max(pad_rows, 1)));
++}
++
++pub fn fp8GatherFits(slot_bytes: usize, g: Fp8Gather) bool {
++    if (g.pad_rows <= 0 or g.my_rows < 0 or g.peer_rows < 0 or g.my_rows > g.pad_rows or g.peer_rows > g.pad_rows) return false;
++    if (g.cols < 16 or @mod(g.cols, 16) != 0 or g.row_stride < g.cols + 4 or @mod(g.row_stride, 16) != 0) return false;
++    const need = std.math.mul(usize, @intCast(g.pad_rows), @intCast(g.row_stride)) catch return false;
++    if (need > slot_bytes) return false;
++    if (g.my_rows > 0 and (g.in == 0 or g.in % 16 != 0)) return false;
++    if (g.write_self and g.my_rows > 0 and (g.out_self == 0 or g.out_self % 16 != 0)) return false;
++    return g.peer_rows == 0 or (g.out_peer != 0 and g.out_peer % 16 == 0);
++}
++
++pub fn fp8GatherArgs(lay: Layout, places: Places, me: u32, state: DevicePtr, timeout_ns: u64, g: Fp8Gather) MailFp8GatherArgs {
++    const b = pairArgs(lay, places, me);
++    return .{ .in = g.in, .out_self = g.out_self, .out_peer = g.out_peer, .peer_slots = b.peer_slots, .peer_flags = b.peer_flags, .my_slots = b.my_slots, .my_flags = b.my_flags, .state = state, .ctrl = b.ctrl, .slot_bytes = b.slot_bytes, .timeout_ns = timeout_ns, .my_rows = g.my_rows, .peer_rows = g.peer_rows, .pad_rows = g.pad_rows, .cols = g.cols, .row_stride = g.row_stride, .rank = me, .write_self = @intFromBool(g.write_self) };
++}
+diff --git a/zig/src/fabric/tp/mailbox_test.zig b/zig/src/fabric/tp/mailbox_test.zig
+index b99ca582cb..0075fa03c7 100644
+--- a/zig/src/fabric/tp/mailbox_test.zig
++++ b/zig/src/fabric/tp/mailbox_test.zig
+@@ -38,6 +38,11 @@ test "the kernels' argument structs keep mailbox.cu's and mailbox_n.cuh's layout
+     try std.testing.expectEqual(@as(usize, 112), @offsetOf(MailMoeWbArgs, "slot_bytes"));
+     try std.testing.expectEqual(@as(usize, 128), @offsetOf(MailMoeWbArgs, "rank"));
+     try std.testing.expectEqual(@as(usize, 152), @offsetOf(MailMoeWbArgs, "has_shared"));
++    try std.testing.expectEqual(@as(usize, 136), @sizeOf(abi.MailFp8GatherArgs));
++    try std.testing.expectEqual(@as(usize, 72), @offsetOf(abi.MailFp8GatherArgs, "slot_bytes"));
++    try std.testing.expectEqual(@as(usize, 88), @offsetOf(abi.MailFp8GatherArgs, "my_rows"));
++    try std.testing.expectEqual(@as(usize, 128), @offsetOf(abi.MailFp8GatherArgs, "rank"));
++    try std.testing.expectEqual(@as(usize, 132), @offsetOf(abi.MailFp8GatherArgs, "write_self"));
+ }
+ 
+ test "mailbox arguments: two ranks point where the two-rank kernel always did, N ranks at every peer's part" {
+@@ -189,3 +194,85 @@ test "mailbox probe: every size at most a slot, rising, with a whole slot last;
+     // two independent bytes agree 1 time in 256: a pattern that ignored rank or size would agree 4,096 times
+     try std.testing.expect(same < 100);
+ }
++
++test "mailbox fp8 gather: fits, grid sizing, and two-rank pointer binding" {
++    const a16: DevicePtr = 0x7000_0000_0000;
++    const slot: usize = 40 << 20;
++    const base: abi.Fp8Gather = .{ .in = a16, .out_peer = a16 + 0x10000, .my_rows = 4032, .peer_rows = 4032, .pad_rows = 4032, .cols = 5120, .row_stride = 5136, .write_self = false };
++    try std.testing.expect(abi.fp8GatherFits(slot, base));
++    // Odd n (513 -> 256 / 257) with write_self=true
++    var odd = base;
++    odd.my_rows = 256;
++    odd.peer_rows = 257;
++    odd.pad_rows = 257;
++    odd.write_self = true;
++    odd.out_self = a16 + 0x20000;
++    try std.testing.expect(abi.fp8GatherFits(slot, odd));
++    // Reject missing/misaligned pointers, bad strides/cols, overflow, and slot overrun
++    var bad = odd;
++    bad.out_self = 0;
++    try std.testing.expect(!abi.fp8GatherFits(slot, bad));
++    bad = odd;
++    bad.out_self = a16 + 8;
++    try std.testing.expect(!abi.fp8GatherFits(slot, bad));
++    bad = base;
++    bad.in = a16 + 8;
++    try std.testing.expect(!abi.fp8GatherFits(slot, bad));
++    bad = base;
++    bad.out_peer = 0;
++    try std.testing.expect(!abi.fp8GatherFits(slot, bad));
++    bad = base;
++    bad.cols = 5112;
++    try std.testing.expect(!abi.fp8GatherFits(slot, bad));
++    bad = base;
++    bad.cols = 8;
++    bad.row_stride = 16;
++    try std.testing.expect(!abi.fp8GatherFits(slot, bad));
++    bad = base;
++    bad.row_stride = 5120;
++    try std.testing.expect(!abi.fp8GatherFits(slot, bad));
++    bad = base;
++    bad.row_stride = 5128;
++    try std.testing.expect(!abi.fp8GatherFits(slot, bad));
++    bad = base;
++    bad.my_rows = 4033;
++    try std.testing.expect(!abi.fp8GatherFits(slot, bad));
++    bad = base;
++    bad.pad_rows = 0;
++    try std.testing.expect(!abi.fp8GatherFits(slot, bad));
++    try std.testing.expect(!abi.fp8GatherFits(4032 * 5136 - 1, base));
++    try std.testing.expect(abi.fp8GatherFits(4032 * 5136, base));
++    bad = base;
++    bad.pad_rows = std.math.maxInt(i64);
++    try std.testing.expect(!abi.fp8GatherFits(slot, bad));
++    // Zero-row read/write skips pointer requirement for that side
++    try std.testing.expect(abi.fp8GatherFits(slot, .{ .in = 0, .out_self = 0, .out_peer = 0, .my_rows = 0, .peer_rows = 0, .pad_rows = 1, .cols = 16, .row_stride = 32, .write_self = true }));
++
++    try std.testing.expectEqual(@as(u32, 1), abi.fp8GridFor(1));
++    try std.testing.expectEqual(@as(u32, 16), abi.fp8GridFor(16));
++    try std.testing.expectEqual(@as(u32, 16), abi.fp8GridFor(17));
++    try std.testing.expectEqual(@as(u32, 16), abi.fp8GridFor(4032));
++
++    const lay = try Layout.init(2, 256 * 1024);
++    const dev: DevicePtr = 0x7f00_0000_0000;
++    const p = Places.region(lay, dev);
++    const a0 = abi.fp8GatherArgs(lay, p, 0, a16 + 0x100, 1234, odd);
++    const a1 = abi.fp8GatherArgs(lay, p, 1, a16 + 0x200, 1234, odd);
++    try std.testing.expectEqual(a0.peer_slots, a1.my_slots);
++    try std.testing.expectEqual(a0.peer_flags, a1.my_flags);
++    try std.testing.expectEqual(a1.peer_slots, a0.my_slots);
++    try std.testing.expectEqual(a1.peer_flags, a0.my_flags);
++    try std.testing.expectEqual(@as(i32, 1), a0.write_self);
++    try std.testing.expectEqual(@as(u32, 0), a0.rank);
++    try std.testing.expectEqual(@as(u32, 1), a1.rank);
++
++    var m: Mailbox = undefined;
++    m.world = 2;
++    m.slot_bytes = slot;
++    m.gather_fp8_fn = null;
++    try std.testing.expect(!m.canAllGatherFp8Bf16(base));
++    m.gather_fp8_fn = .{ .d = undefined, .handle = @ptrFromInt(0x1000) };
++    try std.testing.expect(m.canAllGatherFp8Bf16(base));
++    m.world = 4;
++    try std.testing.expect(!m.canAllGatherFp8Bf16(base));
++}
+diff --git a/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig b/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig
+index fb2823e17f..9647e71b7c 100644
+--- a/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig
++++ b/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig
+@@ -299,3 +299,48 @@ test "mhc_split_glue.bulkFor: rejects fake .roce vtables and returns bulk only f
+     var mb: tp.hybrid.Hybrid = .{ .small = .{ .mailbox = undefined }, .nccl = &nccl, .bulk = &ch, .max_bytes = 0 };
+     try testing.expect(mhc_split_glue.bulkFor(mb.iface(), 1 << 20) == null);
+ }
++
++test "mhc_split_glue.mailboxFor: rejects fake .hybrid vtables and returns 2-rank Mailbox only when within bounds" {
++    const Dummy = struct {
++        fn rank(_: *anyopaque) u32 {
++            return 0;
++        }
++        fn world(_: *anyopaque) u32 {
++            return 2;
++        }
++        fn ar(_: *anyopaque, _: tp.collective.DevicePtr, _: tp.collective.DevicePtr, _: usize, _: tp.DType, _: tp.Op, _: tp.collective.Stream) tp.collective.Error!void {}
++        fn ag(_: *anyopaque, _: tp.collective.DevicePtr, _: tp.collective.DevicePtr, _: usize, _: tp.DType, _: tp.collective.Stream) tp.collective.Error!void {}
++        fn ex(_: *anyopaque, _: tp.collective.DevicePtr, _: tp.collective.DevicePtr, _: usize, _: tp.DType, _: u32, _: tp.collective.Stream) tp.collective.Error!void {}
++        fn sr(_: *anyopaque, _: tp.collective.DevicePtr, _: usize, _: tp.DType, _: u32, _: tp.collective.Stream) tp.collective.Error!void {}
++        fn noop(_: *anyopaque) tp.collective.Error!void {}
++        fn ab(_: *anyopaque) void {}
++        const vt: tp.Collective.VTable = .{ .kind = .hybrid, .rank = rank, .world = world, .all_reduce = ar, .all_gather = ag, .exchange = ex, .send = sr, .recv = sr, .barrier = noop, .check = noop, .abort = ab };
++    };
++    var tag: u8 = 0;
++    const fake: tp.Collective = .{ .ptr = &tag, .vtable = &Dummy.vt };
++    try testing.expect(mhc_split_glue.mailboxFor(fake, 4096) == null);
++
++    var nccl: tp.nccl.Nccl = undefined;
++    nccl.me = 0;
++    nccl.size = 2;
++    var mail: tp.mailbox.Mailbox = undefined;
++    mail.me = 0;
++    mail.world = 2;
++    mail.slot_bytes = 40 << 20;
++    var h: tp.hybrid.Hybrid = .{ .small = .{ .mailbox = &mail }, .nccl = &nccl, .max_bytes = 40 << 20 };
++    try testing.expectEqual(@as(?*tp.mailbox.Mailbox, &mail), mhc_split_glue.mailboxFor(h.iface(), 4032 * 5136));
++    try testing.expect(mhc_split_glue.mailboxFor(h.iface(), (40 << 20) + 1) == null);
++    h.max_bytes = 16 << 20;
++    try testing.expect(mhc_split_glue.mailboxFor(h.iface(), 4032 * 5136) == null);
++    h.max_bytes = 40 << 20;
++    mail.slot_bytes = 16 << 20;
++    try testing.expect(mhc_split_glue.mailboxFor(h.iface(), 4032 * 5136) == null);
++    mail.slot_bytes = 40 << 20;
++    mail.world = 4;
++    try testing.expect(mhc_split_glue.mailboxFor(h.iface(), 4096) == null);
++    mail.world = 2;
++    mail.me = 1;
++    try testing.expect(mhc_split_glue.mailboxFor(h.iface(), 4096) == null);
++    var rh: tp.hybrid.Hybrid = .{ .small = .{ .roce = undefined }, .nccl = &nccl, .max_bytes = 40 << 20 };
++    try testing.expect(mhc_split_glue.mailboxFor(rh.iface(), 4096) == null);
++}
+diff --git a/zig/src/families/deepseek_v41/mhc_split_glue.zig b/zig/src/families/deepseek_v41/mhc_split_glue.zig
+index a5b6c3e494..41684dbec9 100644
+--- a/zig/src/families/deepseek_v41/mhc_split_glue.zig
++++ b/zig/src/families/deepseek_v41/mhc_split_glue.zig
+@@ -20,6 +20,30 @@ pub fn bulkFor(comm: tp.Collective, shard_bytes: usize) ?*cuda.roce_bulk.BulkCha
+     return h.bulk;
+ }
+ 
++/// Returns the backing 2-rank `Mailbox` when `comm` is a `tp.hybrid.Hybrid` whose mailbox owns `shard_bytes`.
++pub fn mailboxFor(comm: tp.Collective, shard_bytes: usize) ?*tp.mailbox.Mailbox {
++    var probe: tp.hybrid.Hybrid = .{ .small = .{ .mailbox = undefined }, .nccl = undefined, .max_bytes = 0 };
++    if (comm.vtable != probe.iface().vtable) return null;
++    const h: *const tp.hybrid.Hybrid = @ptrCast(@alignCast(comm.ptr));
++    if (h.small != .mailbox or shard_bytes > h.max_bytes) return null;
++    const m = h.small.mailbox;
++    if (m.world != 2 or h.nccl.size != 2 or m.me != h.nccl.me or !m.fits(shard_bytes)) return null;
++    return m;
++}
++
++fn tryFusedFp8(comm: tp.Collective, shard_bytes: usize, stream: tp.collective.Stream, g: tp.mailbox.Fp8Gather) !bool {
++    if (bulkFor(comm, shard_bytes)) |b| {
++        if (b.allGatherFp8Bf16(stream, .{ .in = g.in, .out_self = g.out_self, .out_peer = g.out_peer, .my_rows = g.my_rows, .peer_rows = g.peer_rows, .pad_rows = g.pad_rows, .cols = g.cols, .row_stride = g.row_stride, .write_self = @intFromBool(g.write_self) })) |_| return true else |_| {}
++    }
++    if (mailboxFor(comm, shard_bytes)) |m| {
++        if (m.canAllGatherFp8Bf16(g)) {
++            try m.allGatherFp8Bf16(g, stream);
++            return true;
++        }
++    }
++    return false;
++}
++
+ fn copy(r: *run.Runner, dst: u64, src: u64, bytes: usize) !void {
+     if (bytes == 0) return;
+     try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(dst, src, bytes, r.stream.handle), "cuMemcpyDtoDAsync");
+@@ -48,10 +72,7 @@ pub fn swap(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+         const rs = mhc_split.fp8RowStride(@intCast(D));
+         const shard_bytes: usize = @as(usize, @intCast(sp.count)) * rs;
+         const peer_dst = r_addr + @as(usize, sp.peer_rank) * @as(usize, @intCast(big)) * row_bytes;
+-        const fused_ok = if (bulkFor(f.comm, shard_bytes)) |b| blk: {
+-            b.allGatherFp8Bf16(r.stream.handle, .{ .in = send_addr, .out_peer = peer_dst, .my_rows = sp.count, .peer_rows = sp.own_rows, .pad_rows = sp.count, .cols = D, .row_stride = @intCast(rs), .write_self = 0 }) catch break :blk false;
+-            break :blk true;
+-        } else false;
++        const fused_ok = try tryFusedFp8(f.comm, shard_bytes, r.stream.handle, .{ .in = send_addr, .out_peer = peer_dst, .my_rows = sp.count, .peer_rows = sp.own_rows, .pad_rows = sp.count, .cols = D, .row_stride = @intCast(rs), .write_self = false });
+         if (!fused_ok) {
+             const fp8_send = try f.sendBuffer(r, shard_bytes);
+             const fp8_recv = try pf_glue.grow(&f.gathered, r.d, 2 * shard_bytes);
+@@ -95,12 +116,10 @@ pub fn gatherOut(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+         const big_u: usize = @intCast(big);
+         const rs = mhc_split.fp8RowStride(@intCast(D));
+         const shard_bytes = big_u * rs;
+-        if (bulkFor(f.comm, shard_bytes)) |b| {
+-            const r0_bytes: usize = @intCast(cut.h0 * 2 * D);
+-            const out_self = if (rank == 0) o_addr else o_addr + r0_bytes;
+-            const out_peer = if (rank == 0) o_addr + r0_bytes else o_addr;
+-            if (b.allGatherFp8Bf16(r.stream.handle, .{ .in = s_addr, .out_self = out_self, .out_peer = out_peer, .my_rows = @intCast(my_rows), .peer_rows = @intCast(peer_rows), .pad_rows = big, .cols = D, .row_stride = @intCast(rs), .write_self = 1 })) |_| return else |_| {}
+-        }
++        const r0_bytes: usize = @intCast(cut.h0 * 2 * D);
++        const out_self = if (rank == 0) o_addr else o_addr + r0_bytes;
++        const out_peer = if (rank == 0) o_addr + r0_bytes else o_addr;
++        if (try tryFusedFp8(f.comm, shard_bytes, r.stream.handle, .{ .in = s_addr, .out_self = out_self, .out_peer = out_peer, .my_rows = @intCast(my_rows), .peer_rows = @intCast(peer_rows), .pad_rows = big, .cols = D, .row_stride = @intCast(rs), .write_self = true })) return;
+         const fp8_send = try f.sendBuffer(r, shard_bytes);
+         const fp8_recv = try pf_glue.grow(&f.gathered, r.d, 2 * shard_bytes);
+         const k = r.kernels.others(r.stream);
+@@ -109,7 +128,6 @@ pub fn gatherOut(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+         if (cut.even()) {
+             try dk.mhc_pf_fused.dequantRowE4m3(k, .{ .src = fp8_recv, .dst = o_addr, .rows = @intCast(n), .cols = @intCast(D), .row_stride = @intCast(rs), .pad_rows = @intCast(n) });
+         } else {
+-            const r0_bytes: usize = @intCast(cut.h0 * 2 * D);
+             try dk.mhc_pf_fused.dequantRowE4m3(k, .{ .src = fp8_recv, .dst = o_addr, .rows = @intCast(cut.h0), .cols = @intCast(D), .row_stride = @intCast(rs), .pad_rows = @intCast(cut.h0) });
+             try dk.mhc_pf_fused.dequantRowE4m3(k, .{ .src = fp8_recv + shard_bytes, .dst = o_addr + r0_bytes, .rows = @intCast(n - cut.h0), .cols = @intCast(D), .row_stride = @intCast(rs), .pad_rows = @intCast(n - cut.h0) });
+         }
