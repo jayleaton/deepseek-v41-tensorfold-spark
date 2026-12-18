@@ -2,138 +2,113 @@ Follow me on X for more updates: https://x.com/jayleaton
 
 Support me here: https://buymeacoffee.com/jayleaton
 
-# DeepSeek-V4.1-Flash-1017 on TensorFold, 2x NVIDIA DGX Spark
+# DeepSeek-V4.1-Flash-1214 on TensorFold, 2x NVIDIA DGX Spark
 
-![flash17: DeepSeek-V4.1-Flash-1017, EXL3 2.8 bpw, now available](assets/flash17-now-available.png)
-
-A recipe for serving DeepSeek-V4.1-Flash-1017 on two NVIDIA DGX Sparks behind an OpenAI-compatible API. It ships
-our EXL3 pack (**flash17**) and a pinned upstream TensorFold native build. The measurements below describe
-the previously deployed engine and profile.
+A recipe for serving **DeepSeek-V4.1-Flash-1214** (and 1017 `flash17`) on two NVIDIA DGX Sparks behind an
+OpenAI- and Anthropic-compatible API, built over pinned upstream [TensorFold](https://github.com/ashhart/TensorFold)
+(`1ce28b9630`) plus this recipe's 100% clean-room Apache-2.0 patch stack (**Unified Wave 14**, `patches/0001`–`0145`,
+zero AGPL-3.0-only code).
 
 | | |
 | --- | --- |
-| Model | [`deepseek-ai/DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) |
-| Pack | **EXL3 2.8 bpw, 203.8 GB**: [`jayleaton/DeepSeek-V4.1-Flash-1017-EXL3-2.8bpw`](https://huggingface.co/jayleaton/DeepSeek-V4.1-Flash-1017-EXL3-2.8bpw) |
-| Hardware | 2x DGX Spark (GB10, 128 GB each), tensor parallel 2 over the 200 Gb/s CX7 link |
-| Engine | upstream [TensorFold](https://github.com/ashhart/TensorFold) at [`config/tensorfold.rev`](config/tensorfold.rev), plus this recipe's [`patches/`](patches/) |
-| Serving | 1M context, four slots (or [eight slots of 192K](results/c8-slots-20261114/README.md) for more chats at once, or an opt-in [load-adaptive window](docs/OPERATIONS.md#adaptive-context-window): eight slots, 1M each for 1-4 active chats, down to a 256K floor), vision (native image input), tool calling, structured output, built-in Python tool ([compute lane](docs/OPERATIONS.md#compute-lane-tf_dsv41_compute_lane-on-in-the-flash17-profile)) |
+| Model | [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) *(also supports `DeepSeek-V4.1-Flash-1017`)* |
+| Pack | **EXL3 2.25 bpw**: [`jayleaton/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw`](https://huggingface.co/jayleaton/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw) (`77.5 GiB`/rank prepared) |
+| Hardware | **2x NVIDIA DGX Spark** (GB10 `sm_121`, 128 GB unified LPDDR5x each, TP=2 over dual-rail 200 Gb/s CX7 RoCE v2); opt-in `x86_64` `sm_120` profile in [`config/prod-zig-rtx-pro6000-tp2.env.example`](config/prod-zig-rtx-pro6000-tp2.env.example) *(Wave 14 live `sm_120` metrics pending)* |
+| Engine | Upstream [TensorFold](https://github.com/ashhart/TensorFold) at [`config/tensorfold.rev`](config/tensorfold.rev) (`1ce28b9630`) + [`patches/`](patches/) `0001`–`0145` (`config/tensorfold.tree` `096ad4add1`) |
+| Serving | 1M context, 8 or 32 slots (`TF_DSV41_SLOTS=32, TF_DSV41_ROWS_CAP=128`), replicated FP8 MLA KV (`TF_DSV41_KV_SPLIT=0`), native CUDA prefill attention & streaming top-k, OpenAI `prediction` copy-drafting, parallel tool calling, structured output, CUDA vision sidecar with image-aware prefix caching |
 
-This branch builds the engine the pair serves today (G, `6c4eeccda`) plus the Qwen recipe's Compute Lanes commits.
-The engine is upstream TensorFold `f212eeabd` (on upstream `main`, 2026-11-09) with patches `0001`-`0095` applied
-([ENGINE](docs/ENGINE.md#the-patch-series)): `0001`-`0072` are the content of `6c4eeccda` except for 24 reworded
-comment lines, and `0073`-`0087` carry the runner's digit stops, the quoted rule, the stops receipt, the thinking-only
-scope and the compute lane's think-block fixes over from the Qwen recipe ([ENGINE](docs/ENGINE.md#compute-lanes-from-the-qwen-recipe-0073-0087)); `0088` fixes a DSpark staging panic with more than 12 live slots ([ENGINE](docs/ENGINE.md#dspark-staging-alignment-0088)), `0089` adds the load-adaptive context window ([ENGINE](docs/ENGINE.md#adaptive-context-window-0089)), `0090` makes identical short prompts repeat exactly under replay prefill ([ENGINE](docs/ENGINE.md#replay-prefill-repeats-short-prompts-0090)), `0091` keeps the thinking-only runner out of the answer at the end of thinking ([ENGINE](docs/ENGINE.md#the-thinking-only-runner-stops-at-the-think-close-0091)), `0092` tunes `sm_121` `x3gm` v3 defaults and skips redundant RoCE CQ polls while links are idle ([ENGINE](docs/ENGINE.md#sm_121-x3gm-v3-defaults-and-idle-roce-cq-polling-0092)), `0093` retains the 4K prefill workspace above a dedicated retain floor with low-memory eviction and caps sub-4K replay tails to AOT shapes ([ENGINE](docs/ENGINE.md#4k-prefill-workspace-retention-and-aot-aligned-replay-tails-0093)), `0094` eliminates `sm_121` register spills in `x3ld` expert decode, elides dead `s.ex.y` writebacks, and extends `router_narrow` prefetching to 5-8-row verification windows ([ENGINE](docs/ENGINE.md#zero-spill-sm_121-x3ld-decode-and-expert-epilogue-fusions-0094)), and `0095` routes `head`, `engram.wkv`, and `dspark.main_proj` onto `dense3` while fusing `r1` DSpark draft passes to cut 23 launches per draft round ([ENGINE](docs/ENGINE.md#in-place-dense3-routing-and-dspark-r1-pass-fusions-0095)). Against the previous recipe engine (`12257eb51`, upstream
-`0d51120a8` plus 207 patches) it brings 2,517 newer upstream commits (among them tool-call ids keyed over the
-request, so a replay names its calls again; opt-in chunked prefill admission for long prompts;
-`TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS`; and Engram shards whose direct reads refuse a sector read buffered instead of
-failing) and the G line's changes: the compute lane and the in-thinking runner in TensorFold's shared core, with generic
-`TF_COMPUTE_LANE*` / `TF_RUNNER*` names (the profile's `TF_DSV41_*` names still work as aliases), engine-owned reply
-bytes that survive every strip at each format's own call openers, and `TF_DSV41_ENGRAM_READERS`. It keeps the previous
-engine's DeepSeek work: IDX_SPLIT, IDX_IOTA, ROT_FOLD, KV_MIRROR, session checkpoints for rewritten histories (#80),
-the NVMe session-restore fix (#86), and undeclared tool calls returned whole. `TF_DSV41_RUNNER_SPEC_HOLD` is not in
-this engine. The image adds the CUDA 13.3 forward-compatibility layer G serves on
-([`scripts/build-compat-image.sh`](scripts/build-compat-image.sh)). The flash17 profile's default is the in-thinking
-"tool-full" profile, whose runner and trust guide run for every thinking chat whatever the client sends (the built-in
-tool only when its reply has room for a call); it needs the runner image (`scripts/build-runner-image.sh`). The
-measured lane-only arm is an opt-in block. The build fetches the upstream commit from
-[`config/tensorfold.repo`](config/tensorfold.repo) and applies the series; a local checkout or bundle of upstream also
-works. The previous engine is the recipe's previous commit (`0001`-`0207` on `0d51120a8`). See [ENGINE](docs/ENGINE.md).
+See [ENGINE](docs/ENGINE.md) for the full patch stack (`0001`–`0145`), build details, and kernel contract summary.
 
-The pair has served this engine (G) since 2026-11-12; the spot checks below ran on earlier engines of this recipe.
-On the 2026-10-29/30 spot checks against the previous engine, H passed every correctness gate, with 0 token
-differences. It was at parity on 8K prefill (1.06×), 1-stream decode (1.00×) and auto tools (1.02×); 4-stream decode
-was 0.97×. The details are in [ENGINE](docs/ENGINE.md#results-at-this-pin-2026-10-2930). Full engine/pack/device
-qualification is still pending, and the historical production results below do not qualify this pin.
+## Verified Wave 14 Spark Results (`2x DGX Spark`, `sm_121`, `0001`–`0145`)
 
-> **Work in progress.** Measured on one pair of Sparks. Read [what is not solved](docs/KNOWN-ISSUES.md) before
-> relying on it.
+Measured on `2x NVIDIA DGX Spark` (`sm_121`, Zig `0.17.0` `ReleaseFast`, `nvcc 13.0.88`, CUDA 13.3 forward compat,
+`DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw` + `1214` Engram, `TF_TP_ROCE_CPU=auto`, `TF_TP_PLAN_PIN=auto`, `2100 MHz`
+clock cap). Every serving, `nsys`, KL, and release-gate run completed with **`bad=0 / ew=0 / errors=0`**, **`VmSwap=0`**,
+and **`31,551` Engram gate rounds / `0` failed**.
 
-## Results
+### Headline Prefill & Decode (`speed.py`, `SLOTS=8, ROWS_CAP=64`)
 
-**Tasks.** 356 matched items (pass@1, greedy, thinking on, effort high), against Mia-AiLab's 2.9 bpw pack and
-our previous q28-v2 pack:
+The default Wave 14 Spark profile keeps `TF_DSV41_MHC_PF_FP8_COMM=0` (matching the Release Gates profile below).
+Opting into `TF_DSV41_MHC_PF_FP8_COMM=1` adds fused FP8 E4M3FN split-mHC RoCE all-gather for another **`+4.75%`** at
+`131K` (`65K` float64 assistant KL `0.004405` vs `FP8_COMM=0`, `0.004910` vs ref).
 
-| Suite | flash17 | Mia 2.9 bpw | q28-v2 |
-| --- | ---: | ---: | ---: |
-| HumanEval+ | 34 / 40 | 34 / 40 | 33 / 40 |
-| MBPP+ | 50 / 60 | 49 / 60 | 50 / 60 |
-| MMLU-Pro STEM | 93 / 100 | 91 / 100 | 90 / 100 |
-| MATH-500 | 36 / 40 | 36 / 40 | 36 / 40 |
-| SciCode (first step) | 6 / 10 | 6 / 10 | 5 / 10 |
-| LiveCodeBench | 16 / 20 | 13 / 20 | 13 / 20 |
-| BFCL | 39 / 40 | 39 / 40 | 39 / 40 |
-| Tool chains | 6 / 6 | 6 / 6 | 4 / 6 |
-| MGSM | 40 / 40 | 40 / 40 | 40 / 40 |
+| Metric | W9.1 `win` | W12.1 `win` | W13 `win` | **W14 `win`** *(default, `FP8_COMM=0`)* | **W14 `fp8comm`** *(opt-in, `FP8_COMM=1`)* |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `8K` cold prefill (cli / srv tok/s) | `3,348.5` | `4,060.0` | `4,211.0 / 4,291.2` | **`4,239.2 / 4,322.1`** (`1.985 s`) | **`4,378.0 / 4,465.9`** (`1.915 s`) |
+| `32K` cold prefill (cli / srv tok/s) | `4,211.9` | `5,073.7 / 5,116.7` | `5,247.3 / 5,293.5` | **`5,367.8 / 5,416.2`** (`6.205 s`) | **`5,600.9 / 5,653.9`** (`5.934 s`) |
+| `131K` cold prefill (cli / srv tok/s) | `4,176.9 / 4,194.7` | `5,013.9 / 5,040.2` | `5,239.4 / 5,267.7` | **`5,407.5 / 5,437.6`** (`24.606 s`, `+3.21%` vs W13) | **`5,664.4 / 5,697.4`** (`23.481 s`, `+4.75%` vs `win`) |
+| `decode` code / mia / prose (tok/s) | — | `103.38 / 51.50 / 50.21` | `95.64 / 56.27 / 50.74` | `101.41 / 53.91 / 48.47` *(all `ms/rd` faster)* | — |
+| `multi.8` code / mia / prose (live tok/s) | — | `232.88 / 179.21 / 158.75` | `223.84 / 175.81 / 160.82` | **`239.92 / 182.04 / 160.59`** | — |
+| 8K prefill workspace alloc (MiB/rank) | — | `3,152` | `3,116` | **`3,002`** (`−114 MiB` vs W13) | **`3,002`** (`−114 MiB` vs W13) |
 
-Small samples: every paired 95 % confidence interval includes zero, so these show no statistically significant
-difference. Intervals, method and limits are in [FLASH-1017](docs/FLASH-1017.md#task-results-356-items).
+### Release Gates (`w14-win`, `SLOTS=32, ROWS_CAP=128`, `TF_DSV41_MHC_PF_FP8_COMM=0`)
 
-**Retention of the 1017 release, as served** (top-1 agreement with the release, with the serving expert pruning):
-code **95.17 %**, science **94.93 %**, tools **87.64 %**. The full table, with KL and the other packs:
-[FLASH-1017](docs/FLASH-1017.md#fidelity-to-the-release-retention-as-served).
+| Gate | Result | Verified Wave 14 Spark Metrics |
+| --- | --- | --- |
+| **`BetterBench 0.6.1`** | **PASS (`274/274` OK)** | Cold prefill records at all 6 depths: `2K` **`2,728.4`**, `8K` **`4,459.8`**, `16K` **`4,824.7`**, `32K` **`5,231.2`**, `64K` **`5,403.2`**, `131K` **`5,386.0 tok/s`** (`17.865 s`, `+28.69%` vs W9). Weighted decode `77.0 tok/s` (`354 ms` TTFT p50, `78.3 ms` update p99). Concurrency `c=32` **`153.8 agg tok/s`** (`77.5 s` wall, `+3.43%` vs W13). |
+| **`after128k` + `163K` needle** | **PASS (`3/3` needle)** | `183K` (`T=0.7`) **`5,286.0 / 5,314.9 tok/s`** (`34.5 s` TTFT, `+3.34%` vs W13); `270K` (`T=0.7`) **`5,204.0 / 5,201.1 tok/s`** (`51.9 s` TTFT, `+3.94%` vs W13); `270K` (`T=0.0`) **`5,204.2 / 5,186.5 tok/s`**. `163K` cold needle retrieval **`3/3` exact** (`0.1 / 0.5 / 0.9` depths, `5,293.1–5,335.6 tok/s`). |
+| **`SLOTS=32` `multi x32` + tools** | **PASS (`5/5` tools)** | `multi x32` live: `code` **`325.08`** (`299.90` wall), `mia` **`253.51`** (`246.36` wall), `prose` `224.02` (`218.26` wall); `probe_parallel_tools.py` **`5/5 PASS`** (OpenAI stream/non-stream, `parallel_tool_calls=false`, Anthropic `/v1/messages`). |
+| **Vision multimodal** | **PASS (`ALL_WAVE4A_CHECKS_PASSED`)** | CUDA sidecar `scripts/vision/vision_encoder.py`: cold `2.004 s` (`−2.20%` vs W13), warm prefix-cache HIT **`0.337 s`** (`5.95×` faster), isolated `1.152 s`. |
+| **Float64 `score-raw` KL & exactness** | **PASS (all gates)** | Bit-exact baseline `13/13` vs prior waves (`4/4` odd/multi-chunk); `21,343`t `long12k` greedy `RB=4` vs `RB=2` exact text match (`69` tokens, `aligned_top20_kl = 0.000161`); `3 × 12,800`t `long12k` `score-raw` KL **`0.000939`** at `pos >= 8192` (`top5 100.00%`); `65,716 / 42,798`t `full` float64 assistant KL **`0.004043`** (`w14-win` vs ref) and **`0.004405`** (`w14-fp8comm` vs `w14-win`, `0.004910` vs ref) — all well below `0.025`. |
+| **Kernel contracts & `nsys`** | **PASS (`2,745/2,745`)** | `tf-cuda-test kernel-contract-limits` (`sm_121`) `PASS=2,745 / FAIL=0` (`0` spills on all changed/new Wave 14 kernels); `143,624`t `nsys` GPU kernel sum `−783.96 ms` (`−2.98%`) vs W13 (`C8 −336.11 ms`, `C7a+C7b −256.72 ms`, `C1-opt −130.70 ms`, `C9 −104.80 ms`). |
 
-**Speed** at the recommended profile (2.1M pool, 2100 MHz cap), single stream: short decode **87.9 tok/s**; decode
-after a 32K / 131K prompt 64.1 / 64.9 tok/s; prompt tokens over time to first token 2,349 / 2,198 tok/s (TTFT includes
-HTTP and admission). q28-v2's earlier measurements, under a different clock and its 3.0M pool, were 85.75, 66.7 / 64.5
-and 2,630 / 2,460; not a matched A/B. Details: [FLASH-1017](docs/FLASH-1017.md#speed).
-
-**Images and agents** at the recommended profile: VQA 20 / 20 plus 3 / 3 `image_url` probes; a clean OpenCode
-session passed (7 valid tool calls, normal stop).
+> **Hardware scope:** Verified on `2x NVIDIA DGX Spark` (`sm_121`). Wave 14 live `sm_120` (`2x RTX PRO 6000 Blackwell`)
+> metrics remain pending verification. Read [what is not solved](docs/KNOWN-ISSUES.md) before deploying.
 
 ## Quick start
 
-The full guide is [ZIG-SERVE](docs/ZIG-SERVE.md). Build the image and the per-rank assets as it describes, then:
+The full guide is [ZIG-SERVE](docs/ZIG-SERVE.md). Build the image and the per-rank assets, then start both nodes:
 
 ```bash
 git clone https://github.com/jayleaton/deepseek-v41-tensorfold-spark.git
 cd deepseek-v41-tensorfold-spark
-scripts/build-native.sh -t tensorfold-dsv41:local                                    # the engine at the pin
-scripts/build-runner-image.sh tensorfold-dsv41:local -t tensorfold-dsv41:local-runner  # + runner assets (downloaded, sha256-checked)
-scripts/build-compat-image.sh tensorfold-dsv41:local-runner -t tensorfold-dsv41:local-compat  # + CUDA 13.3 forward compat
-hf download jayleaton/DeepSeek-V4.1-Flash-1017-EXL3-2.8bpw --local-dir /srv/models/flash17   # both nodes
-cp config/prod-zig-flash17.env.example config/prod-zig.env && $EDITOR config/prod-zig.env    # both nodes
-scripts/run-zig.sh 1 --check-aot   # after generating assets; compare both rank identities before starting
+scripts/build-native.sh -t tensorfold-dsv41:local                                         # upstream 1ce28b9630 + patches 0001..0145
+scripts/build-compat-image.sh tensorfold-dsv41:local -t tensorfold-dsv41:local-compat     # + CUDA 13.3 forward compat
+hf download jayleaton/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw --local-dir /srv/models/flash1214  # both nodes
+cp config/prod-zig-flash1214.env.example config/prod-zig.env && $EDITOR config/prod-zig.env    # both nodes
+scripts/run-zig.sh 1 --check-aot   # verify Triton AOT bundle and compare both rank identities before starting
 ```
 
-- Fill in the node paths and link settings from
-  [`config/prod-zig-flash17.env.example`](config/prod-zig-flash17.env.example) and keep its engine settings. It needs
-  the **2.1M-token pool** (`TF_DSV41_POOL_TOKENS=2100000`). With q28-v2's 3.0M pool this pack goes under the 4 GiB
-  memory floor during 4K prefills ([why](docs/FLASH-1017.md#memory-the-21m-pool)).
-- Pack the **1017 Engram shards** with `scripts/pack_engram.py` ([Engram setup](docs/INSTALL.md#engram-source-setup-68), with
-  `deepseek-ai/DeepSeek-V4.1-Flash-1017` as the source); the September shards do not match this pack.
-- We suggest a 2100-2200 MHz GPU clock cap (`nvidia-smi -lgc 300,2100`) to help with temperature control.
-- Check the answer to `What is 17 * 23?` is 391 before serving traffic.
+- Fill in the node paths, shared `TF_RANK_SECRET_FILE` (mode `0600`), and CX7 link settings in
+  [`config/prod-zig-flash1214.env.example`](config/prod-zig-flash1214.env.example). Its defaults match the verified
+  Wave 14 Spark Release Gates profile (`TF_DSV41_MHC_PF_FP8_COMM=0`; see comments in the profile to opt into 8K FP8/TC
+  prefill, `SLOTS=32`/`ROWS_CAP=128`, vision sidecar, or `TF_DSV41_MHC_PF_FP8_COMM=1`).
+- **Bare-metal upgrades:** Patch `0126` adds `tp_mailbox_gather_fp8_bf16` to `zig/src/fabric/tp/mailbox.cu`. Pre-Wave-12
+  bare-metal builds (or fresh prefixes) must rebuild `tp_mailbox.fatbin` before `zig build dsv41-serve`; Wave 12/12.1/13
+  hosts can reuse their existing `tp_mailbox.fatbin`, and Docker builds recompile it automatically.
+- Pack the **1214 Engram shards** with `scripts/pack_engram.py` ([Engram setup](docs/INSTALL.md#engram-source-setup-68),
+  with `deepseek-ai/DeepSeek-V4.1-Flash-1214` as the source).
+- We suggest a 2100–2200 MHz GPU clock cap (`nvidia-smi -lgc 300,2100`) to help with temperature control.
+- Check the answer to `What is 17 * 23?` is `391` before serving traffic.
 
-## Rollback to q28-v2
+## Previous packs (`flash17` / `q28-v2`)
 
-The previous pack, q28-v2
-([`jayleaton/DeepSeek-V4.1-Flash-EXL3-2.8bpw`](https://huggingface.co/jayleaton/DeepSeek-V4.1-Flash-EXL3-2.8bpw)),
-keeps its own unchanged profile, [`config/prod-zig.env.example`](config/prod-zig.env.example) (September Engram shards,
-3.0M pool). Stop rank 0, then start both ranks with that config:
-[FLASH-1017, rollback](docs/FLASH-1017.md#rollback-to-q28-v2). Its measurements are in
-[PREVIOUS-RESULTS](docs/PREVIOUS-RESULTS.md).
+The earlier `DeepSeek-V4.1-Flash-1017` (`flash17`, EXL3 2.8 bpw) and `q28-v2` profiles remain available in
+[`config/prod-zig-flash17.env.example`](config/prod-zig-flash17.env.example) and
+[`config/prod-zig.env.example`](config/prod-zig.env.example); historical measurements are in
+[FLASH-1017](docs/FLASH-1017.md) and [PREVIOUS-RESULTS](docs/PREVIOUS-RESULTS.md).
 
 ## Documentation
 
 | | |
 | --- | --- |
-| [FLASH-1017](docs/FLASH-1017.md) | the flash17 pack: profile, memory, task results, retention, rollback |
-| [ZIG-SERVE](docs/ZIG-SERVE.md) / [ZIG-RESULTS](docs/ZIG-RESULTS.md) | Zig build, TP=2 launch, exact settings, q28-v2 comparisons |
-| [PREVIOUS-RESULTS](docs/PREVIOUS-RESULTS.md) | q28-v2 kit results and the historical 2.9 bpw Python vs vLLM tables |
+| [ENGINE](docs/ENGINE.md) | upstream pin `1ce28b9630`, patches `0001`–`0145`, verified Wave 14 Spark summary, build checks |
+| [ZIG-SERVE](docs/ZIG-SERVE.md) / [ZIG-RESULTS](docs/ZIG-RESULTS.md) | Zig build (Spark `sm_121` & RTX `sm_120`), TP=2/TP=X launch, exact settings |
 | [INSTALL](docs/INSTALL.md) | native requirements, weights and Engram shards |
-| [API](docs/API.md) / [IMAGES](docs/IMAGES.md) | endpoints, thinking and effort, image input |
+| [API](docs/API.md) / [IMAGES](docs/IMAGES.md) | endpoints, thinking and effort, image input & vision sidecar |
 | [OPERATIONS](docs/OPERATIONS.md) | settings, memory gates, the optional thermal and memory guard, turning each lever off |
 | [SECURITY](docs/SECURITY.md) | where keys live, which processes hold them, what the output filter promises |
 | [METHOD](docs/METHOD.md) / [RESULTS](docs/RESULTS.md) / [BENCHMARKS](docs/BENCHMARKS.md) | how it was measured, every table, how to rerun |
-| [CHANGELOG](docs/CHANGELOG.md) | bug fixes and new levers since G13 |
+| [FLASH-1017](docs/FLASH-1017.md) / [PREVIOUS-RESULTS](docs/PREVIOUS-RESULTS.md) | historical `flash17` and `q28-v2` results and rollback notes |
+| [CHANGELOG](docs/CHANGELOG.md) | bug fixes and new levers |
 | [KNOWN-ISSUES](docs/KNOWN-ISSUES.md) | what is not solved |
-| [PROJECT](docs/PROJECT.md) / [ENGINE](docs/ENGINE.md) / [ARCHITECTURE](docs/ARCHITECTURE.md) / [DECODE](docs/DECODE.md) | patches, layout, model split, decode roofline |
-| [campaign/](docs/campaign/README.md) | the development log, windows G1-G19 |
+| [PROJECT](docs/PROJECT.md) / [ARCHITECTURE](docs/ARCHITECTURE.md) / [DECODE](docs/DECODE.md) | layout, model split, decode roofline |
+| [campaign/](docs/campaign/README.md) | historical development log, windows G1–G19 |
 
 ## Credits
 
 Built on [TensorFold](https://github.com/ashhart/TensorFold) by Ash Hart (ashhart), and on
-[DeepSeek](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)'s model, papers and code. Measured against
+[DeepSeek](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)'s model, papers and code. Measured against
 Mia / MiaAI-Lab's [2x DGX Spark kit](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-EXL3-2x-DGX-Sparks) and
 [2.9 bpw pack](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-EXL3-2.9bpw). EXL3 is by
 [turboderp / ExLlamaV3](https://github.com/turboderp-org/exllamav3). Every contributor, project and benchmark we used
