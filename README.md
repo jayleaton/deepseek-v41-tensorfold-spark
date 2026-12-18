@@ -37,9 +37,31 @@ Opting into `TF_DSV41_MHC_PF_FP8_COMM=1` adds fused FP8 E4M3FN split-mHC RoCE al
 | `8K` cold prefill (cli / srv tok/s) | `3,348.5` | `4,060.0` | `4,211.0 / 4,291.2` | **`4,239.2 / 4,322.1`** (`1.985 s`) | **`4,378.0 / 4,465.9`** (`1.915 s`) |
 | `32K` cold prefill (cli / srv tok/s) | `4,211.9` | `5,073.7 / 5,116.7` | `5,247.3 / 5,293.5` | **`5,367.8 / 5,416.2`** (`6.205 s`) | **`5,600.9 / 5,653.9`** (`5.934 s`) |
 | `131K` cold prefill (cli / srv tok/s) | `4,176.9 / 4,194.7` | `5,013.9 / 5,040.2` | `5,239.4 / 5,267.7` | **`5,407.5 / 5,437.6`** (`24.606 s`, `+3.21%` vs W13) | **`5,664.4 / 5,697.4`** (`23.481 s`, `+4.75%` vs `win`) |
-| `decode` code / mia / prose (tok/s) | — | `103.38 / 51.50 / 50.21` | `95.64 / 56.27 / 50.74` | `101.41 / 53.91 / 48.47` *(all `ms/rd` faster)* | — |
+| `decode` code / mia / prose (tok/s) | — | `103.38 / 51.50 / 50.21` | `95.64 / 56.27 / 50.74` | `101.41 / 53.91 / 48.47` *(see breakdown below)* | — |
 | `multi.8` code / mia / prose (live tok/s) | — | `232.88 / 179.21 / 158.75` | `223.84 / 175.81 / 160.82` | **`239.92 / 182.04 / 160.59`** | — |
 | 8K prefill workspace alloc (MiB/rank) | — | `3,152` | `3,116` | **`3,002`** (`−114 MiB` vs W13) | **`3,002`** (`−114 MiB` vs W13) |
+
+Raw `speed.py` receipts: [`results/wave14-spark/w14-win-speed.json`](results/wave14-spark/w14-win-speed.json),
+[`results/wave14-spark/w14-fp8comm-speed.json`](results/wave14-spark/w14-fp8comm-speed.json),
+[`results/wave14-spark/w13-win-speed.json`](results/wave14-spark/w13-win-speed.json), and
+[`results/wave14-spark/w13-fp8comm-speed.json`](results/wave14-spark/w13-fp8comm-speed.json).
+
+**Decode per-round breakdown (`w13-win` vs `w14-win`, 2 reps/domain):** `bench/speed.py` runs `decode` at `T=0`
+(greedy) with a fresh per-run `--salt` variation tag (`a8a4605d` in W13 vs `849ecdf4` in W14) to bypass prefix cache, so
+each run and rep generates a different 256-token trajectory with different DSpark acceptance (`tok/rd`) and adaptive
+draft length (`drafted/rd`). Wave 14 (`0139`–`0145`) only modifies prefill paths, and decode `calib` is flat (`v1/v8/v16/draft`
+`21.944 / 39.367 / 62.775 / 3.693 ms` vs W13 `21.905 / 40.174 / 63.095 / 3.761 ms`). The `mia` (`−4.19%`) and `prose`
+(`−4.47%`) `tok/s` drops vs W13 come from lower salted `tok/rd` (`−4.81%` and `−5.85%`), while `code` moved the opposite
+way (`+6.03%` `tok/s` from `+5.20%` `tok/rd`). Server per-round latency (`ms/rd = server.seconds * 1000 / server.rounds`)
+is lower in W14 on all three domains (also reflecting slightly shorter adaptive draft windows on `mia`/`prose`):
+
+| Domain | W13 `tok/s` (rep0 / rep1) | W14 `tok/s` (rep0 / rep1) | W13 `tok/rd` (reps, `drafted/rd`) | W14 `tok/rd` (reps, `drafted/rd`) | W13 `ms/rd` (reps) | **W14 `ms/rd`** (reps) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `code` | `95.64` (`94.78 / 96.50`) | `101.41` (`104.90 / 97.92`, `+6.03%`) | `3.633` (`3.556 / 3.710`, `3.81`) | `3.822` (`3.879 / 3.765`, `3.89`, `+5.20%`) | `38.29` (`37.78 / 38.79`) | **`38.04`** (`37.29 / 38.78`, `−0.65%`) |
+| `mia` | `56.27` (`58.33 / 54.21`) | `53.91` (`53.58 / 54.24`, `−4.19%`) | `1.758` (`1.842 / 1.673`, `1.66`) | `1.673` (`1.684 / 1.662`, `1.59`, `−4.81%`) | `31.38` (`31.76 / 31.00`) | **`31.17`** (`31.57 / 30.78`, `−0.67%`) |
+| `prose` | `50.74` (`53.19 / 48.29`) | `48.47` (`49.72 / 47.23`, `−4.47%`) | `1.547` (`1.631 / 1.463`, `1.44`) | `1.457` (`1.506 / 1.407`, `1.29`, `−5.85%`) | `30.59` (`30.78 / 30.40`) | **`30.12`** (`30.38 / 29.86`, `−1.54%`) |
+
+*(Against W12.1 `w121-win`: `code` `103.38 tok/s` [`3.981 tok/rd`, `38.83 ms/rd`], `mia` `51.50 tok/s` [`1.600 tok/rd`, `31.20 ms/rd`], `prose` `50.21 tok/s` [`1.529 tok/rd`, `30.56 ms/rd`]; W14 `ms/rd` is lower on all three domains against W12.1 as well.)*
 
 ### Release Gates (`w14-win`, `SLOTS=32, ROWS_CAP=128`, `TF_DSV41_MHC_PF_FP8_COMM=0`)
 
