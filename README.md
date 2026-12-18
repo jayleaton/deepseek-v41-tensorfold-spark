@@ -6,7 +6,7 @@ Support me here: https://buymeacoffee.com/jayleaton
 
 A recipe for serving **DeepSeek-V4.1-Flash-1214** (and 1017 `flash17`) on two NVIDIA DGX Sparks behind an
 OpenAI- and Anthropic-compatible API, built over pinned upstream [TensorFold](https://github.com/ashhart/TensorFold)
-(`1ce28b9630`) plus this recipe's 100% clean-room Apache-2.0 patch stack (**Unified Wave 14.1**, `patches/0001`–`0146`,
+(`1ce28b9630`) plus this recipe's 100% clean-room Apache-2.0 patch stack (**Unified Wave 14.2**, `patches/0001`–`0147`,
 zero AGPL-3.0-only code).
 
 | | |
@@ -14,10 +14,10 @@ zero AGPL-3.0-only code).
 | Model | [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) *(also supports `DeepSeek-V4.1-Flash-1017`)* |
 | Pack | **EXL3 2.25 bpw**: [`jayleaton/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw`](https://huggingface.co/jayleaton/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw) (`77.5 GiB`/rank prepared) |
 | Hardware | **2x NVIDIA DGX Spark** (GB10 `sm_121`, 128 GB unified LPDDR5x each, TP=2 over dual-rail 200 Gb/s CX7 RoCE v2); verified `x86_64` `sm_120` profile (`2x NVIDIA RTX PRO 6000 Blackwell Max-Q`, TP=2, PCIe Gen5 x16 P2P) in [`config/prod-zig-rtx-pro6000-tp2.env.example`](config/prod-zig-rtx-pro6000-tp2.env.example) |
-| Engine | Upstream [TensorFold](https://github.com/ashhart/TensorFold) at [`config/tensorfold.rev`](config/tensorfold.rev) (`1ce28b9630`) + [`patches/`](patches/) `0001`–`0146` (`config/tensorfold.tree` `784651dab4`) |
+| Engine | Upstream [TensorFold](https://github.com/ashhart/TensorFold) at [`config/tensorfold.rev`](config/tensorfold.rev) (`1ce28b9630`) + [`patches/`](patches/) `0001`–`0147` (`config/tensorfold.tree` `359ce1f32b`) |
 | Serving | 1M context, 8 or 32 slots (`TF_DSV41_SLOTS=32, TF_DSV41_ROWS_CAP=128`), replicated FP8 MLA KV (`TF_DSV41_KV_SPLIT=0`), native CUDA prefill attention & streaming top-k, OpenAI `prediction` copy-drafting, parallel tool calling, structured output, CUDA vision sidecar with image-aware prefix caching |
 
-See [ENGINE](docs/ENGINE.md) for the full patch stack (`0001`–`0146`), build details, and kernel contract summary.
+See [ENGINE](docs/ENGINE.md) for the full patch stack (`0001`–`0147`), build details, and kernel contract summary.
 
 ## Verified Wave 14 Spark Results (`2x DGX Spark`, `sm_121`, `0001`–`0145`)
 
@@ -116,7 +116,7 @@ The full guide is [ZIG-SERVE](docs/ZIG-SERVE.md). Build the image and the per-ra
 ```bash
 git clone https://github.com/jayleaton/deepseek-v41-tensorfold-spark.git
 cd deepseek-v41-tensorfold-spark
-scripts/build-native.sh -t tensorfold-dsv41:local                                         # upstream 1ce28b9630 + patches 0001..0146
+scripts/build-native.sh -t tensorfold-dsv41:local                                         # upstream 1ce28b9630 + patches 0001..0147
 scripts/build-compat-image.sh tensorfold-dsv41:local -t tensorfold-dsv41:local-compat     # + CUDA 13.3 forward compat
 hf download jayleaton/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw --local-dir /srv/models/flash1214  # both nodes
 cp config/prod-zig-flash1214.env.example config/prod-zig.env && $EDITOR config/prod-zig.env    # both nodes
@@ -146,7 +146,7 @@ The earlier `DeepSeek-V4.1-Flash-1017` (`flash17`, EXL3 2.8 bpw) and `q28-v2` pr
 
 | | |
 | --- | --- |
-| [ENGINE](docs/ENGINE.md) | upstream pin `1ce28b9630`, patches `0001`–`0146`, verified Wave 14 `sm_121` & `sm_120` summaries, build checks |
+| [ENGINE](docs/ENGINE.md) | upstream pin `1ce28b9630`, patches `0001`–`0147`, verified Wave 14 `sm_121` & `sm_120` summaries, build checks |
 | [ZIG-SERVE](docs/ZIG-SERVE.md) / [ZIG-RESULTS](docs/ZIG-RESULTS.md) | Zig build (Spark `sm_121` & RTX `sm_120`), TP=2/TP=X launch, exact settings |
 | [INSTALL](docs/INSTALL.md) | native requirements, weights and Engram shards |
 | [API](docs/API.md) / [IMAGES](docs/IMAGES.md) | endpoints, thinking and effort, image input & vision sidecar |

@@ -2,7 +2,7 @@
 
 The recipe builds unmodified upstream [TensorFold](https://github.com/ashhart/TensorFold) at the exact commit in
 [`config/tensorfold.rev`](../config/tensorfold.rev) (`1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`, tree
-`784651dab4b4040b07e4738dee64cca87026bf7c` after patches `0001`–`0146`, including Wave 4B `0033`–`0035`, patch `0036`
+`359ce1f32bcbc15b6f71529b8cb1f83e9dac9451` after patches `0001`–`0147`, including Wave 4B `0033`–`0035`, patch `0036`
 forwarding `-Dsm` into `dsv41_images.zig`, Wave 5A `0037`–`0038`, Wave 5D `0039`–`0045`, Wave 6A–6E `0046`–`0067`,
 clean-room Apache-2.0 Wave 7A–7C `0068`–`0075` (routed-MoE `x3gm_fp8` BF16 down/combine, fused `1x128` gateup E4M3
 quant, pipelined decode + opt-in `BM=128` `TF_DSV41_GM_FP8_V2`, opt-in bit-exact fused/row-sharded prefill mHC
@@ -70,8 +70,11 @@ SMEM; `C10` `wo_a -> wo_b` `pfd_rot_quant_e4m3` intentionally skipped after exac
 clean-room Apache-2.0 Wave 14.1 `0146` (Zig-only VL workspace fix: plans non-FP8 `< 128`-row fallback roles `s.ex.xg`,
 `L.sh.act`, `s.pf.xh` in `planWorkspace` and `planPrograms`, plus `image_rows=0` under `PF_OVERLAP >= 2`, fixing
 `error.Unbound` on mixed multi-page vision PDFs under `TF_DSV41_BIAS_VL=1` + `GM_FP8=1` + `PF_DENSE_FP8=1` with `0 B`
-extra `k4~` workspace under `TF_DSV41_PF_WS_SHARE=1`; zero new env flags; zero `.cu`/`mailbox.cu` changes — `0126` stays
-in `0001`–`0146` so pre-Wave-12 bare-metal builds must rebuild
+extra `k4~` workspace under `TF_DSV41_PF_WS_SHARE=1`), and clean-room Apache-2.0 Wave 14.2 `0147` (Zig-only AOT
+prefill tail scan fix: scans 1-row short prefill tails across `[1, limit]` in `aot_needs.enumeratePrefill` so high-context
+`_dtopk` `RATIO=1/2` `MODE=0` and all four `RATIO=1` `MODE=2` variants are enumerated under `TF_DSV41_ATTN_PF_CUDA=1` +
+`TF_DSV41_STREAM_RB=4` + `TF_DSV41_INDEX_BOUND=1`; zero new env flags; zero `.cu`/`mailbox.cu` changes — `0126` stays
+in `0001`–`0147` so pre-Wave-12 bare-metal builds must rebuild
 `tp_mailbox.fatbin`, while Wave 12/12.1/13 hosts can reuse it; verified on `2x DGX Spark` (`sm_121`) and
 `2x NVIDIA RTX PRO 6000 Blackwell Max-Q` (`sm_120`, `TP=2`, `300 W` cap; both summaries below), while `sm_90` remains
 unverified; historical notes below describe the earlier `f212eeabd` pin), fetched from
@@ -234,10 +237,10 @@ CUDA Driver `610.57.04` / API `13.3`):
 
 ## The patch series
 
-The current Unified Wave 14.1 stack applies [`patches/`](../patches/) `0001`–`0146` (`146` clean-room Apache-2.0 commits,
+The current Unified Wave 14.2 stack applies [`patches/`](../patches/) `0001`–`0147` (`147` clean-room Apache-2.0 commits,
 zero AGPL-3.0-only code) onto upstream TensorFold [`config/tensorfold.rev`](../config/tensorfold.rev)
 (`1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`), producing the verified tree in
-[`config/tensorfold.tree`](../config/tensorfold.tree) (`784651dab4b4040b07e4738dee64cca87026bf7c`):
+[`config/tensorfold.tree`](../config/tensorfold.tree) (`359ce1f32bcbc15b6f71529b8cb1f83e9dac9451`):
 
 - **`0001`–`0032`:** Base `1214` Spark serving stack over `1ce28b9630` — EXL3 L2 eviction hints (`0001`), ported
   `sm_121` `x3gm` v3 defaults / idle RoCE CQ skip / zero-spill `x3ld` / in-place `dense3` (`0002`–`0003`), L2-cached
@@ -278,6 +281,10 @@ zero AGPL-3.0-only code) onto upstream TensorFold [`config/tensorfold.rev`](../c
   `forward_prefill_k4.planWorkspace` and `forward_prefill.planPrograms` (plus `image_rows=0` under `PF_OVERLAP >= 2`),
   fixing `error.Unbound` on mixed multi-page vision PDFs under `BIAS_VL=1` + `GM_FP8=1` + `PF_DENSE_FP8=1` (`0 B` extra
   `k4~` workspace under `TF_DSV41_PF_WS_SHARE=1`, Zig-only).
+- **`0147` (Wave 14.2):** Scan 1-row short prefill tails across `[1, limit]` in `aot_needs.enumeratePrefill` before
+  `promptPasses`, ensuring Wave 14 AOT bundles enumerate every high-context `_dtopk` variant (`RATIO=1/2` `MODE=0` and
+  all four `RATIO=1` `MODE=2` mod-16/128 residues) under `TF_DSV41_ATTN_PF_CUDA=1` + `TF_DSV41_STREAM_RB=4` +
+  `TF_DSV41_INDEX_BOUND=1` (Zig-only).
 
 To get the patched engine source, for example to regenerate the settings list or build by hand:
 

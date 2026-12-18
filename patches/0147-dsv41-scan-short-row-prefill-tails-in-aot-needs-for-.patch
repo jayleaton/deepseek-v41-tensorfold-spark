@@ -1,0 +1,178 @@
+From 89b60a52127ffcc6e1336cc7350662e6796cd3df Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 20:43:49 +0700
+Subject: [PATCH] dsv41: scan short-row prefill tails in aot-needs for
+ high-context _dtopk
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+prompts() discovered prefill start regimes by fingerprinting only full segments
+(rows = P = 2048/4096/8064 > dtopk_rows = 64), which never take
+block_prefill_select's e.topk -> _dtopk path. Under TF_DSV41_ATTN_PF_CUDA=1 and
+TF_DSV41_STREAM_RB=4, full segments stop introducing new Triton variants well
+below 253,954 tokens on PF_4K (and below 1,015,809 on PF_8K), omitting _dtopk
+RATIO=2 MODE=0 (end >= 253,954) and all four _dtopk RATIO=1 MODE=2 (end >=
+1,015,809) variants — and even P-aligned starts (multiples of 128) miss
+nb % 16 == 0 residues for short tails.
+
+Factor prefill enumeration into enumeratePrefill() and scan 1-row prefill tails
+across [1, sv.o.limit] via scan() before promptPasses, hitting every _dtopk
+threshold and mod-16/128 residue regardless of prefill_rows, index_budget, or
+CUDA attention flags. Add a host regression test covering 1M PF_4K and PF_8K.
+---
+ zig/src/families/deepseek_v41/aot_needs.zig   |  15 ++-
+ .../families/deepseek_v41/aot_needs_test.zig  | 100 ++++++++++++++++++
+ 2 files changed, 111 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/aot_needs.zig b/zig/src/families/deepseek_v41/aot_needs.zig
+index 2cf0e0288a..037478e04b 100644
+--- a/zig/src/families/deepseek_v41/aot_needs.zig
++++ b/zig/src/families/deepseek_v41/aot_needs.zig
+@@ -404,7 +404,7 @@ pub fn enumerate(gpa: std.mem.Allocator, n: *Needs, cfg: *const Config, w: *cons
+         try log.print("aot-needs: row mode, {d} programs, {d} variants\n", .{ n.programs, n.keys.count() });
+         try log.flush();
+     }
+-    for (promptPasses(sv)) |pass| if (pass) |p| try prompts(gpa, a, n, cfg, w, p, layers, log);
++    try enumeratePrefill(gpa, a, n, cfg, w, sv, layers, log);
+     // DSpark
+     if (sv.drafts) {
+         var pa = std.heap.ArenaAllocator.init(gpa);
+@@ -438,6 +438,15 @@ pub fn enumerate(gpa: std.mem.Allocator, n: *Needs, cfg: *const Config, w: *cons
+ 
+ pub const promptPasses = @import("aot_passes.zig").promptPasses;
+ 
++/// Prompt passes plus short-row prefill tails (full segments never take e.topk -> _dtopk).
++pub fn enumeratePrefill(gpa: std.mem.Allocator, a: std.mem.Allocator, n: *Needs, cfg: *const Config, w: *const block.Widths, sv: Served, layers: []const u32, log: *std.Io.Writer) !void {
++    const tail: Ctx = .{ .cfg = cfg, .w = w, .o = sv.o, .layers = layers, .rows = 1 };
++    try scan(n, .{ .ctx = &tail, .emit = prefillAt }, 1, sv.o.limit);
++    try log.print("aot-needs: prefill tails, {d} programs, {d} variants\n", .{ n.programs, n.keys.count() });
++    try log.flush();
++    for (promptPasses(sv)) |pass| if (pass) |p| try prompts(gpa, a, n, cfg, w, p, layers, log);
++}
++
+ fn prompts(gpa: std.mem.Allocator, a: std.mem.Allocator, n: *Needs, cfg: *const Config, w: *const block.Widths, sv: Served, layers: []const u32, log: *std.Io.Writer) !void {
+     const P = sv.o.prefill_rows; // the full segment's regimes, then every row count at each regime's first start
+     const full: Ctx = .{ .cfg = cfg, .w = w, .o = sv.o, .layers = layers, .rows = P };
+@@ -520,9 +529,7 @@ fn images(gpa: std.mem.Allocator, n: *Needs, cfg: *const Config, w: *const block
+     o.image_keep = true;
+     if (sv.image_bias) o.image_rows = -1;
+     const P = sv.o.prefill_rows;
+-    for (starts) |s0| {
+-        try @import("aot_sweep.zig").sweepPrefill(n, cfg, w, o, layers, s0, @min(P, sv.o.limit - s0));
+-    }
++    for (starts) |s0| try @import("aot_sweep.zig").sweepPrefill(n, cfg, w, o, layers, s0, @min(P, sv.o.limit - s0));
+     if (sv.replay) {
+         const dec = layers[try ced.decoderStart(cfg)..];
+         var m: i64 = 1;
+diff --git a/zig/src/families/deepseek_v41/aot_needs_test.zig b/zig/src/families/deepseek_v41/aot_needs_test.zig
+index 41a2da6b39..e4bb8f0498 100644
+--- a/zig/src/families/deepseek_v41/aot_needs_test.zig
++++ b/zig/src/families/deepseek_v41/aot_needs_test.zig
+@@ -199,3 +199,103 @@ test "aot-needs: TF_DSV41_PF_4K enumerates the forward's 2,048-row pass too (its
+         return error.TestUnexpectedResult;
+     }
+ }
++
++test "aot-needs: Wave 14 1M served prefill covers all _dtopk RATIO=1/2 MODE=0/2 and high-context tails" {
++    const base_env = [_][2][:0]const u8{
++        .{ "TF_TP_WORLD", "2" },
++        .{ "TF_TP_RANK", "0" },
++        .{ "TF_DSV41_R1", "1" },
++        .{ "TF_DSV41_DRAFTS", "0" },
++        .{ "TF_DSV41_SLOTS", "1" },
++        .{ "TF_DSV41_NEEDS_POOL", "1" },
++        .{ "TF_DSV41_KV_SPLIT", "0" },
++        .{ "TF_DSV41_KV_SPLIT_EARLY", "0" },
++        .{ "TF_DSV41_CONTEXT", "1048576" },
++        .{ "TF_DSV41_INDEX_BUDGET_MIB", "256" },
++        .{ "TF_DSV41_PREFILL", "full" },
++        .{ "TF_DSV41_GM_V2", "1" },
++        .{ "TF_DSV41_MHC_PFDEC", "17" },
++        .{ "TF_DSV41_INDEX_BOUND", "1" },
++        .{ "TF_DSV41_IDX_SPLIT", "0" },
++        .{ "TF_DSV41_STREAM_RB", "4" },
++        .{ "TF_DSV41_PF_OVERLAP", "0" },
++        .{ "TF_DSV41_MHC_PF_FUSED", "1" },
++        .{ "TF_DSV41_MHC_PF_SPLIT", "1" },
++        .{ "TF_DSV41_ATTN_PF_CUDA", "1" },
++        .{ "TF_DSV41_RG_TC", "1" },
++        .{ "TF_DSV41_IMAGES", "0" },
++        .{ "TF_DSV41_BIAS_VL", "0" },
++    };
++    const mode_keys = [_][:0]const u8{ "TF_DSV41_PF_4K", "TF_DSV41_PF_4K_MEMORY_OK", "TF_DSV41_PF_8K", "TF_DSV41_PF_8K_MEMORY_OK", "TF_DSV41_PREFILL_ROWS" };
++    defer {
++        for (base_env) |kv| _ = env.unsetenv(kv[0]);
++        for (mode_keys) |k| _ = env.unsetenv(k);
++    }
++    for (base_env) |kv| _ = env.setenv(kv[0], kv[1], 1);
++
++    const gpa = testing.allocator;
++    const parsed = try std.json.parseFromSlice(struct { kernels: Sigs }, gpa, @embedFile("fixtures/aot-sigs.json"), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
++    defer parsed.deinit();
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w = try mainWidths(a, &cfg);
++    var backbone: [64]u32 = undefined;
++    for (backbone[0..cfg.layers], 0..) |*l, i| l.* = @intCast(i);
++    const layers = backbone[0..cfg.layers];
++
++    const Mode = struct { name: []const u8, pf4k: [:0]const u8, pf8k: [:0]const u8, rows: [:0]const u8 };
++    const modes = [_]Mode{
++        .{ .name = "PF_4K", .pf4k = "1", .pf8k = "0", .rows = "4096" },
++        .{ .name = "PF_8K", .pf4k = "0", .pf8k = "1", .rows = "8064" },
++    };
++    const ends = [_]i64{
++        1,         16,        17,        128,       4096,      8192,
++        126_976,   126_977,   126_992,   150_000,   253_952,   253_954,
++        253_984,   300_000,   500_001,   1_015_808, 1_015_809, 1_015_824,
++        1_015_935, 1_015_936, 1_048_576,
++    };
++    const tail_rows = [_]i64{ 1, 2, 15, 16, 17, 22, 23, 32, 64, 65, 128, 256 };
++
++    for (modes) |m| {
++        _ = env.setenv("TF_DSV41_PF_4K", m.pf4k, 1);
++        _ = env.setenv("TF_DSV41_PF_4K_MEMORY_OK", m.pf4k, 1);
++        _ = env.setenv("TF_DSV41_PF_8K", m.pf8k, 1);
++        _ = env.setenv("TF_DSV41_PF_8K_MEMORY_OK", m.pf8k, 1);
++        _ = env.setenv("TF_DSV41_PREFILL_ROWS", m.rows, 1);
++        const sv = try aot_needs.Served.fromEnv();
++        var n: Needs = .{ .gpa = gpa, .sigs = &parsed.value.kernels };
++        defer n.deinit();
++        var log: std.Io.Writer.Allocating = .init(gpa);
++        defer log.deinit();
++        try aot_needs.enumeratePrefill(gpa, a, &n, &cfg, &w, sv, layers, &log.writer);
++
++        var dtopk_r1_m0: usize = 0;
++        var dtopk_r2_m0: usize = 0;
++        var dtopk_r1_m2: usize = 0;
++        for (n.keys.keys()) |k| {
++            if (!std.mem.startsWith(u8, k, "{\"fn\":\"_dtopk\"")) continue;
++            if (std.mem.indexOf(u8, k, "\"RATIO\":1,\"K\":512,\"MODE\":0") != null) dtopk_r1_m0 += 1;
++            if (std.mem.indexOf(u8, k, "\"RATIO\":2,\"K\":512,\"MODE\":0") != null) dtopk_r2_m0 += 1;
++            if (std.mem.indexOf(u8, k, "\"RATIO\":1,\"K\":2048,\"MODE\":2") != null) dtopk_r1_m2 += 1;
++        }
++        if (dtopk_r1_m0 != 2 or dtopk_r2_m0 != 2 or dtopk_r1_m2 != 4) {
++            std.debug.print("{s}: _dtopk counts (r1_m0={d}, r2_m0={d}, r1_m2={d}) expected (2, 2, 4)\n", .{ m.name, dtopk_r1_m0, dtopk_r2_m0, dtopk_r1_m2 });
++            return error.TestUnexpectedResult;
++        }
++        for (ends) |end| {
++            for (tail_rows) |rows| {
++                if (end < rows) continue;
++                var pa = std.heap.ArenaAllocator.init(gpa);
++                defer pa.deinit();
++                const cs = try block_prefill.emitPrefill(pa.allocator(), &cfg, &w, sv.o, layers, rows, end - rows, true);
++                const miss = try unlisted(pa.allocator(), &n, cs);
++                if (miss != 0) {
++                    std.debug.print("{s}: end={d} rows={d} has {d} unlisted Triton variants\n", .{ m.name, end, rows, miss });
++                    return error.TestUnexpectedResult;
++                }
++            }
++        }
++    }
++}
+-- 
+2.56.0
+
