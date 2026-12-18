@@ -68,9 +68,9 @@ existing `TF_DSV41_PF_DENSE_FP8` on eligible `k == 1` shapes, both KL-gated, + `
 warp-specialized 2-tile ping-pong `dsv41_mhc_pf::site_finish_kernel` cutting dynamic barriers `42 -> 22` at `98,144 B`
 SMEM; `C10` `wo_a -> wo_b` `pfd_rot_quant_e4m3` intentionally skipped after exact DRAM byte-math proof; zero new env
 flags; zero `mailbox.cu` changes — `0126` stays in `0001`–`0145` so pre-Wave-12 bare-metal builds must rebuild
-`tp_mailbox.fatbin`, while Wave 12/12.1/13 hosts can reuse it; verified on `2x DGX Spark` (`sm_121`, summary below),
-while Wave 14 `sm_120` live GPU metrics/timings/KL remain `UNVERIFIED` pending RTX PRO 6000 verification; historical
-notes below describe the earlier `f212eeabd` pin), fetched from
+`tp_mailbox.fatbin`, while Wave 12/12.1/13 hosts can reuse it; verified on `2x DGX Spark` (`sm_121`) and
+`2x NVIDIA RTX PRO 6000 Blackwell Max-Q` (`sm_120`, `TP=2`, `300 W` cap; both summaries below), while `sm_90` remains
+unverified; historical notes below describe the earlier `f212eeabd` pin), fetched from
 [`config/tensorfold.repo`](../config/tensorfold.repo), and applies this recipe's patch series over it:
 [`patches/`](../patches/) `0001` to the number in [`config/tensorfold.patches`](../config/tensorfold.patches), in
 order, with `git am`. The result must be the engine tree in [`config/tensorfold.tree`](../config/tensorfold.tree), or
@@ -90,11 +90,15 @@ and [`config/prod-zig-flash1214.env.example`](../config/prod-zig-flash1214.env.e
 `TF_DSV41_X3LD_GU_SK=0` pinned explicitly. The `2x DGX Spark` profile also sets `TF_DSV41_PF_TBO=0`,
 `TF_TP_ROCE_CPU=auto`, and `TF_DSV41_PF_KEEP_WS=1` (`2,036 MiB`/rank retained at 4K default, `3,002 MiB`/rank at 8K
 in Wave 14 with opt-in FP8/TC [`−114 MiB` vs Wave 13, `−150 MiB` vs Wave 12.1]; safe at `TF_DSV41_POOL_TOKENS=1200000`
-with `~26 GiB` free/rank — disable before raising `POOL_TOKENS` to `4M` without checking headroom). `TF_DSV41_PF_8K`,
-`TF_DSV41_DENSE3_MINB4`, lossy FP8 prefill flags (`TF_DSV41_GM_FP8`, `TF_DSV41_PF_DENSE_FP8`, `TF_DSV41_RG_TC`),
-`TF_DSV41_FP8_ACC16` (default OFF), `TF_DSV41_MHC_PF_FP8_COMM` (default OFF in example profiles to match the Spark
-Release Gates profile; verified opt-in on `2x DGX Spark` `sm_121` at `5,664.4 tok/s` @ `131K` with `65K` assistant KL
-`0.004405`), and `TF_DSV41_PF_KEEP_WS` on `2x RTX PRO 6000 Blackwell` remain opt-in.
+with `~26 GiB` free/rank — disable before raising `POOL_TOKENS` to `4M` without checking headroom). In Wave 14, the
+`2x NVIDIA RTX PRO 6000 Blackwell Max-Q` (`sm_120`, `TP=2`) profile also promotes strictly bit-exact
+`TF_DSV41_MHC_DEFER_AT=0` after ABBA verification across every decode `calib` row count and `32K`/`200K` prefill.
+`TF_DSV41_PF_8K`, `TF_DSV41_DENSE3_MINB4`, lossy FP8 prefill flags (`TF_DSV41_GM_FP8`, `TF_DSV41_PF_DENSE_FP8`,
+`TF_DSV41_RG_TC`), `TF_DSV41_FP8_ACC16` (default OFF), `TF_DSV41_MHC_PF_FP8_COMM` (default OFF in both example profiles;
+verified opt-in on `2x DGX Spark` `sm_121` at `5,664.4 tok/s` @ `131K` with `65K` assistant KL `0.004405` and on
+`2x NVIDIA RTX PRO 6000 Blackwell Max-Q` `sm_120` at `17,481.2` srv @ `32K` / `17,436.8` srv @ `200K` [`17,697.3` srv
+with `DEFER_AT=0`], `64/64` exact `kl_long12k`, `kl_probe` `mean_KL=0.002431`), and `TF_DSV41_PF_KEEP_WS` on
+`2x NVIDIA RTX PRO 6000 Blackwell Max-Q` remain opt-in.
 
 ## Verified Wave 14 Spark Results (`2x DGX Spark`, `sm_121`, `0001`–`0145`)
 
@@ -140,9 +144,74 @@ ConnectX-7 RoCE v2, CUDA 13.3 forward compat, `DeepSeek-V4.1-Flash-1214-EXL3-2.2
     `77.0 tok/s` (`354 ms` TTFT p50, `78.3 ms` update p99); concurrency `c=32` **`153.8 agg tok/s`** (`77.5 s` wall).
   - Vision multimodal (`scripts/vision/vision_encoder.py`): **`ALL_WAVE4A_CHECKS_PASSED`** (`CAT 111` cold `2.004 s`,
     warm prefix-cache HIT `0.337 s` / `5.95×` faster, `DOG 999` isolated `1.152 s`).
-- **Pending / unverified scope:** Wave 14 `sm_120` (`2x RTX PRO 6000 Blackwell`, `nvcc 13.2`) and `sm_90` live
-  build/benchmarks remain **`UNVERIFIED`**; `TF_DSV41_FP8_ACC16=1` and `TF_DSV41_X3LD_EPI=1` remain excluded/off. Pre-Wave-12
-  bare-metal builds must rebuild `tp_mailbox.fatbin` (for patch `0126`); Wave 12/12.1/13 hosts can reuse it.
+- **Unverified / excluded scope:** `sm_90` live build/benchmarks remain **`UNVERIFIED`**; `TF_DSV41_FP8_ACC16=1` and
+  `TF_DSV41_X3LD_EPI=1` remain excluded/off. Pre-Wave-12 bare-metal builds must rebuild `tp_mailbox.fatbin` (for patch
+  `0126`); Wave 12/12.1/13 hosts can reuse it.
+
+## Verified Wave 14 `sm_120` Results (`2x NVIDIA RTX PRO 6000 Blackwell Max-Q`, `TP=2`, `0001`–`0145`)
+
+Unified Wave 14 (`0001`–`0145` over upstream TensorFold `1ce28b9630`, tree `096ad4add119600369d4cfd25358fd254f95849a`)
+was built and verified on `2x NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition` (`sm_120`, `97,887 MiB` VRAM
+each, `300 W` cap, PCIe Gen5 x16 P2P NODE, `DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw`, `D = 5120`, `L = 40`,
+`TF_TP_WORLD=2`, `TF_COMM_BACKEND=mailbox`, `TF_DSV41_CONTEXT=1048576`, `nvcc 13.0`, `cuBLAS 13.6.0.2`, `NCCL 2.28.9`,
+CUDA Driver `610.57.04` / API `13.3`):
+
+- **Build & contracts (`sm_120`):** **`LIBPROOF PASS`**, `aot-needs` = **`495,426` programs / `107` variants** (`0`
+  missing; down from `108` as `0131` replaces Triton `_rms2` with native CUDA `tf_dsv41_attn_rms2`),
+  `kernel-contract-limits` (`sm_120`) = **`1,926 PASS / 0 FAIL / 2 RED`**, **`0 dsv41 stale`**.
+- **Headline prefill speed (`W14-full-8k` & `W14-fp8comm-8k`):**
+  - `W14-full-8k` (`ATTN=1, RB=4, 8K, FP8_COMM=0`): `5K` `12,437.3` srv (`0.437 s` TTFT), `8K` `12,985.5` srv
+    (`0.660 s` TTFT), `32K` **`17,007.1` srv / `16,764.9` wall** (`1.982 s` TTFT, **`+7.7%`** vs Wave 11 `15,792.6`,
+    **`+21.3%`** vs Wave 9.1 `14,018.1`), `200K` **`17,053.3` srv / `16,892.6` wall** (`12.301 s` TTFT, **`+9.6%`** vs
+    Wave 11 `15,556.9`, **`+24.7%`** vs Wave 9.1 `13,674.0`).
+  - `W14-fp8comm-8k` (opt-in `TF_DSV41_MHC_PF_FP8_COMM=1`): `5K` `12,547.8` srv (`0.432 s` TTFT), `8K` `13,460.1` srv
+    (`0.635 s` TTFT), `32K` **`17,481.2` srv / `17,226.5` wall** (`1.932 s` TTFT, **`+2.8%`** vs `W14-full-8k`,
+    **`+10.7%`** vs Wave 11, **`+24.7%`** vs Wave 9.1), `200K` **`17,436.8` srv / `17,264.7` wall** (`12.034 s` TTFT,
+    **`+2.2%`** vs `W14-full-8k`, **`+12.1%`** vs Wave 11, **`+27.5%`** vs Wave 9.1).
+  - ABBA with promoted `TF_DSV41_MHC_DEFER_AT=0` (`B1`/`B2` mean on `W14-fp8comm-8k`): `32K` **`17,505.6` srv**
+    (`+0.47%`), `200K` **`17,697.3` srv / `17,517.4` wall** (`11.86 s` TTFT, peak rep **`17,791.9` srv**).
+- **`0126` fused mailbox FP8 all-gather proof (`sm_120`):** `nsys` kernel trace on `W14-fp8comm-8k` (`8,314`-tok
+  prefill) confirms **`tp_mailbox_gather_fp8_bf16` executed `80` times** (`50.502 ms`, `631.3 µs` avg = `40` layers ×
+  `2` mHC collectives) with **`0` `quant_row_e4m3_kernel`** and **`0` `dequant_row_e4m3_kernel`** launches. In `32K`
+  eager profiling, `glue.mhc_swap` + `glue.mhc_gather_out` dropped from `298.91 ms` (Wave 11) / `296.94 ms`
+  (`W14-full-8k`) to **`209.47 ms`** (**`−87.47 ms` / `−29.5%`** vs `W14-full-8k`; **`−89.44 ms` / `−29.9%`** vs Wave
+  11), raising effective BF16 PCIe bandwidth from `45.77 GB/s` uni (`91.53 GB/s` bi) to **`64.73 GB/s` uni
+  (`129.46 GB/s` bi)** (`32.47 GB/s` uni / `64.93 GB/s` bi wire at `1.994×` compression).
+- **`32K` eager profile (`TF_DSV41_PROFILE`, `GRAPHS=0`, Rank 0) vs Wave 11:**
+  - Total `gpu_ms`: `W11-full-8k` `2,247.44 ms` (`1,987.51 ms` excl. Engram) → `W14-full-8k` `2,170.75 ms`
+    (**`1,835.78 ms`** excl. Engram, **`−151.73 ms` / `−7.6%`** vs W11) → `W14-fp8comm-8k` `2,065.34 ms`
+    (**`1,776.20 ms`** excl. Engram, **`−211.31 ms` / `−10.6%`** vs W11, `−59.58 ms` vs `W14-full-8k` excl. Engram).
+  - Key op deltas (`W11 8K` → `W14-full 8K` → `W14-fp8comm 8K`): `pfdense_v1.gemm_fp8 + gemm_fp8_pre` `443.24` →
+    `420.36` (`−5.2%`) → `425.31 ms`; `tf_dsv41_attn_cuda_v1.pf` `282.86` → `244.41` (`−13.6%`) → `249.77 ms`;
+    `glue.mhc_swap + glue.mhc_gather_out` `298.91` → `296.94` → **`209.47 ms`** (`−29.5%` / `−29.9%`);
+    `tf_dsv41_router_gemv_v2.route` `44.03` → **`19.21 ms`** (`−56.4%`) → `19.76 ms`; `_rms2` → `attn_cuda_v1.rms2`
+    `20.29` → **`2.01 ms`** (`−90.1%`) → `2.07 ms`; `glue.gm_plan` `17.95` → **`1.88 ms`** (`−89.5%`) → `1.95 ms`;
+    `tf_dsv41_attn_cuda_v1.stream_topk` `18.62` → **`14.79 ms`** (`−20.6%`) → `15.15 ms`;
+    `tf_dsv41_x3gm_v1.combine_add_bf16` `40.66` → **`33.43 ms`** (`−17.8%`) → `33.29 ms`;
+    `tf_dsv41_mhc_pf_v1.fused` `105.41` → **`101.31 ms`** (`−3.9%`) → `101.87 ms`;
+    `tf_dsv41_pfdense_v1.rot_quant2` `24.76` → **`20.59 ms`** (`−16.8%`) → `21.09 ms`; `glue.ix_gather` `6.05` →
+    **`2.85 ms`** (`−52.9%`) → `2.77 ms`; `glue.swiglu` → `+ swiglu_rot_quant` `4.25` → **`2.52 ms`** (`−40.7%`) →
+    `2.55 ms`.
+- **Quality & float64 `KL(P||Q)` gates — PASS:**
+  - `kl_probe.py` (`W14-base-4k` vs `W11-base-4k`): `298/299` (`99.7%`) top-1, `299/299` (`100.0%`) top-5,
+    `mean_KL = 0.000688`, `p95_KL = 0.001250`.
+  - `kl_probe.py` (`W14-fp8comm-8k` vs `W14-full-8k`): `238/240` (`99.2%`) top-1, `240/240` (`100.0%`) top-5,
+    `mean_KL = 0.002431`, `p95_KL = 0.014788`; `3/3` `sanity.py` greedy SHAs identical.
+  - `kl_long12k.py` (`12,222` tok, `C8` FP8 MMA `stream_topk_rb4`): **`64/64` (`100.0%`) top-1 exact** on all pairs
+    (`W14-full-8k` vs `W14-base-4k` `mean_KL = 0.000922`; `W14-fp8comm-8k` vs `W14-full-8k` `mean_KL = 0.002319`;
+    `W14-fp8comm-8k` vs `W14-base-4k` `mean_KL = 0.002243`).
+- **Workspace VRAM (`C7a+C7b`):** 8K prefill workspace dropped from `3,989 -> 3,467 MiB` (W11) to **`3,713 -> 3,191 MiB`**
+  (**`−276 MiB`**), runtime allocated **`3,152 -> 3,002 MiB`** (**`−150 MiB`**), `vram_ready = 86,996 MiB` (`−36 MiB`),
+  `fb_max = 90,244 / 90,248 MiB` (**`−152 / −148 MiB`**; ABBA `90,186 MiB`).
+- **Decode `calib` (ms, `min`) & `TF_DSV41_MHC_DEFER_AT=0` ABBA verdict:**
+  - `W14-full-8k`: `v1 7.351 / v2 8.234 / v4 9.386 / v8 12.080 / v12 14.560 / v16 16.565 / draft 1.198` (`dec.code`
+    `350.0`, `dec.mia` `175.1`).
+  - `W14-fp8comm-8k`: `v1 7.338 / v2 8.235 / v4 9.524 / v8 12.211 / v12 14.614 / v16 16.637 / draft 1.197` (`dec.code`
+    `380.5`, `dec.mia` `172.3`).
+  - ABBA `TF_DSV41_MHC_DEFER_AT=0` (`B` mean vs `A` mean on `W14-fp8comm-8k`): strictly bit-exact, wins every row count
+    (**`v1 7.296 [−0.86%] / v2 8.191 [−0.56%] / v4 9.396 [−0.47%] / v8 12.087 [−0.80%] / v12 14.534 [−0.60%] / v16 16.601 [−0.18%] / draft 1.191 [−2.38%]`**),
+    `32K 17,505.6 (+0.47%)`, `200K 17,697.3 (+0.20%)` — promoted to `TF_DSV41_MHC_DEFER_AT=0` in
+    [`config/prod-zig-rtx-pro6000-tp2.env.example`](../config/prod-zig-rtx-pro6000-tp2.env.example).
 
 ## The patch series
 

@@ -13,7 +13,7 @@ zero AGPL-3.0-only code).
 | --- | --- |
 | Model | [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) *(also supports `DeepSeek-V4.1-Flash-1017`)* |
 | Pack | **EXL3 2.25 bpw**: [`jayleaton/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw`](https://huggingface.co/jayleaton/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw) (`77.5 GiB`/rank prepared) |
-| Hardware | **2x NVIDIA DGX Spark** (GB10 `sm_121`, 128 GB unified LPDDR5x each, TP=2 over dual-rail 200 Gb/s CX7 RoCE v2); opt-in `x86_64` `sm_120` profile in [`config/prod-zig-rtx-pro6000-tp2.env.example`](config/prod-zig-rtx-pro6000-tp2.env.example) *(Wave 14 live `sm_120` metrics pending)* |
+| Hardware | **2x NVIDIA DGX Spark** (GB10 `sm_121`, 128 GB unified LPDDR5x each, TP=2 over dual-rail 200 Gb/s CX7 RoCE v2); verified `x86_64` `sm_120` profile (`2x NVIDIA RTX PRO 6000 Blackwell Max-Q`, TP=2, PCIe Gen5 x16 P2P) in [`config/prod-zig-rtx-pro6000-tp2.env.example`](config/prod-zig-rtx-pro6000-tp2.env.example) |
 | Engine | Upstream [TensorFold](https://github.com/ashhart/TensorFold) at [`config/tensorfold.rev`](config/tensorfold.rev) (`1ce28b9630`) + [`patches/`](patches/) `0001`–`0145` (`config/tensorfold.tree` `096ad4add1`) |
 | Serving | 1M context, 8 or 32 slots (`TF_DSV41_SLOTS=32, TF_DSV41_ROWS_CAP=128`), replicated FP8 MLA KV (`TF_DSV41_KV_SPLIT=0`), native CUDA prefill attention & streaming top-k, OpenAI `prediction` copy-drafting, parallel tool calling, structured output, CUDA vision sidecar with image-aware prefix caching |
 
@@ -52,8 +52,40 @@ Opting into `TF_DSV41_MHC_PF_FP8_COMM=1` adds fused FP8 E4M3FN split-mHC RoCE al
 | **Float64 `score-raw` KL & exactness** | **PASS (all gates)** | Bit-exact baseline `13/13` vs prior waves (`4/4` odd/multi-chunk); `21,343`t `long12k` greedy `RB=4` vs `RB=2` exact text match (`69` tokens, `aligned_top20_kl = 0.000161`); `3 × 12,800`t `long12k` `score-raw` KL **`0.000939`** at `pos >= 8192` (`top5 100.00%`); `65,716 / 42,798`t `full` float64 assistant KL **`0.004043`** (`w14-win` vs ref) and **`0.004405`** (`w14-fp8comm` vs `w14-win`, `0.004910` vs ref) — all well below `0.025`. |
 | **Kernel contracts & `nsys`** | **PASS (`2,745/2,745`)** | `tf-cuda-test kernel-contract-limits` (`sm_121`) `PASS=2,745 / FAIL=0` (`0` spills on all changed/new Wave 14 kernels); `143,624`t `nsys` GPU kernel sum `−783.96 ms` (`−2.98%`) vs W13 (`C8 −336.11 ms`, `C7a+C7b −256.72 ms`, `C1-opt −130.70 ms`, `C9 −104.80 ms`). |
 
-> **Hardware scope:** Verified on `2x NVIDIA DGX Spark` (`sm_121`). Wave 14 live `sm_120` (`2x RTX PRO 6000 Blackwell`)
-> metrics remain pending verification. Read [what is not solved](docs/KNOWN-ISSUES.md) before deploying.
+## Verified Wave 14 `sm_120` Results (`2x NVIDIA RTX PRO 6000 Blackwell Max-Q`, `TP=2`, `0001`–`0145`)
+
+Measured on `2x NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition` (`sm_120`, `97,887 MiB` VRAM/GPU, `300 W` cap,
+PCIe Gen5 x16 P2P NODE, `DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw`, `TF_TP_WORLD=2`, `TF_COMM_BACKEND=mailbox`,
+`TF_DSV41_CONTEXT=1048576`, `nvcc 13.0`, `cuBLAS 13.6.0.2`, `NCCL 2.28.9`, CUDA Driver `610.57.04`). Build & contract
+gates passed: **`LIBPROOF PASS`**, `aot-needs` **`495,426` programs / `107` variants** (`0` missing; down from `108` as
+`0131` replaces Triton `_rms2` with native CUDA `tf_dsv41_attn_rms2`), and `kernel-contract-limits` (`sm_120`)
+**`1,926 PASS / 0 FAIL / 2 RED`** (`0 dsv41 stale`).
+
+[`config/prod-zig-rtx-pro6000-tp2.env.example`](config/prod-zig-rtx-pro6000-tp2.env.example) promotes strictly
+bit-exact **`TF_DSV41_MHC_DEFER_AT=0`** (ABBA win across every decode `calib` row count and `32K`/`200K` prefill) while
+keeping `TF_DSV41_MHC_PF_FP8_COMM=0` as the conservative default (opt into `=1` for fused FP8 mailbox all-gather).
+
+| Metric | W9.1 `8K` | W11 `8K` | **W14-full-8k** *(`FP8_COMM=0`)* | **W14-fp8comm-8k** *(opt-in `FP8_COMM=1`)* | **W14-fp8comm-8k + `DEFER_AT=0`** *(ABBA mean)* |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `5K` prefill (srv tok/s / TTFT) | — | — | **`12,437.3`** (`0.437 s`) | **`12,547.8`** (`0.432 s`) | — |
+| `8K` prefill (srv tok/s / TTFT) | — | — | **`12,985.5`** (`0.660 s`) | **`13,460.1`** (`0.635 s`) | — |
+| `32K` prefill (srv / wall tok/s) | `14,018.1` | `15,792.6` | **`17,007.1 / 16,764.9`** (`1.982 s`, `+7.7%` vs W11) | **`17,481.2 / 17,226.5`** (`1.932 s`, `+2.8%` vs full) | **`17,505.6`** (`+0.47%` vs `exchange`) |
+| `200K` prefill (srv / wall tok/s) | `13,674.0` | `15,556.9` | **`17,053.3 / 16,892.6`** (`12.301 s`, `+9.6%` vs W11) | **`17,436.8 / 17,264.7`** (`12.034 s`, `+2.2%` vs full) | **`17,697.3 / 17,517.4`** (`11.86 s`, peak `17,791.9`) |
+| Decode `calib` `v1 / v16 / draft` (ms, `min`) | — | — | `7.351 / 16.565 / 1.198` (`dec.code` `350.0`) | `7.338 / 16.637 / 1.197` (`dec.code` `380.5`) | **`7.296 / 16.601 / 1.191`** (`v1 −0.86%`, `draft −2.38%`) |
+| 8K workspace alloc / `fb_max` (MiB/rank) | — | `3,152` / `90,396` | **`3,002` (`−150`) / `90,244` (`−152`)** | **`3,002` / `90,248` (`−148`)** | **`3,002` / `90,186`** |
+
+- **`0126` fused mailbox FP8 all-gather proof (`nsys` & `32K` profile):** `tp_mailbox_gather_fp8_bf16` ran **`80` times**
+  (`50.502 ms`, `631.3 µs` avg) with **`0`** standalone `quant_row_e4m3_kernel` / `dequant_row_e4m3_kernel` launches.
+  `32K` eager `glue.mhc_swap + glue.mhc_gather_out` fell **`296.94 -> 209.47 ms`** (**`−29.5%`** vs `W14-full-8k`,
+  **`−29.9%`** vs Wave 11), lifting effective BF16 PCIe bandwidth to **`129.46 GB/s` bi-dir** (`64.73 GB/s` uni).
+- **Quality & float64 `KL(P||Q)` gates — PASS:** `kl_probe.py` `W14-base-4k` vs `W11-base-4k` **`298/299`** (`99.7%`)
+  top-1 / **`299/299`** top-5 (`mean_KL = 0.000688`); `W14-fp8comm-8k` vs `W14-full-8k` **`238/240`** (`99.2%`) top-1 /
+  **`240/240`** top-5 (`mean_KL = 0.002431`, `p95_KL = 0.014788`, `3/3` greedy SHAs identical); `12,222`-tok
+  `kl_long12k.py` (`C8`) **`64/64` (`100.0%`) exact** on all pairs (`mean_KL = 0.000922` / `0.002319` / `0.002243`).
+
+> **Hardware scope:** Verified on `2x NVIDIA DGX Spark` (`sm_121`) and `2x NVIDIA RTX PRO 6000 Blackwell Max-Q`
+> (`sm_120`, `TP=2`, `300 W` cap); `sm_90` remains unverified. Read [what is not solved](docs/KNOWN-ISSUES.md) before
+> deploying.
 
 ## Quick start
 
@@ -92,7 +124,7 @@ The earlier `DeepSeek-V4.1-Flash-1017` (`flash17`, EXL3 2.8 bpw) and `q28-v2` pr
 
 | | |
 | --- | --- |
-| [ENGINE](docs/ENGINE.md) | upstream pin `1ce28b9630`, patches `0001`–`0145`, verified Wave 14 Spark summary, build checks |
+| [ENGINE](docs/ENGINE.md) | upstream pin `1ce28b9630`, patches `0001`–`0145`, verified Wave 14 `sm_121` & `sm_120` summaries, build checks |
 | [ZIG-SERVE](docs/ZIG-SERVE.md) / [ZIG-RESULTS](docs/ZIG-RESULTS.md) | Zig build (Spark `sm_121` & RTX `sm_120`), TP=2/TP=X launch, exact settings |
 | [INSTALL](docs/INSTALL.md) | native requirements, weights and Engram shards |
 | [API](docs/API.md) / [IMAGES](docs/IMAGES.md) | endpoints, thinking and effort, image input & vision sidecar |
