@@ -146,6 +146,12 @@ args+=(--ulimit memlock=-1 --cap-add IPC_LOCK
        -e TF_DSV41_ASSETS=/assets -e TF_DSV41_ENGRAM_DIR=/engram
        -e TF_TP_KERNEL_IMAGE=/opt/tensorfold/share/tp_mailbox.fatbin)
 [[ -z "${CPUSET_CPUS:-}" ]] || args+=(--cpuset-cpus "$CPUSET_CPUS")
+if [[ -n "${DOCKER_SECCOMP:-}" ]]; then
+    seccomp_path=$DOCKER_SECCOMP
+    [[ "$seccomp_path" == /* ]] || seccomp_path=$PWD/$seccomp_path
+    [[ -f "$seccomp_path" ]] || { echo "DOCKER_SECCOMP must be an existing seccomp JSON file: $DOCKER_SECCOMP" >&2; exit 2; }
+    args+=(--security-opt "seccomp=$seccomp_path")
+fi
 [[ -z "${TF_CUDA_COMPAT:-}" ]] || args+=(-e "TF_CUDA_COMPAT=$TF_CUDA_COMPAT")
 check_secret_mount() {
     local var=$1 path=$2 dest=$3 example=$4
