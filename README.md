@@ -2,18 +2,19 @@ Follow me on X for more updates: https://x.com/jayleaton
 
 Support me here: https://buymeacoffee.com/jayleaton
 
-# DeepSeek-V4.1-Flash-1214 on TensorFold, 2x NVIDIA DGX Spark
+# DeepSeek-V4.1-Flash-1214 on TensorFold — 2x NVIDIA DGX Spark & 2x NVIDIA RTX PRO 6000 Blackwell
 
-A recipe for serving **DeepSeek-V4.1-Flash-1214** (and 1017 `flash17`) on two NVIDIA DGX Sparks behind an
-OpenAI- and Anthropic-compatible API, built over pinned upstream [TensorFold](https://github.com/ashhart/TensorFold)
-(`1ce28b9630`) plus this recipe's 100% clean-room Apache-2.0 patch stack (**Unified Wave 14.2**, `patches/0001`–`0147`,
-zero AGPL-3.0-only code).
+A recipe for serving **DeepSeek-V4.1-Flash-1214** (and 1017 `flash17`) on **2x NVIDIA DGX Spark** (`sm_121`, 2-node
+RoCE v2) or **2x NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 300 W Max-Q & 600 W Workstation/Server, single-host TP=2)
+behind an OpenAI- and Anthropic-compatible API, built over pinned upstream
+[TensorFold](https://github.com/ashhart/TensorFold) (`1ce28b9630`) plus this recipe's 100% clean-room Apache-2.0 patch
+stack (**Unified Wave 14.2**, `patches/0001`–`0147`, zero AGPL-3.0-only code).
 
 | | |
 | --- | --- |
 | Model | [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) *(also supports `DeepSeek-V4.1-Flash-1017`)* |
 | Pack | **EXL3 2.25 bpw**: [`jayleaton/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw`](https://huggingface.co/jayleaton/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw) (`77.5 GiB`/rank prepared) |
-| Hardware | **2x NVIDIA DGX Spark** (GB10 `sm_121`, 128 GB unified LPDDR5x each, TP=2 over dual-rail 200 Gb/s CX7 RoCE v2); verified `x86_64` `sm_120` profile (`2x NVIDIA RTX PRO 6000 Blackwell Max-Q`, TP=2, PCIe Gen5 x16 P2P) in [`config/prod-zig-rtx-pro6000-tp2.env.example`](config/prod-zig-rtx-pro6000-tp2.env.example) |
+| Hardware | **2x NVIDIA DGX Spark** (GB10 `sm_121`, 128 GB unified LPDDR5x each, TP=2 over dual-rail 200 Gb/s CX7 RoCE v2 — [`config/prod-zig-flash1214.env.example`](config/prod-zig-flash1214.env.example)) and **2x NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GiB VRAM each, 300 W Max-Q & 600 W Workstation/Server, single-host TP=2 PCIe Gen5 x16 P2P — [`config/prod-zig-rtx-pro6000-tp2.env.example`](config/prod-zig-rtx-pro6000-tp2.env.example)) |
 | Engine | Upstream [TensorFold](https://github.com/ashhart/TensorFold) at [`config/tensorfold.rev`](config/tensorfold.rev) (`1ce28b9630`) + [`patches/`](patches/) `0001`–`0147` (`config/tensorfold.tree` `359ce1f32b`) |
 | Serving | 1M context, 8 or 32 slots (`TF_DSV41_SLOTS=32, TF_DSV41_ROWS_CAP=128`), replicated FP8 MLA KV (`TF_DSV41_KV_SPLIT=0`), native CUDA prefill attention & streaming top-k, OpenAI `prediction` copy-drafting, parallel tool calling, structured output, CUDA vision sidecar with image-aware prefix caching |
 
@@ -28,11 +29,14 @@ and **`31,551` Engram gate rounds / `0` failed**.
 
 ### Headline Prefill & Decode (`speed.py`, `SLOTS=8, ROWS_CAP=64`)
 
-The default Wave 14 Spark profile keeps `TF_DSV41_MHC_PF_FP8_COMM=0` (matching the Release Gates profile below).
-Opting into `TF_DSV41_MHC_PF_FP8_COMM=1` adds fused FP8 E4M3FN split-mHC RoCE all-gather for another **`+4.75%`** at
-`131K` (`65K` float64 assistant KL `0.004405` vs `FP8_COMM=0`, `0.004910` vs ref).
+[`config/prod-zig-flash1214.env.example`](config/prod-zig-flash1214.env.example) ships with the **KL-clean Wave 14.2
+8K default** (`TF_DSV41_PF_DENSE_FP8=0`, `TF_DSV41_MHC_PF_FP8_COMM=0`, zero KL-failing flags). Opting into the two
+max-speed tiers reaches the measured **`W14 win`** (`+TF_DSV41_PF_DENSE_FP8=1`, `FP8_COMM=0`, matching the Release
+Gates profile below) and **`W14 fp8comm`** (`+TF_DSV41_PF_DENSE_FP8=1` + `TF_DSV41_MHC_PF_FP8_COMM=1`, fused FP8
+E4M3FN split-mHC RoCE all-gather for another **`+4.75%`** at `131K`; `65K` float64 assistant KL `0.004405` vs
+`FP8_COMM=0`, `0.004910` vs ref).
 
-| Metric | W9.1 `win` | W12.1 `win` | W13 `win` | **W14 `win`** *(default, `FP8_COMM=0`)* | **W14 `fp8comm`** *(opt-in, `FP8_COMM=1`)* |
+| Metric | W9.1 `win` | W12.1 `win` | W13 `win` | **W14 `win`** *(opt-in `+PF_DENSE_FP8=1`, `FP8_COMM=0`)* | **W14 `fp8comm`** *(opt-in `+PF_DENSE_FP8=1, FP8_COMM=1`)* |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `8K` cold prefill (cli / srv tok/s) | `3,348.5` | `4,060.0` | `4,211.0 / 4,291.2` | **`4,239.2 / 4,322.1`** (`1.985 s`) | **`4,378.0 / 4,465.9`** (`1.915 s`) |
 | `32K` cold prefill (cli / srv tok/s) | `4,211.9` | `5,073.7 / 5,116.7` | `5,247.3 / 5,293.5` | **`5,367.8 / 5,416.2`** (`6.205 s`) | **`5,600.9 / 5,653.9`** (`5.934 s`) |
@@ -83,18 +87,22 @@ gates passed: **`LIBPROOF PASS`**, `aot-needs` **`495,426` programs / `107` vari
 `0131` replaces Triton `_rms2` with native CUDA `tf_dsv41_attn_rms2`), and `kernel-contract-limits` (`sm_120`)
 **`1,926 PASS / 0 FAIL / 2 RED`** (`0 dsv41 stale`).
 
-[`config/prod-zig-rtx-pro6000-tp2.env.example`](config/prod-zig-rtx-pro6000-tp2.env.example) promotes strictly
-bit-exact **`TF_DSV41_MHC_DEFER_AT=0`** (ABBA win across every decode `calib` row count and `32K`/`200K` prefill) while
-keeping `TF_DSV41_MHC_PF_FP8_COMM=0` as the conservative default (opt into `=1` for fused FP8 mailbox all-gather).
+[`config/prod-zig-rtx-pro6000-tp2.env.example`](config/prod-zig-rtx-pro6000-tp2.env.example) ships with the
+**KL-clean Wave 14.2 8K default** (`TF_DSV41_PF_DENSE_FP8=0`, `TF_DSV41_MHC_PF_FP8_COMM=0`, and strictly bit-exact
+**`TF_DSV41_MHC_DEFER_AT=0`**, ABBA win across every decode `calib` row count and `32K`/`200K` prefill):
+**`13,983.5` srv tok/s @ `32K`** (`+39.3%` vs 4K baseline) and **`14,202.0` srv tok/s @ `200K`** (`+53.2%` vs 4K
+baseline) with **zero KL-failing flags** (`TF_DSV41_PF_DENSE_FP8=1` is the sole flag exceeding the `0.025` `all_tokens`
+float64 KL gate at `0.0263` with a `0.116` tool-prompt outlier, so it stays opt-in alongside
+`TF_DSV41_MHC_PF_FP8_COMM=1`).
 
-| Metric | W9.1 `8K` | W11 `8K` | **W14-full-8k** *(`FP8_COMM=0`)* | **W14-fp8comm-8k** *(opt-in `FP8_COMM=1`)* | **W14-fp8comm-8k + `DEFER_AT=0`** *(ABBA mean)* |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `5K` prefill (srv tok/s / TTFT) | — | — | **`12,437.3`** (`0.437 s`) | **`12,547.8`** (`0.432 s`) | — |
-| `8K` prefill (srv tok/s / TTFT) | — | — | **`12,985.5`** (`0.660 s`) | **`13,460.1`** (`0.635 s`) | — |
-| `32K` prefill (srv / wall tok/s) | `14,018.1` | `15,792.6` | **`17,007.1 / 16,764.9`** (`1.982 s`, `+7.7%` vs W11) | **`17,481.2 / 17,226.5`** (`1.932 s`, `+2.8%` vs full) | **`17,505.6`** (`+0.47%` vs `exchange`) |
-| `200K` prefill (srv / wall tok/s) | `13,674.0` | `15,556.9` | **`17,053.3 / 16,892.6`** (`12.301 s`, `+9.6%` vs W11) | **`17,436.8 / 17,264.7`** (`12.034 s`, `+2.2%` vs full) | **`17,697.3 / 17,517.4`** (`11.86 s`, peak `17,791.9`) |
-| Decode `calib` `v1 / v16 / draft` (ms, `min`) | — | — | `7.351 / 16.565 / 1.198` (`dec.code` `350.0`) | `7.338 / 16.637 / 1.197` (`dec.code` `380.5`) | **`7.296 / 16.601 / 1.191`** (`v1 −0.86%`, `draft −2.38%`) |
-| 8K workspace alloc / `fb_max` (MiB/rank) | — | `3,152` / `90,396` | **`3,002` (`−150`) / `90,244` (`−152`)** | **`3,002` / `90,248` (`−148`)** | **`3,002` / `90,186`** |
+| Metric | W9.1 `8K` | W11 `8K` | **W14 KL-clean 8K** *(default: `PF_DENSE_FP8=0, FP8_COMM=0`)* | **W14-full-8k** *(opt-in `+PF_DENSE_FP8=1`)* | **W14-fp8comm-8k** *(opt-in `+PF_DENSE_FP8=1, FP8_COMM=1`)* | **W14-fp8comm-8k + `DEFER_AT=0`** *(ABBA mean)* |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `5K` prefill (srv tok/s / TTFT) | — | — | — | **`12,437.3`** (`0.437 s`) | **`12,547.8`** (`0.432 s`) | — |
+| `8K` prefill (srv tok/s / TTFT) | — | — | — | **`12,985.5`** (`0.660 s`) | **`13,460.1`** (`0.635 s`) | — |
+| `32K` prefill (srv / wall tok/s) | `14,018.1` | `15,792.6` | **`13,983.5`** (`+39.3%` vs 4K) | **`17,007.1 / 16,764.9`** (`1.982 s`, `+7.7%` vs W11) | **`17,481.2 / 17,226.5`** (`1.932 s`, `+2.8%` vs full) | **`17,505.6`** (`+0.47%` vs `exchange`) |
+| `200K` prefill (srv / wall tok/s) | `13,674.0` | `15,556.9` | **`14,202.0`** (`+53.2%` vs 4K) | **`17,053.3 / 16,892.6`** (`12.301 s`, `+9.6%` vs W11) | **`17,436.8 / 17,264.7`** (`12.034 s`, `+2.2%` vs full) | **`17,697.3 / 17,517.4`** (`11.86 s`, peak `17,791.9`) |
+| Decode `calib` `v1 / v16 / draft` (ms, `min`) | — | — | — | `7.351 / 16.565 / 1.198` (`dec.code` `350.0`) | `7.338 / 16.637 / 1.197` (`dec.code` `380.5`) | **`7.296 / 16.601 / 1.191`** (`v1 −0.86%`, `draft −2.38%`) |
+| 8K workspace alloc / `fb_max` (MiB/rank) | — | `3,152` / `90,396` | — | **`3,002` (`−150`) / `90,244` (`−152`)** | **`3,002` / `90,248` (`−148`)** | **`3,002` / `90,186`** |
 
 - **`0126` fused mailbox FP8 all-gather proof (`nsys` & `32K` profile):** `tp_mailbox_gather_fp8_bf16` ran **`80` times**
   (`50.502 ms`, `631.3 µs` avg) with **`0`** standalone `quant_row_e4m3_kernel` / `dequant_row_e4m3_kernel` launches.
@@ -106,34 +114,104 @@ keeping `TF_DSV41_MHC_PF_FP8_COMM=0` as the conservative default (opt into `=1` 
   `kl_long12k.py` (`C8`) **`64/64` (`100.0%`) exact** on all pairs (`mean_KL = 0.000922` / `0.002319` / `0.002243`).
 
 > **Hardware scope:** Verified on `2x NVIDIA DGX Spark` (`sm_121`) and `2x NVIDIA RTX PRO 6000 Blackwell Max-Q`
-> (`sm_120`, `TP=2`, `300 W` cap); `sm_90` remains unverified. Read [what is not solved](docs/KNOWN-ISSUES.md) before
-> deploying.
+> (`sm_120`, `TP=2`, `300 W` cap; the same `sm_120` 96 GiB profile targets `600 W` Workstation/Server editions as well).
+> `sm_90` remains unverified. Read [what is not solved](docs/KNOWN-ISSUES.md) before deploying.
 
 ## Quick start
 
-The full guide is [ZIG-SERVE](docs/ZIG-SERVE.md). Build the image and the per-rank assets, then start both nodes:
+Both profiles below enable the **KL-clean Wave 14.2 8K default** out of the box (`8K` `8064`-row prefill,
+`TF_DSV41_ATTN_PF_CUDA=1`, `TF_DSV41_STREAM_RB=4`, `TF_DSV41_RG_TC=1`, `TF_DSV41_GM_FP8=1`, `TF_DSV41_GM_FP8_V2=1`,
+`TF_DSV41_PF_DENSE_FP8=0`, `TF_DSV41_MHC_PF_FP8_COMM=0` — **`13,983.5` srv @ `32K` / `14,202.0` srv @ `200K`** on
+`2x RTX PRO 6000 Max-Q`, `+39.3%` / `+53.2%` vs 4K baseline, **zero KL-failing flags**). Two 1-flag opt-in max-speed
+tiers sit right in Section `# 2`:
+- **`+TF_DSV41_PF_DENSE_FP8=1`** → `17,053.3` srv @ `200K` (`2x RTX PRO 6000`) / `5,407.5` @ `131K` (`2x DGX Spark`)
+- **`+TF_DSV41_PF_DENSE_FP8=1` + `TF_DSV41_MHC_PF_FP8_COMM=1`** → `17,697.3` srv @ `200K` (`2x RTX PRO 6000`) / `5,664.4` @ `131K` (`2x DGX Spark`)
+
+A commented-out strict bit-exact `4K` fallback block sits directly underneath. Only Section `# 1. FILL THESE IN` needs
+editing. Full build, asset-generation, and bare-metal details are in [ZIG-SERVE](docs/ZIG-SERVE.md) and
+[INSTALL](docs/INSTALL.md).
+
+### Option A: `2x NVIDIA DGX Spark` (`sm_121`, 2-node RoCE v2)
 
 ```bash
+# 1. Clone & build the Wave 14.2 image on rank 0 (transfer the identical image to rank 1 via docker save/load)
 git clone https://github.com/jayleaton/deepseek-v41-tensorfold-spark.git
 cd deepseek-v41-tensorfold-spark
-scripts/build-native.sh -t tensorfold-dsv41:local                                         # upstream 1ce28b9630 + patches 0001..0147
-scripts/build-compat-image.sh tensorfold-dsv41:local -t tensorfold-dsv41:local-compat     # + CUDA 13.3 forward compat
-hf download jayleaton/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw --local-dir /srv/models/flash1214  # both nodes
-cp config/prod-zig-flash1214.env.example config/prod-zig.env && $EDITOR config/prod-zig.env    # both nodes
-scripts/run-zig.sh 1 --check-aot   # verify Triton AOT bundle and compare both rank identities before starting
+ZIG_OPT=ReleaseFast scripts/build-native.sh -t tensorfold-dsv41:local
+scripts/build-compat-image.sh tensorfold-dsv41:local -t tensorfold-dsv41:local-compat
+
+# 2. Download the EXL3 2.25 bpw pack (both nodes) & pack 1214 Engram shards on rank 0 (~94.4 GiB/rank)
+hf download jayleaton/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw --local-dir /srv/models/flash1214
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 model.safetensors.index.json --local-dir /srv/src-1214
+python3 scripts/pack_engram.py --src /srv/src-1214 --list | while IFS= read -r shard; do
+    hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 "$shard" --local-dir /srv/src-1214
+done
+python3 scripts/pack_engram.py --src /srv/src-1214 --config /srv/models/flash1214/config.json --out /srv/engram-r0 --world 2 --rank 0
+python3 scripts/pack_engram.py --src /srv/src-1214 --config /srv/models/flash1214/config.json --out /srv/engram-r1 --world 2 --rank 1
+# Copy /srv/engram-r1/engram-l*-r1of2.bin to rank 1's ENGRAM_DIR (docs/INSTALL.md) and populate sm_121 ASSETS_DIR (docs/ZIG-SERVE.md#generate-runtime-assets).
+
+# 3. Configure both nodes (create a shared mode-0600 rank bootstrap key outside checkout/data dirs and copy to rank 1)
+mkdir -p /srv/tf-rank /srv/cache
+head -c 32 /dev/urandom | base64 > /srv/tf-rank/rank-group && chmod 600 /srv/tf-rank/rank-group
+cp config/pfdense-table.json /srv/cache/pfdense-table.json                                   # both nodes
+cp config/prod-zig-flash1214.env.example config/prod-zig.env && $EDITOR config/prod-zig.env  # fill `# 1. FILL THESE IN` on both nodes
+
+# 4. Verify Triton AOT bundle & rank identity on both nodes before starting
+scripts/run-zig.sh 0 --check-aot   # rank 0 (run `scripts/run-zig.sh 1 --check-aot` on rank 1)
+scripts/run-zig.sh 0 --identity    # must match `scripts/run-zig.sh 1 --identity` on rank 1
+
+# 5. Start worker (rank 1) first, then head (rank 0)
+scripts/run-zig.sh 1               # run on rank 1
+scripts/run-zig.sh 0               # run on rank 0 (optional: `sudo nvidia-smi -lgc 300,2100` on both nodes)
+
+# 6. Verify /health and canary math (expected answer: 391)
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"DeepSeek-V4.1-Flash-TF","messages":[{"role":"user","content":"What is 17 * 23?"}],"temperature":0,"max_tokens":32,"reasoning_effort":"none"}'
 ```
 
-- Fill in the node paths, shared `TF_RANK_SECRET_FILE` (mode `0600`), and CX7 link settings in
-  [`config/prod-zig-flash1214.env.example`](config/prod-zig-flash1214.env.example). Its defaults match the verified
-  Wave 14 Spark Release Gates profile (`TF_DSV41_MHC_PF_FP8_COMM=0`; see comments in the profile to opt into 8K FP8/TC
-  prefill, `SLOTS=32`/`ROWS_CAP=128`, vision sidecar, or `TF_DSV41_MHC_PF_FP8_COMM=1`).
-- **Bare-metal upgrades:** Patch `0126` adds `tp_mailbox_gather_fp8_bf16` to `zig/src/fabric/tp/mailbox.cu`. Pre-Wave-12
-  bare-metal builds (or fresh prefixes) must rebuild `tp_mailbox.fatbin` before `zig build dsv41-serve`; Wave 12/12.1/13
-  hosts can reuse their existing `tp_mailbox.fatbin`, and Docker builds recompile it automatically.
-- Pack the **1214 Engram shards** with `scripts/pack_engram.py` ([Engram setup](docs/INSTALL.md#engram-source-setup-68),
-  with `deepseek-ai/DeepSeek-V4.1-Flash-1214` as the source).
-- We suggest a 2100–2200 MHz GPU clock cap (`nvidia-smi -lgc 300,2100`) to help with temperature control.
-- Check the answer to `What is 17 * 23?` is `391` before serving traffic.
+### Option B: `2x NVIDIA RTX PRO 6000 Blackwell` (`sm_120`, single-host TP=2)
+
+Works on both **300 W Max-Q** and **600 W Workstation/Server** editions (96 GiB VRAM each, `x86_64`, PCIe, no
+InfiniBand required).
+
+```bash
+# 1. Clone & build the sm_120 Wave 14.2 image (enables hardware SHA-NI on Zen/Ice Lake+ CPUs)
+git clone https://github.com/jayleaton/deepseek-v41-tensorfold-spark.git
+cd deepseek-v41-tensorfold-spark
+CUDA_SM=120 ZIG_CPU=x86_64_v3+sha+aes ZIG_OPT=ReleaseFast scripts/build-native.sh -t tensorfold-dsv41:sm120
+
+# 2. Download the EXL3 2.25 bpw pack & pack 1214 Engram shards for both ranks (~188.8 GiB total in one shared ENGRAM_DIR)
+hf download jayleaton/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw --local-dir /srv/models/flash1214
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 model.safetensors.index.json --local-dir /srv/src-1214
+python3 scripts/pack_engram.py --src /srv/src-1214 --list | while IFS= read -r shard; do
+    hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 "$shard" --local-dir /srv/src-1214
+done
+python3 scripts/pack_engram.py --src /srv/src-1214 --config /srv/models/flash1214/config.json --out /srv/engram --world 2 --all-ranks
+# Populate sm_120 ASSETS_DIR with `CUDA_SM=120` (docs/ZIG-SERVE.md#generate-runtime-assets); do not reuse sm_121 cubins.
+# Tight disk? Pack one layer at a time with `--layer 1` / `--layer 14 --remove-source` (docs/INSTALL.md).
+
+# 3. Configure & fill `# 1. FILL THESE IN` (leave TF_DSV41_PF_DENSE_TABLE unset on sm_120)
+cp config/prod-zig-rtx-pro6000-tp2.env.example config/prod-zig.env && $EDITOR config/prod-zig.env
+
+# 4. Verify Triton AOT bundle & launch both ranks on the host
+scripts/run-zig-local.sh --check-aot
+scripts/run-zig-local.sh           # or `--detach`; stop cleanly with `scripts/run-zig-local.sh stop`
+
+# 5. Verify /health and canary math (expected answer: 391)
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"DeepSeek-V4.1-Flash-TF","messages":[{"role":"user","content":"What is 17 * 23?"}],"temperature":0,"max_tokens":32,"reasoning_effort":"none"}'
+```
+
+- **Full canary suite:** Run `python3 scripts/canary.py --base http://127.0.0.1:8000 --model DeepSeek-V4.1-Flash-TF`
+  to verify chat, thinking, forced tool calling, JSON schema, and `/tokenize` before serving traffic.
+- **Bare-metal builds & upgrades:** Without Docker, use `scripts/run-zig-native.sh` ([ZIG-SERVE](docs/ZIG-SERVE.md#bare-metal-rootless-without-docker)).
+  Patch `0126` adds `tp_mailbox_gather_fp8_bf16` to `zig/src/fabric/tp/mailbox.cu`; pre-Wave-12 bare-metal builds (or
+  fresh prefixes) must rebuild `tp_mailbox.fatbin` before `zig build dsv41-serve` (Wave 12/12.1/13 hosts can reuse
+  theirs, and Docker builds recompile it automatically).
 
 ## Previous packs (`flash17` / `q28-v2`)
 
