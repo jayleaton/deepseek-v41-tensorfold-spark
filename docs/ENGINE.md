@@ -2,7 +2,7 @@
 
 The recipe builds unmodified upstream [TensorFold](https://github.com/ashhart/TensorFold) at the exact commit in
 [`config/tensorfold.rev`](../config/tensorfold.rev) (`1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`, tree
-`096ad4add119600369d4cfd25358fd254f95849a` after patches `0001`–`0145`, including Wave 4B `0033`–`0035`, patch `0036`
+`784651dab4b4040b07e4738dee64cca87026bf7c` after patches `0001`–`0146`, including Wave 4B `0033`–`0035`, patch `0036`
 forwarding `-Dsm` into `dsv41_images.zig`, Wave 5A `0037`–`0038`, Wave 5D `0039`–`0045`, Wave 6A–6E `0046`–`0067`,
 clean-room Apache-2.0 Wave 7A–7C `0068`–`0075` (routed-MoE `x3gm_fp8` BF16 down/combine, fused `1x128` gateup E4M3
 quant, pipelined decode + opt-in `BM=128` `TF_DSV41_GM_FP8_V2`, opt-in bit-exact fused/row-sharded prefill mHC
@@ -66,8 +66,12 @@ existing `TF_DSV41_PF_DENSE_FP8` on eligible `k == 1` shapes, both KL-gated, + `
 `cp16`/`cp8` `suh` prefetch, `pf_swz512`, `pf_rot128x2`, register `h_reg[16]`/`max.f16x2`, and hoisted `evict_pol` +
 `router_tc.cuh` explicit `__syncthreads()` before aliasing `as` in `if (a.select)` `0144`; Wave 14C `C9` `0-ULP`
 warp-specialized 2-tile ping-pong `dsv41_mhc_pf::site_finish_kernel` cutting dynamic barriers `42 -> 22` at `98,144 B`
-SMEM; `C10` `wo_a -> wo_b` `pfd_rot_quant_e4m3` intentionally skipped after exact DRAM byte-math proof; zero new env
-flags; zero `mailbox.cu` changes — `0126` stays in `0001`–`0145` so pre-Wave-12 bare-metal builds must rebuild
+SMEM; `C10` `wo_a -> wo_b` `pfd_rot_quant_e4m3` intentionally skipped after exact DRAM byte-math proof), and
+clean-room Apache-2.0 Wave 14.1 `0146` (Zig-only VL workspace fix: plans non-FP8 `< 128`-row fallback roles `s.ex.xg`,
+`L.sh.act`, `s.pf.xh` in `planWorkspace` and `planPrograms`, plus `image_rows=0` under `PF_OVERLAP >= 2`, fixing
+`error.Unbound` on mixed multi-page vision PDFs under `TF_DSV41_BIAS_VL=1` + `GM_FP8=1` + `PF_DENSE_FP8=1` with `0 B`
+extra `k4~` workspace under `TF_DSV41_PF_WS_SHARE=1`; zero new env flags; zero `.cu`/`mailbox.cu` changes — `0126` stays
+in `0001`–`0146` so pre-Wave-12 bare-metal builds must rebuild
 `tp_mailbox.fatbin`, while Wave 12/12.1/13 hosts can reuse it; verified on `2x DGX Spark` (`sm_121`) and
 `2x NVIDIA RTX PRO 6000 Blackwell Max-Q` (`sm_120`, `TP=2`, `300 W` cap; both summaries below), while `sm_90` remains
 unverified; historical notes below describe the earlier `f212eeabd` pin), fetched from
@@ -230,10 +234,10 @@ CUDA Driver `610.57.04` / API `13.3`):
 
 ## The patch series
 
-The current Unified Wave 14 stack applies [`patches/`](../patches/) `0001`–`0145` (`145` clean-room Apache-2.0 commits,
+The current Unified Wave 14.1 stack applies [`patches/`](../patches/) `0001`–`0146` (`146` clean-room Apache-2.0 commits,
 zero AGPL-3.0-only code) onto upstream TensorFold [`config/tensorfold.rev`](../config/tensorfold.rev)
 (`1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`), producing the verified tree in
-[`config/tensorfold.tree`](../config/tensorfold.tree) (`096ad4add119600369d4cfd25358fd254f95849a`):
+[`config/tensorfold.tree`](../config/tensorfold.tree) (`784651dab4b4040b07e4738dee64cca87026bf7c`):
 
 - **`0001`–`0032`:** Base `1214` Spark serving stack over `1ce28b9630` — EXL3 L2 eviction hints (`0001`), ported
   `sm_121` `x3gm` v3 defaults / idle RoCE CQ skip / zero-spill `x3ld` / in-place `dense3` (`0002`–`0003`), L2-cached
@@ -270,6 +274,10 @@ zero AGPL-3.0-only code) onto upstream TensorFold [`config/tensorfold.rev`](../c
   `TF_DSV41_PF_DENSE_FP8`, stride/shape validation (`0141`), FP8 `m16n8k32` MMA in `tf_dsv41_stream_topk_rb4` (`0142`,
   `C8`), `attn_pf` `pf_store_rot_quant` epilogue optimization (`0143`, `C1-opt`), `router_tc` `__syncthreads()` (`0144`),
   and 2-tile ping-pong `site_finish_kernel` (`0145`, `C9`).
+- **`0146` (Wave 14.1):** Plan non-FP8 `< 128`-row fallback roles (`s.ex.xg`, `L.sh.act`, `s.pf.xh`) in
+  `forward_prefill_k4.planWorkspace` and `forward_prefill.planPrograms` (plus `image_rows=0` under `PF_OVERLAP >= 2`),
+  fixing `error.Unbound` on mixed multi-page vision PDFs under `BIAS_VL=1` + `GM_FP8=1` + `PF_DENSE_FP8=1` (`0 B` extra
+  `k4~` workspace under `TF_DSV41_PF_WS_SHARE=1`, Zig-only).
 
 To get the patched engine source, for example to regenerate the settings list or build by hand:
 
