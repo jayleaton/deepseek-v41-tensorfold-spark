@@ -1,0 +1,269 @@
+From 5b19182ec9f9737223637aabce989bb8b43aabf2 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 03:08:43 +0700
+Subject: [PATCH 139/145] dsv41: store shared-expert output L.sh.y as bf16
+ under PF_DENSE_FP8
+
+Templatize dsv41_x3gm::fp8::combine_bf16_body on SY_BF16 in x3gm_fp8_decode.cuh (using ld_cs_u4 + __bfloat1622float2 and identical __fadd_rn + __floats2bfloat162_rn epilogue) and export tf_dsv41_x3gm_combine_add_bf16_sy from x3gm3.cu, leaving the FP32 sy entry and x3gm_fp8.cuh unchanged.
+
+In block_prefill_moe.zig, allocate L.sh.y as .bf16 on the non-overlap path only when TF_DSV41_PF_DENSE_FP8 handles sh.w2 (using pfdense_fp8's existing OUT_BF16 path) and finishMoeOutput feeds tf_dsv41_x3gm_v1.combine_add_bf16 (routed == null and y.t.dt == .bf16). Keeps L.sh.y FP32 on non-FP8, k2 not in {10, 12}, plain, short-row (n < 128), moe_sum, and PF_OVERLAP (k > 1) paths. Dispatch on sy.dtype in kernels_replay_experts.zig and register geometry/contract in catalog_geometry.zig and dsv41_pending_1.zig.
+
+Halves L.sh.y VRAM at 8064x5120 (-82,575,360 B / -78.75 MiB) and cuts 58.83 GB of 131K DRAM traffic (29.41 GB sh.w2 write + 29.41 GB combine_add read). Standalone KL-gated patch with no dependency on C7b and 0 new env flags.
+---
+ zig/kernels/cuda/exl3_block/x3gm3.cu          |  6 +++
+ .../cuda/exl3_block/x3gm_fp8_decode.cuh       | 27 +++++++---
+ zig/src/core/contract/dsv41_pending_1.zig     |  1 +
+ .../deepseek_v41/block_prefill_moe.zig        | 14 ++++-
+ .../deepseek_v41/catalog_geometry.zig         |  1 +
+ zig/src/families/deepseek_v41/gm2pf.zig       | 52 +++++++++++++++++++
+ .../families/deepseek_v41/kernels_gm_fp8.zig  |  8 ++-
+ .../deepseek_v41/kernels_replay_experts.zig   |  4 +-
+ 8 files changed, 99 insertions(+), 14 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/x3gm3.cu b/zig/kernels/cuda/exl3_block/x3gm3.cu
+index 220759fb8c..d7db8ad27b 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm3.cu
++++ b/zig/kernels/cuda/exl3_block/x3gm3.cu
+@@ -367,3 +367,9 @@ template __global__ void dsv41_x3gm::gm2_kernel<2, 2, GM_GU2>(const dsv41_x3gm::
+ 
+ // TF_DSV41_GM_FP8: opt-in e4m3 tensor-core routed-MoE prefill across all GM2_WIDTHS (incl. half-bit)
+ #include "x3gm_fp8.cuh"
++
++extern "C" __global__ void __launch_bounds__(dsv41_x3gm::fp8::COMBINE_THREADS) tf_dsv41_x3gm_combine_add_bf16_sy(
++    const __nv_bfloat16* __restrict__ y, const float* __restrict__ wts, const __nv_bfloat16* __restrict__ sy,
++    __nv_bfloat16* __restrict__ out, int D, int slots) {
++    dsv41_x3gm::fp8::combine_bf16_body<true, __nv_bfloat16, true>(y, wts, sy, out, D, slots);
++}
+diff --git a/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh b/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
+index 5ae3709e8b..c21adaba2c 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
++++ b/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
+@@ -329,9 +329,9 @@ __device__ __forceinline__ void rot_quant_body(const __nv_bfloat16* __restrict__
+     }
+ }
+ 
+-template <bool ADD, typename OutT>
++template <bool ADD, typename OutT, bool SY_BF16 = false>
+ __device__ __forceinline__ void combine_bf16_body(const __nv_bfloat16* __restrict__ y, const float* __restrict__ wts,
+-                                                  const float* __restrict__ sy, OutT* __restrict__ out, int D,
++                                                  const void* __restrict__ sy, OutT* __restrict__ out, int D,
+                                                   int slots) {
+     const int r = blockIdx.x;
+     const int d = (blockIdx.y * blockDim.x + threadIdx.x) * 8;
+@@ -349,13 +349,24 @@ __device__ __forceinline__ void combine_bf16_body(const __nv_bfloat16* __restric
+         }
+     }
+     if constexpr (ADD) {
+-        const float4 s0 = *reinterpret_cast<const float4*>(sy + (size_t)r * D + d);
+-        const float4 s1 = *reinterpret_cast<const float4*>(sy + (size_t)r * D + d + 4);
+         __nv_bfloat162 b[4];
+-        b[0] = __floats2bfloat162_rn(__fadd_rn(a[0], s0.x), __fadd_rn(a[1], s0.y));
+-        b[1] = __floats2bfloat162_rn(__fadd_rn(a[2], s0.z), __fadd_rn(a[3], s0.w));
+-        b[2] = __floats2bfloat162_rn(__fadd_rn(a[4], s1.x), __fadd_rn(a[5], s1.y));
+-        b[3] = __floats2bfloat162_rn(__fadd_rn(a[6], s1.z), __fadd_rn(a[7], s1.w));
++        if constexpr (SY_BF16) {
++            const uint4 sv = ld_cs_u4(reinterpret_cast<const uint4*>(static_cast<const __nv_bfloat16*>(sy) + (size_t)r * D + d));
++            const uint32_t sw[4] = {sv.x, sv.y, sv.z, sv.w};
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float2 sf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sw[j]));
++                b[j] = __floats2bfloat162_rn(__fadd_rn(a[2 * j], sf.x), __fadd_rn(a[2 * j + 1], sf.y));
++            }
++        } else {
++            const float* syf = static_cast<const float*>(sy) + (size_t)r * D + d;
++            const float4 s0 = *reinterpret_cast<const float4*>(syf);
++            const float4 s1 = *reinterpret_cast<const float4*>(syf + 4);
++            b[0] = __floats2bfloat162_rn(__fadd_rn(a[0], s0.x), __fadd_rn(a[1], s0.y));
++            b[1] = __floats2bfloat162_rn(__fadd_rn(a[2], s0.z), __fadd_rn(a[3], s0.w));
++            b[2] = __floats2bfloat162_rn(__fadd_rn(a[4], s1.x), __fadd_rn(a[5], s1.y));
++            b[3] = __floats2bfloat162_rn(__fadd_rn(a[6], s1.z), __fadd_rn(a[7], s1.w));
++        }
+         *reinterpret_cast<uint4*>(out + (size_t)r * D + d) = *reinterpret_cast<const uint4*>(b);
+     } else {
+         *reinterpret_cast<float4*>(out + (size_t)r * D + d) = make_float4(a[0], a[1], a[2], a[3]);
+diff --git a/zig/src/core/contract/dsv41_pending_1.zig b/zig/src/core/contract/dsv41_pending_1.zig
+index 186a29bbcc..09a312ab1a 100644
+--- a/zig/src/core/contract/dsv41_pending_1.zig
++++ b/zig/src/core/contract/dsv41_pending_1.zig
+@@ -219,6 +219,7 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi2ELi6ELi8ELi1EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi2ELi6ELi8ELi1EEEvNS_4ArgsE", .threads = 256, .dynamic = 39936, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 544, .bound = 256 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
+     .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_rot_quant_e4m3_bf16", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_rot_quant_e4m3_bf16", .threads = 256, .dynamic = 65536, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_combine_add_bf16", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_combine_add_bf16", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_combine_add_bf16_sy", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_combine_add_bf16_sy", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_combine_bf16", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_combine_bf16", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_fp8_gu", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_fp8_gu", .threads = 512, .dynamic = 73728, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_fp8_dn", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_fp8_dn", .threads = 256, .dynamic = 36864, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index c6be7a9258..273e356427 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -3,7 +3,8 @@
+ const std = @import("std");
+ const calls = @import("block_calls.zig");
+ const gm2pf = @import("gm2pf.zig");
+-const gm_fp8 = @import("dsv41_kernels").gm_fp8;
++const dk = @import("dsv41_kernels");
++const gm_fp8 = dk.gm_fp8;
+ const prefill = @import("block_prefill.zig");
+ const E = prefill.E;
+ const Arg = calls.Arg;
+@@ -240,13 +241,22 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+         const sh = try e.fmt("{s}.shared.0", .{pre});
+         const g = try e.buf("L.sh.g", .{}, .f32, &.{ n, I });
+         const u = try e.buf("L.sh.u", .{}, .f32, &.{ n, I });
+-        const sy = try e.buf("L.sh.y", .{}, .f32, &.{ n, D });
++        const sy = try e.buf("L.sh.y", .{}, try sharedOutDt(e, routed, y, sh, n, I, D), &.{ n, D });
+         try s.projPair(.stored, x, D, try e.fmt("{s}.w1", .{sh}), I, g, try e.fmt("{s}.w3", .{sh}), I, u);
+         try s.swigluProj(try e.fmt("{s}.w2", .{sh}), .stored, g, u, lim, I, D, sy);
+         try finishMoeOutput(e, routed, y, w6, sy, part, n, D, topk);
+     } else try e.glue("moe_sum", &.{ routed.?, part });
+ }
+ 
++/// Stores `L.sh.y` as BF16 when `TF_DSV41_PF_DENSE_FP8` writes `sh.w2` and `combine_add_bf16` consumes it.
++fn sharedOutDt(e: *E, routed: ?Arg, y: Arg, sh: []const u8, n: i64, I: i64, D: i64) !calls.Dt {
++    if (routed != null or y.t.dt != .bf16 or !e.o.pf_dense_fp8 or e.o.format == .release_fp8 or e.o.pfd == null) return .f32;
++    const w2 = try e.fmt("{s}.w2", .{sh});
++    if (e.w.plain(w2)) return .f32;
++    const k2: u32 = try e.w.k2(w2);
++    return if (@import("knob_types.zig").PfDense.eligible(I, D, k2, false) and dk.ops.pfd.fp8Fits(n, I, D, k2)) .bf16 else .f32;
++}
++
+ /// Pre-combine routed experts when shared experts are disabled or `D % 4 != 0`.
+ pub fn prepareRouted(e: *E, y: Arg, w6: Arg, n: i64, D: i64, topk: i64) !?Arg {
+     if (e.cfg.shared_experts > 0 and @rem(D, 4) == 0) return null;
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index a82114e99f..8ece2ae054 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -155,6 +155,7 @@ pub fn gmFp8(f: dk.gm_fp8.Set) void {
+     const g = dk.gm_fp8;
+     note(f.rot_quant, g.rot_threads, g.rotSmem(g.rot_max_k), 1);
+     note(f.combine_add_bf16, g.combine_threads, 0, 1);
++    note(f.combine_add_bf16_sy, g.combine_threads, 0, 1);
+     note(f.combine_bf16, g.combine_threads, 0, 1);
+     note(f.gu.f, g.gu_threads, g.gu_smem, 1);
+     note(f.dn.f, g.dn_threads, g.dn_smem, 1);
+diff --git a/zig/src/families/deepseek_v41/gm2pf.zig b/zig/src/families/deepseek_v41/gm2pf.zig
+index 9cd04accbf..5ce4e9c7fc 100644
+--- a/zig/src/families/deepseek_v41/gm2pf.zig
++++ b/zig/src/families/deepseek_v41/gm2pf.zig
+@@ -269,3 +269,55 @@ test "TF_DSV41_GM_FP8_V2: bm=128 plans, shrunk s.ex.z, absent s.ex.xg, BF16 comb
+     for (cs0) |call| cb += @intFromBool(std.mem.eql(u8, call.name, "tf_dsv41_x3gm_v1.combine_bf16"));
+     try t.expectEqual(layers.len, cb);
+ }
++
++test "C7a: L.sh.y is BF16 only when FP8 dense sh.w2 feeds combine_add_bf16 on non-overlap path" {
++    const t = std.testing;
++    const buffers = @import("buffers.zig");
++    const listing = @import("widths_listing.zig");
++    const pf = @import("block_prefill.zig");
++    const PfDense = @import("knob_types.zig").PfDense;
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w: block.Widths = .{};
++    try listing.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try listing.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    const layers = [_]u32{ 2, 3 };
++    for (layers) |layer| try w.gm.put(a, layer, .{ (1 << 3) | (1 << 5), (1 << 4) | (1 << 10) });
++    const c: @import("config.zig").Config = .{};
++    const D: i64 = c.hidden;
++    const pfd_cfg: PfDense = .{};
++    const cases = [_]struct { o: block.Options, n: i64, want_bf16: bool, ca_bf16: bool }{
++        .{ .o = .{ .gm_v2 = .one, .gm_fp8 = true, .pf_dense_fp8 = true, .pfd = &pfd_cfg }, .n = 256, .want_bf16 = true, .ca_bf16 = true },
++        .{ .o = .{ .gm_v2 = .one, .gm_fp8 = true, .pf_dense_fp8 = false, .pfd = &pfd_cfg }, .n = 256, .want_bf16 = false, .ca_bf16 = true },
++        .{ .o = .{ .gm_v2 = .one, .gm_fp8 = false, .pf_dense_fp8 = true, .pfd = &pfd_cfg }, .n = 256, .want_bf16 = false, .ca_bf16 = false },
++        .{ .o = .{ .gm_v2 = .one, .gm_fp8 = true, .pf_dense_fp8 = true, .pfd = null }, .n = 256, .want_bf16 = false, .ca_bf16 = true },
++        .{ .o = .{ .gm_v2 = .one, .gm_fp8 = true, .pf_dense_fp8 = true, .pfd = &pfd_cfg }, .n = 64, .want_bf16 = false, .ca_bf16 = false },
++        .{ .o = .{ .gm_v2 = .one, .gm_fp8 = true, .pf_dense_fp8 = true, .pfd = &pfd_cfg, .branches = true, .pf_overlap = 2, .world = 2 }, .n = 1024, .want_bf16 = false, .ca_bf16 = true },
++    };
++    for (cases) |tc| {
++        const cs = try pf.emitPrefill(a, &c, &w, tc.o, &layers, tc.n, 0, true);
++        const want_dt: calls.Dt = if (tc.want_bf16) .bf16 else .f32;
++        const want_op = if (tc.ca_bf16) "tf_dsv41_x3gm_v1.combine_add_bf16" else "tensorfold_exl3_experts_v1.combine_add";
++        var seen: usize = 0;
++        for (cs) |call| if (std.mem.eql(u8, call.name, want_op)) {
++            try t.expectEqualStrings("L.sh.y", call.args[2].arg.t.role.buf);
++            try t.expectEqual(want_dt, call.args[2].arg.t.dt);
++            seen += 1;
++        };
++        try t.expect(seen > 0);
++        var plan: buffers.Plan = .{ .a = a };
++        try plan.add(cs);
++        try t.expectEqual(@as(u64, @intCast(tc.n * D * @as(i64, if (tc.want_bf16) 2 else 4))), plan.sizes.get("L.sh.y").?);
++    }
++    for ([_]u32{ 8, 16 }) |k2_bad| {
++        try w.dense.put(a, "L2.moe.shared.0.w2", k2_bad);
++        const cs_fb = try pf.emitPrefill(a, &c, &w, .{ .gm_v2 = .one, .gm_fp8 = true, .pf_dense_fp8 = true, .pfd = &pfd_cfg }, &.{2}, 256, 0, true);
++        var seen: usize = 0;
++        for (cs_fb) |call| if (std.mem.eql(u8, call.name, "tf_dsv41_x3gm_v1.combine_add_bf16")) {
++            try t.expectEqual(calls.Dt.f32, call.args[2].arg.t.dt);
++            seen += 1;
++        };
++        try t.expectEqual(@as(usize, 1), seen);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_gm_fp8.zig b/zig/src/families/deepseek_v41/kernels_gm_fp8.zig
+index a86fc394c1..689457eb49 100644
+--- a/zig/src/families/deepseek_v41/kernels_gm_fp8.zig
++++ b/zig/src/families/deepseek_v41/kernels_gm_fp8.zig
+@@ -34,6 +34,7 @@ pub const dn_v2_smem: u32 = 69632;
+ 
+ pub const rot_symbol: [:0]const u8 = "tf_dsv41_x3gm_rot_quant_e4m3_bf16";
+ pub const combine_add_symbol: [:0]const u8 = "tf_dsv41_x3gm_combine_add_bf16";
++pub const combine_add_sy_symbol: [:0]const u8 = "tf_dsv41_x3gm_combine_add_bf16_sy";
+ pub const combine_symbol: [:0]const u8 = "tf_dsv41_x3gm_combine_bf16";
+ pub const gu_symbol: [:0]const u8 = "tf_dsv41_x3gm_fp8_gu";
+ pub const dn_symbol: [:0]const u8 = "tf_dsv41_x3gm_fp8_dn";
+@@ -115,6 +116,7 @@ fn resolveGm(x3gm3: cuda.Module, sym: [:0]const u8, threads: u32, smem: u32, opt
+ pub const Set = struct {
+     rot_quant: cuda.Function,
+     combine_add_bf16: cuda.Function,
++    combine_add_bf16_sy: cuda.Function,
+     combine_bf16: cuda.Function,
+     gu: exl3.Gm,
+     dn: exl3.Gm,
+@@ -130,6 +132,7 @@ pub const Set = struct {
+         return .{
+             .rot_quant = rq,
+             .combine_add_bf16 = try x3gm3.function(combine_add_symbol),
++            .combine_add_bf16_sy = try x3gm3.function(combine_add_sy_symbol),
+             .combine_bf16 = try x3gm3.function(combine_symbol),
+             .gu = try resolveGm(x3gm3, gu_symbol, gu_threads, gu_smem, optin),
+             .dn = try resolveGm(x3gm3, dn_symbol, dn_threads, dn_smem, optin),
+@@ -163,7 +166,7 @@ pub fn rotQuant(o: exl3.Ops, set: Set, x: u64, x_stride: usize, pick: u64, suh0:
+     try exl3.go(set.rot_quant, o.s, .{ P, 1, 1 }, rot_threads, rotSmem(K), false, &a);
+ }
+ 
+-pub fn combineAddBf16(o: exl3.Ops, set: Set, y: u64, wts: u64, sy: u64, out: u64, rows: usize, D: usize, slots: usize) !void {
++pub fn combineAddBf16(o: exl3.Ops, set: Set, y: u64, wts: u64, sy: u64, out: u64, rows: usize, D: usize, slots: usize, sy_bf16: bool) !void {
+     if (rows == 0 or slots == 0 or D == 0 or D % 8 != 0) return error.Shape;
+     if (y == 0 or wts == 0 or sy == 0 or out == 0) return error.Shape;
+     if (y % 16 != 0 or wts % 4 != 0 or sy % 16 != 0 or out % 16 != 0) return error.Shape;
+@@ -171,7 +174,8 @@ pub fn combineAddBf16(o: exl3.Ops, set: Set, y: u64, wts: u64, sy: u64, out: u64
+     for ([_]u64{ y, wts, sy, out }) |v| a.add(v);
+     a.add(exl3.int(D));
+     a.add(exl3.int(slots));
+-    try exl3.go(set.combine_add_bf16, o.s, .{ rows, (D / 8 + combine_threads - 1) / combine_threads, 1 }, combine_threads, 0, false, &a);
++    const fun = if (sy_bf16) set.combine_add_bf16_sy else set.combine_add_bf16;
++    try exl3.go(fun, o.s, .{ rows, (D / 8 + combine_threads - 1) / combine_threads, 1 }, combine_threads, 0, false, &a);
+ }
+ 
+ pub fn combineBf16(o: exl3.Ops, set: Set, y: u64, wts: u64, out: u64, rows: usize, D: usize, slots: usize) !void {
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_experts.zig b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+index 3dcbd2a5fc..87dc064461 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_experts.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+@@ -435,10 +435,10 @@ pub fn x3gmExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []const
+         const rows = try c.usz(4);
+         const D = try c.usz(5);
+         const slots = try c.usz(6);
+-        if (y.dtype != .bf16 or wts.dtype != .f32 or sy.dtype != .f32 or out.dtype != .bf16) return error.WrongArgument;
++        if (y.dtype != .bf16 or wts.dtype != .f32 or (sy.dtype != .f32 and sy.dtype != .bf16) or out.dtype != .bf16) return error.WrongArgument;
+         if (numel(y) < @as(i64, @intCast(rows * slots * D)) or numel(wts) < @as(i64, @intCast(rows * slots))) return error.WrongArgument;
+         if (numel(sy) < @as(i64, @intCast(rows * D)) or numel(out) < @as(i64, @intCast(rows * D))) return error.WrongArgument;
+-        try gm_fp8.combineAddBf16(o, set, y.ptr, wts.ptr, sy.ptr, out.ptr, rows, D, slots);
++        try gm_fp8.combineAddBf16(o, set, y.ptr, wts.ptr, sy.ptr, out.ptr, rows, D, slots, sy.dtype == .bf16);
+         return true;
+     }
+     if (is(func, "combine_bf16")) {

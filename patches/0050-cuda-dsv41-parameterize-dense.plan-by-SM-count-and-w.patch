@@ -1,0 +1,343 @@
+From 0adeec342c90c6402efeece59c8d5d48d8e08b5a Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:37:30 +0700
+Subject: [PATCH 50/67] cuda(dsv41): parameterize dense.plan by SM count and
+ wire GPU SMs
+
+Add dense.planFor(k, n, sm_count) while keeping dense.plan(k, n) and all sm_count <= 48 plans identical to the 192-block (4 * 48) baseline.
+
+For sm_count > 48, scale target blocks to max(192, sm_count * 4) and allow split-K when nb < blocks while respecting min_tiles = 8 and preserving even per-warp k-tiles whenever the 48-SM plan had them (so dense3's 2-step load groups stay valid, e.g. 15360x5120 main_proj stays at SK=8, per_warp=30 instead of odd 15).
+
+Set block.Options.sms default to 48 to preserve baseline host-only plans, and pass kernels.sms from Forward.init in cuda_model.zig, gate_decode_tp.zig, and gate_forward.zig. Allocate L.<w>.z split-K scratch in Emitter.upstream when SK > 1 (non-r1 path), and cover sm_count <= 48 parity plus 188-SM TP=2/TP=4 scratch sizing in sm_plan_test.zig.
+---
+ zig/src/cuda/exl3_block_dense.zig             |  19 ++-
+ zig/src/families/deepseek_v41/block.zig       |  23 ++-
+ zig/src/families/deepseek_v41/block_fused.zig |   2 +-
+ .../deepseek_v41/block_prefill_moe.zig        |   2 +-
+ zig/src/families/deepseek_v41/cuda_model.zig  |   2 +-
+ zig/src/families/deepseek_v41/cuda_test.zig   |   1 +
+ .../families/deepseek_v41/gate_decode_tp.zig  |   2 +-
+ .../families/deepseek_v41/gate_forward.zig    |   2 +-
+ .../families/deepseek_v41/sm_plan_test.zig    | 139 ++++++++++++++++++
+ 9 files changed, 176 insertions(+), 16 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/sm_plan_test.zig
+
+diff --git a/zig/src/cuda/exl3_block_dense.zig b/zig/src/cuda/exl3_block_dense.zig
+index 36452366b3..cd5cd3dffd 100644
+--- a/zig/src/cuda/exl3_block_dense.zig
++++ b/zig/src/cuda/exl3_block_dense.zig
+@@ -18,16 +18,27 @@ pub fn dtypeSize(t: DType) usize {
+ 
+ /// linear.plan: (K splits, warps a program) for a K x N layer, the shape's alone (every row count one reduction).
+ pub fn plan(k: usize, n: usize) [2]usize {
+-    const blocks = 192;
++    return planFor(k, n, 48);
++}
++
++/// linear.plan scaled to `sm_count` (`sm_count <= 48` matches the 48-SM / 192-block baseline verbatim).
++pub fn planFor(k: usize, n: usize, sm_count: usize) [2]usize {
++    const blocks: usize = if (sm_count <= 48) 192 else @max(@as(usize, 192), sm_count *| 4);
++    const wide_nb: usize = if (sm_count <= 48) 64 else blocks;
+     const min_tiles = 8;
+     const kt = k / 16;
+     const nb = n / 128;
+     var sk: usize = 1;
+-    var wk: usize = if (nb >= 64) 8 else 4;
+-    if (nb < 64) {
++    var wk: usize = if (nb >= wide_nb) 8 else 4;
++    if (nb < wide_nb) {
+         while (nb * sk < blocks and sk < 64) sk *= 2;
+     }
+-    while ((wk > 4 or sk > 1) and (kt % (sk * wk) != 0 or kt / (sk * wk) < min_tiles)) {
++    // Keep per-warp k-tiles even whenever the 48-SM plan did so dense3's 2-step load groups stay valid.
++    const keep_even = if (sm_count <= 48) false else blk: {
++        const b = plan(k, n);
++        break :blk kt % (b[0] * b[1]) == 0 and (kt / (b[0] * b[1])) % 2 == 0;
++    };
++    while ((wk > 4 or sk > 1) and (kt % (sk * wk) != 0 or kt / (sk * wk) < min_tiles or (keep_even and (kt / (sk * wk)) % 2 != 0))) {
+         if (wk > 4) {
+             wk = 4;
+         } else if (sk > 1) {
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 806114050b..813ce1f12b 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -72,7 +72,7 @@ pub const Options = struct {
+     l2pf_chunk: i64 = 32768,
+     l2pf_pace_gbps: f64 = 150,
+     l2pf_pace_ctas: i64 = 2,
+-    sms: i64 = 188,
++    sms: i64 = 48,
+     /// TF_DSV41_EXPERT_TOPP (lossy). null: no pruning; the router's tail rounds kit weights and groups experts itself
+     expert_topp: ?f64 = null,
+     /// after each block, its streams with the last post applied out of place, to glue step "trace" (never served)
+@@ -359,11 +359,19 @@ pub const Emitter = struct {
+     pub const Rot = block_fused.Rot;
+     pub const fusedRot = block_fused.fusedRot;
+ 
++    pub fn sms(e: *const Emitter) usize {
++        return @intCast(@max(e.o.sms, 1));
++    }
++
+     /// Whether a projection shape and trellis width satisfy dense3 (lanes) divisibility rules.
+     pub fn dense3Eligible(k: i64, n: i64, k2: i64) bool {
++        return dense3EligibleFor(k, n, k2, 48);
++    }
++
++    pub fn dense3EligibleFor(k: i64, n: i64, k2: i64, sm_count: usize) bool {
+         if (k <= 0 or n <= 128 or @mod(k, 128) != 0 or @mod(n, 128) != 0) return false;
+         if (std.mem.indexOfScalar(u32, &dense.dense3_k2s, @intCast(k2)) == null) return false;
+-        const pl0 = dense.plan(@intCast(k), @intCast(n));
++        const pl0 = dense.planFor(@intCast(k), @intCast(n), sm_count);
+         const denom: i64 = @intCast(pl0[0] * pl0[1] * dense.groupSteps(@intCast(k2)));
+         return @mod(@divExact(k, 16), denom) == 0;
+     }
+@@ -372,20 +380,21 @@ pub const Emitter = struct {
+     pub fn upstream(e: *Emitter, w: []const u8, x: Arg, k: i64, n: i64, y: Arg) !void {
+         if (e.o.format == .release_fp8) return @import("release_dense.zig").upstream(e, w, x, k, n, y);
+         const k2: i64 = try e.w.k2(w);
+-        if (e.o.r1 and e.n <= dense.rows_max and dense3Eligible(k, n, k2))
++        if (e.o.r1 and e.n <= dense.rows_max and dense3EligibleFor(k, n, k2, e.sms()))
+             return e.fused(w, &.{.{ .w = w, .x = x, .y = y, .k = @intCast(k), .n = @intCast(n) }});
+         const xh = try e.buf("L.{s}.xh", .{w}, .f16, &.{ e.n, k });
+         try e.ext("tensorfold_exl3_linear_v4.rot_in", &.{ x, try e.weight("{s}.suh", .{w}, .f16, &.{k}), xh });
+-        const pl = dense.plan(@intCast(k), @intCast(n));
++        const pl = dense.planFor(@intCast(k), @intCast(n), e.sms());
+         const st = dense.strides(@intCast(k), @intCast(k2));
+         const T = if (n == 128)
+             try e.view(.{ .weight = try e.fmt("{s}.trellis", .{w}) }, .i32, &.{ 1, @divExact(k, 16), 8, 4 * k2 }, &.{ 32 * k2, 32 * k2, 4 * k2, 1 }, 0)
+         else
+             try e.strips(w, k, n);
+-        if (pl[0] != 1) return error.Unsupported; // no upstream linear on the decode path splits K
++        const sk: i64 = @intCast(pl[0]);
++        const z: Arg = if (sk > 1) try e.buf("L.{s}.z", .{w}, .f32, &.{sk * e.n * n}) else .none;
+         try e.ext("tensorfold_exl3_linear_v4.linear", &.{
+-            xh,                                                            T,            .{ .i = st[0] }, .{ .i = st[1] },           try e.weight("{s}.svh", .{w}, .f16, &.{n}), .none, y, .none,
+-            try e.buf("L.{s}.cnt", .{w}, .i32, &.{8 * @divExact(n, 128)}), .{ .i = k2 }, .{ .i = 2 },     .{ .i = @intCast(pl[0]) }, .{ .i = @intCast(pl[1]) },
++            xh,                                                            T,            .{ .i = st[0] }, .{ .i = st[1] }, try e.weight("{s}.svh", .{w}, .f16, &.{n}), .none, y, z,
++            try e.buf("L.{s}.cnt", .{w}, .i32, &.{8 * @divExact(n, 128)}), .{ .i = k2 }, .{ .i = 2 },     .{ .i = sk },    .{ .i = @intCast(pl[1]) },
+         });
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/block_fused.zig b/zig/src/families/deepseek_v41/block_fused.zig
+index e107aa9c70..f80302af06 100644
+--- a/zig/src/families/deepseek_v41/block_fused.zig
++++ b/zig/src/families/deepseek_v41/block_fused.zig
+@@ -23,7 +23,7 @@ pub fn fusedRot(e: *Emitter, tag: []const u8, ps: []const Proj, norm: ?Norm, rot
+     const m: usize = @intCast(e.n);
+     const segs = try e.a.alloc(dense.Seg, ps.len);
+     for (ps, segs, 0..) |p, *s, i| {
+-        const pl = dense.plan(p.k, p.n);
++        const pl = dense.planFor(p.k, p.n, e.sms());
+         s.* = .{ .k = p.k, .n = p.n, .k2 = try e.w.k2(p.w), .sk = pl[0], .wk = pl[1], .out = i, .col = p.col };
+     }
+     const lay = try dense.layout(segs, m);
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index 62555f2b56..f65f88063b 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -277,7 +277,7 @@ pub fn engram(s: *Seg, L: u32) !void {
+     const rws = try e.buf("L.engram.rows", .{}, .bf16, &.{ n, K });
+     try e.glue("engram_rows", &.{ rws, .{ .i = L } });
+     const ew = try e.fmt("L{d}.engram.wkv", .{L});
+-    try s.proj(ew, if (e.o.r1 and E.dense3Eligible(K, N, try e.w.k2(ew))) .lanes else .strips, rws, K, N, kv);
++    try s.proj(ew, if (e.o.r1 and E.dense3EligibleFor(K, N, try e.w.k2(ew), e.sms())) .lanes else .strips, rws, K, N, kv);
+     const qk = try e.weight("L{d}.engram.qk", .{L}, .f32, &.{ e.cfg.hc_mult, D });
+     // image positions (TF_DSV41_IMAGES=native): the gate times vision.window's keep (0 there)
+     const keep: ?Arg = if (e.o.image_keep) try e.buf("w.engram.keep", .{}, .f32, &.{n}) else null;
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index bffc0d50a0..ac54e3755c 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -320,7 +320,7 @@ pub const Model = struct {
+         const topp = try @import("sys").environment.read(?f64, "TF_DSV41_EXPERT_TOPP", null);
+         // TF_DSV41_R1=1, or the eight separate R1 knobs (the knob reader's r1)
+         const r1 = try @import("serve_knobs.zig").r1(&@import("serve_knobs.zig").env);
+-        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage }, &m.runner, comm);
++        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .sms = @intCast(m.kernels.sms), .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage }, &m.runner, comm);
+         try @import("engine_hooks.zig").open(&m.f); // the forward's later-layer hooks and prefill state
+         cuda_stage.configureForward(&m.f, backbone, o);
+         // the rope tables cover the limit + a prefill segment (the assets' rope.bin)
+diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
+index dc329b10a0..94fc7112d6 100644
+--- a/zig/src/families/deepseek_v41/cuda_test.zig
++++ b/zig/src/families/deepseek_v41/cuda_test.zig
+@@ -9,6 +9,7 @@ test {
+     _ = @import("named.zig");
+     inline for (.{ @import("cuda_weights.zig"), @import("cuda_weights.zig").Weights, @import("forms.zig"), @import("forms_inplace.zig"), @import("ex_stacks.zig"), @import("triton_capture.zig"), @import("host_stage.zig").Stage }) |m| std.testing.refAllDecls(m);
+     _ = @import("block_test.zig");
++    _ = @import("sm_plan_test.zig");
+     _ = @import("release_dense.zig");
+     _ = @import("release_moe.zig");
+     inline for (.{ @import("block.zig").Emitter, @import("block_attn.zig"), @import("block_index.zig"), @import("block_moe.zig"), @import("block_prefetch.zig"), @import("block_wide.zig"), @import("buffers.zig") }) |m| std.testing.refAllDecls(m);
+diff --git a/zig/src/families/deepseek_v41/gate_decode_tp.zig b/zig/src/families/deepseek_v41/gate_decode_tp.zig
+index 85b0a8a53f..4953cf97d0 100644
+--- a/zig/src/families/deepseek_v41/gate_decode_tp.zig
++++ b/zig/src/families/deepseek_v41/gate_decode_tp.zig
+@@ -123,7 +123,7 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, pack_dir: []const u8, ref: []con
+         const v = env.object.get("TF_DSV41_MHC_DEFER") orelse break :blk false;
+         break :blk v == .string and std.mem.eql(u8, v.string, "1");
+     };
+-    var f = fwd.Forward.init(gpa, &cfg, &wd, .{ .world = world, .rank = rank, .expert_topp = topp, .r1 = r1 }, &runner, comm);
++    var f = fwd.Forward.init(gpa, &cfg, &wd, .{ .world = world, .rank = rank, .sms = @intCast(kernels.sms), .expert_topp = topp, .r1 = r1 }, &runner, comm);
+     defer @import("close_or_exit.zig").finish(&f);
+     try @import("engine_hooks.zig").open(&f);
+     f.layers = layers;
+diff --git a/zig/src/families/deepseek_v41/gate_forward.zig b/zig/src/families/deepseek_v41/gate_forward.zig
+index 20d0ebf218..7e9c8b15c8 100644
+--- a/zig/src/families/deepseek_v41/gate_forward.zig
++++ b/zig/src/families/deepseek_v41/gate_forward.zig
+@@ -112,7 +112,7 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, pack_dir: []const u8, ref: []con
+     var runner: run.Runner = .{ .gpa = gpa, .d = &driver, .stream = stream, .kernels = &kernels, .triton = &aot, .weights = &w };
+     defer runner.deinit();
+     var zp: fwd.ZeroPeer = .{ .d = &driver };
+-    var f = fwd.Forward.init(gpa, &cfg, &wd, .{ .trace = true }, &runner, zp.collective());
++    var f = fwd.Forward.init(gpa, &cfg, &wd, .{ .sms = @intCast(kernels.sms), .trace = true }, &runner, zp.collective());
+     defer @import("close_or_exit.zig").finish(&f);
+     try @import("engine_hooks.zig").open(&f);
+     f.layers = layers;
+diff --git a/zig/src/families/deepseek_v41/sm_plan_test.zig b/zig/src/families/deepseek_v41/sm_plan_test.zig
+new file mode 100644
+index 0000000000..9c9a13320a
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/sm_plan_test.zig
+@@ -0,0 +1,139 @@
++const std = @import("std");
++const t = std.testing;
++const block = @import("block.zig");
++const buffers = @import("buffers.zig");
++const listing = @import("widths_listing.zig");
++const dk = @import("dsv41_kernels");
++const dense = dk.dense;
++const Config = @import("config.zig").Config;
++
++fn widths(a: std.mem.Allocator) !block.Widths {
++    var w: block.Widths = .{};
++    try listing.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try listing.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    return w;
++}
++
++fn legacyPlan(k: usize, n: usize) [2]usize {
++    const blocks = 192;
++    const min_tiles = 8;
++    const kt = k / 16;
++    const nb = n / 128;
++    var sk: usize = 1;
++    var wk: usize = if (nb >= 64) 8 else 4;
++    if (nb < 64) {
++        while (nb * sk < blocks and sk < 64) sk *= 2;
++    }
++    while ((wk > 4 or sk > 1) and (kt % (sk * wk) != 0 or kt / (sk * wk) < min_tiles)) {
++        if (wk > 4) {
++            wk = 4;
++        } else if (sk > 1) {
++            sk /= 2;
++        } else break;
++    }
++    return .{ sk, wk };
++}
++
++test "dense.planFor: sm_count <= 48 matches legacy 48-SM plan verbatim" {
++    const ks = [_]usize{ 128, 256, 512, 1024, 1280, 2048, 4096, 5120, 6144, 15360 };
++    const ns = [_]usize{ 128, 256, 512, 1024, 1280, 4096, 5120, 8192, 16384, 25600, 32384, 64640, 129280 };
++    for ([_]usize{ 0, 1, 24, 48 }) |sms| {
++        for (ks) |k| for (ns) |n| {
++            try t.expectEqual(legacyPlan(k, n), dense.planFor(k, n, sms));
++            try t.expectEqual(legacyPlan(k, n), dense.plan(k, n));
++        };
++    }
++    try t.expectEqual(@as(i64, 48), (block.Options{}).sms);
++}
++
++test "dense.planFor: 188-SM TP=2 and TP=4 shapes scale split-K while preserving divisibility and dense3 groupSteps" {
++    const cases = [_]struct { k: usize, n: usize, want48: [2]usize, want188: [2]usize }{
++        .{ .k = 5120, .n = 1280, .want48 = .{ 8, 4 }, .want188 = .{ 8, 4 } },
++        .{ .k = 5120, .n = 512, .want48 = .{ 8, 4 }, .want188 = .{ 8, 4 } },
++        .{ .k = 512, .n = 128, .want48 = .{ 1, 4 }, .want188 = .{ 1, 4 } },
++        .{ .k = 1280, .n = 4096, .want48 = .{ 2, 4 }, .want188 = .{ 2, 4 } },
++        .{ .k = 1280, .n = 16384, .want48 = .{ 1, 8 }, .want188 = .{ 2, 4 } },
++        .{ .k = 1280, .n = 8192, .want48 = .{ 1, 8 }, .want188 = .{ 2, 4 } },
++        .{ .k = 4096, .n = 1024, .want48 = .{ 8, 4 }, .want188 = .{ 8, 4 } },
++        .{ .k = 4096, .n = 5120, .want48 = .{ 8, 4 }, .want188 = .{ 8, 4 } },
++        .{ .k = 2048, .n = 5120, .want48 = .{ 4, 4 }, .want188 = .{ 4, 4 } },
++        .{ .k = 6144, .n = 25600, .want48 = .{ 1, 8 }, .want188 = .{ 4, 4 } },
++        .{ .k = 5120, .n = 129280, .want48 = .{ 1, 8 }, .want188 = .{ 1, 8 } },
++        .{ .k = 5120, .n = 64640, .want48 = .{ 1, 8 }, .want188 = .{ 2, 4 } },
++        .{ .k = 5120, .n = 32384, .want48 = .{ 1, 8 }, .want188 = .{ 4, 4 } },
++        .{ .k = 15360, .n = 5120, .want48 = .{ 8, 4 }, .want188 = .{ 8, 4 } },
++        .{ .k = 1280, .n = 32768, .want48 = .{ 1, 8 }, .want188 = .{ 2, 4 } },
++    };
++    for (cases) |cs| {
++        try t.expectEqual(cs.want48, dense.planFor(cs.k, cs.n, 48));
++        try t.expectEqual(cs.want188, dense.planFor(cs.k, cs.n, 188));
++        const kt = cs.k / 16;
++        const pw = kt / (cs.want188[0] * cs.want188[1]);
++        try t.expectEqual(@as(usize, 0), kt % (cs.want188[0] * cs.want188[1]));
++        try t.expect(pw >= 8);
++        try t.expectEqual(@as(usize, 0), pw % 2);
++        if (cs.n > 128) {
++            try t.expectEqual(
++                block.Emitter.dense3Eligible(@intCast(cs.k), @intCast(cs.n), 10),
++                block.Emitter.dense3EligibleFor(@intCast(cs.k), @intCast(cs.n), 10, 188),
++            );
++        }
++    }
++}
++
++test "dense.planFor: emitted dense3 and upstream linears size split-K scratch for 188 SMs" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const w = try widths(a);
++    const c: Config = .{};
++    for ([_]bool{ false, true }) |r1| {
++        const cs = try block.emit(a, &c, &w, .{ .world = 2, .rank = 0, .sms = 188, .r1 = r1 }, &.{ 0, 1 }, 4, 0, true);
++        var bp: buffers.Plan = .{ .a = a };
++        try bp.add(cs);
++        var seen_q = false;
++        var seen_upstream_split = false;
++        var seen_head_dense3 = false;
++        for (cs) |call| {
++            if (std.mem.eql(u8, call.name, "tf_dsv41_dense3_v1.linear")) {
++                const ys = call.args[3].arg.list;
++                const role = ys[0].t.role.buf;
++                const meta = call.args[6].arg.list;
++                const sk = meta[2].i;
++                const progs = call.args[7].arg.i;
++                if (std.mem.eql(u8, role, "L.q")) {
++                    seen_q = true;
++                    try t.expectEqual(@as(i64, 2), sk);
++                    try t.expectEqual(@as(i64, 256), progs);
++                    try t.expect(bp.sizes.get("L.q.z").? >= 2 * 4 * 16384 * 4);
++                } else if (std.mem.eql(u8, role, "w.logits")) {
++                    seen_head_dense3 = true;
++                    try t.expectEqual(@as(i64, 2), sk);
++                    try t.expectEqual(@as(i64, 1010), progs);
++                    try t.expect(bp.sizes.get("L.head.z").? >= 2 * 4 * 64640 * 4);
++                }
++            } else if (std.mem.eql(u8, call.name, "tensorfold_exl3_linear_v4.linear")) {
++                const sk = call.args[11].arg.i;
++                if (sk > 1) {
++                    seen_upstream_split = true;
++                    const z_arg = call.args[7].arg.t;
++                    const y_t = call.args[6].arg.t;
++                    try t.expect(bp.sizes.get(z_arg.role.buf).? >= @as(u64, @intCast(sk * y_t.shape[0] * y_t.shape[1] * 4)));
++                }
++            }
++        }
++        try t.expect(seen_q);
++        try t.expectEqual(!r1, seen_upstream_split);
++        try t.expectEqual(r1, seen_head_dense3);
++    }
++    const cs48 = try block.emit(a, &c, &w, .{ .world = 2, .rank = 0, .sms = 48, .r1 = true }, &.{0}, 4, 0, true);
++    var bp48: buffers.Plan = .{ .a = a };
++    try bp48.add(cs48);
++    try t.expect(!bp48.sizes.contains("L.q.z"));
++    try t.expect(!bp48.sizes.contains("L.head.z"));
++    const cs_tp4 = try block.emit(a, &c, &w, .{ .world = 4, .rank = 0, .sms = 188, .r1 = true }, &.{0}, 4, 0, true);
++    var bp_tp4: buffers.Plan = .{ .a = a };
++    try bp_tp4.add(cs_tp4);
++    try t.expect(bp_tp4.sizes.get("L.q.z").? >= 2 * 4 * 8192 * 4);
++    try t.expect(bp_tp4.sizes.get("L.head.z").? >= 4 * 4 * 32384 * 4);
++}

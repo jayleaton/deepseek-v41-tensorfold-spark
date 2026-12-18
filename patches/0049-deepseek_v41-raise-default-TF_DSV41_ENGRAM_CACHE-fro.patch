@@ -1,0 +1,64 @@
+From 10787a0bf99b939c4c8bf7b5e70b26c64b5e2adc Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:33:06 +0700
+Subject: [PATCH 49/67] deepseek_v41: raise default TF_DSV41_ENGRAM_CACHE from
+ 65536 to 4194304
+
+Align env_validate.engramCache's unset default with the registry rule in environment_dsv41_rules.zig (default 4194304) and metal/boot.zig (4194304). With 65536 records per layer, the cap/4 bulk admission gate dropped 2K/4K/8K prefill batches whenever TF_DSV41_ENGRAM_CACHE was left unset.
+
+Update the default assertions in env_validate_test.zig and engram_dedup_test.zig (keeping explicit 4096, 65536, and 4194304 override checks intact).
+---
+ zig/src/families/deepseek_v41/engram_dedup_test.zig | 4 ++--
+ zig/src/families/deepseek_v41/env_validate.zig      | 4 ++--
+ zig/src/families/deepseek_v41/env_validate_test.zig | 2 +-
+ 3 files changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/engram_dedup_test.zig b/zig/src/families/deepseek_v41/engram_dedup_test.zig
+index e46ea6b023..95c3431561 100644
+--- a/zig/src/families/deepseek_v41/engram_dedup_test.zig
++++ b/zig/src/families/deepseek_v41/engram_dedup_test.zig
+@@ -139,12 +139,12 @@ test "engram dedup: duplicate, empty, single, unsorted, partial-dim and mixed ca
+     try t.expect(ran >= 2);
+ }
+ 
+-test "engram dedup: bulk read-through, default 65536 and Wave 4B 4194304 cache caps all match bit-exact" {
++test "engram dedup: bulk read-through, 65536 and default 4194304 cache caps all match bit-exact" {
+     const a = t.allocator;
+     const io = t.io;
+     const saved = try saveDedup(a);
+     defer restoreDedup(a, saved);
+-    try t.expectEqual(@as(u32, 65536), try env_validate.engramCache(null));
++    try t.expectEqual(@as(u32, 4_194_304), try env_validate.engramCache(null));
+     try t.expectEqual(@as(u32, 4_194_304), try env_validate.engramCache("4194304"));
+ 
+     var arena = std.heap.ArenaAllocator.init(a);
+diff --git a/zig/src/families/deepseek_v41/env_validate.zig b/zig/src/families/deepseek_v41/env_validate.zig
+index 188ccf7bca..082c5e98c2 100644
+--- a/zig/src/families/deepseek_v41/env_validate.zig
++++ b/zig/src/families/deepseek_v41/env_validate.zig
+@@ -51,10 +51,10 @@ pub fn stallTimeoutNs() !u64 {
+     return std.math.mul(u64, seconds, std.time.ns_per_s) catch return error.BadStallTimeout;
+ }
+ 
+-/// Engram's present blank cache count was invalid whenever its directory reader opened it; unset keeps 65536.
++/// Engram's present blank cache count was invalid whenever its directory reader opened it; unset keeps 4194304.
+ pub fn engramCache(raw: ?[]const u8) !u32 {
+     if (raw != null and std.mem.trim(u8, raw.?, " \t\r\n").len == 0) return error.InvalidEnvironment;
+-    return environment.value(u32, "TF_DSV41_ENGRAM_CACHE", raw, 65536);
++    return environment.value(u32, "TF_DSV41_ENGRAM_CACHE", raw, 4194304);
+ }
+ 
+ /// Empty and spaces-only profiling rows stay no-ops; other whitespace-only text keeps the legacy parse refusal.
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 379a1f8212..06ccd95817 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -243,7 +243,7 @@ test "DeepSeek strict env: ForeSpark refuses blanks, word aliases and padding by
+ }
+ 
+ test "DeepSeek strict env: opening an Engram directory rejects a present blank cache count only" {
+-    try t.expectEqual(@as(u32, 65536), try env_validate.engramCache(null));
++    try t.expectEqual(@as(u32, 4194304), try env_validate.engramCache(null));
+     try t.expectEqual(@as(u32, 4096), try env_validate.engramCache("4096"));
+     for ([_][]const u8{ "", " ", "\t", " \t\r\n" }) |raw| try t.expectError(error.InvalidEnvironment, env_validate.engramCache(raw));
+     // Without ENGRAM_DIR the cache reader is not called and the shared startup blank default remains unchanged.

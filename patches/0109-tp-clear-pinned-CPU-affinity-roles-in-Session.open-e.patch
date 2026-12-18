@@ -1,0 +1,40 @@
+From 05d6247a7652fab699c698d32966d7878236fd2a Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 14:05:13 +0700
+Subject: [PATCH 109/119] tp: clear pinned CPU affinity roles in Session.open
+ errdefer unwinds
+
+Call sys.cpu_affinity.clearPinned(.roce) after deinit() in the s.roce and
+s.roce_multi errdefer blocks and clearPinned(.bulk) after s.roce_bulk.deinit()
+in Session.open, matching Session.close and the inline mismatch rollbacks in
+openRoce so failed startup does not leave stale pinned-role bits behind.
+---
+ zig/src/fabric/tp/tp.zig | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/fabric/tp/tp.zig b/zig/src/fabric/tp/tp.zig
+index 7260b81fcd..ed5a4e070e 100644
+--- a/zig/src/fabric/tp/tp.zig
++++ b/zig/src/fabric/tp/tp.zig
+@@ -68,9 +68,18 @@ pub const Session = struct {
+         s.nccl = try nccl.Nccl.init(&s.lib, d, id, cfg.rank, cfg.world);
+         errdefer s.nccl.deinit();
+         errdefer if (s.mail) |*m| m.deinit();
+-        errdefer if (s.roce) |rr| rr.deinit();
+-        errdefer if (s.roce_multi) |rr| rr.deinit();
+-        errdefer if (s.roce_bulk) |rb| rb.deinit();
++        errdefer if (s.roce) |rr| {
++            rr.deinit();
++            @import("sys").cpu_affinity.clearPinned(.roce);
++        };
++        errdefer if (s.roce_multi) |rr| {
++            rr.deinit();
++            @import("sys").cpu_affinity.clearPinned(.roce);
++        };
++        errdefer if (s.roce_bulk) |rb| {
++            rb.deinit();
++            @import("sys").cpu_affinity.clearPinned(.bulk);
++        };
+         const roce_cpu: ?u32 = if (cfg.backend == .roce) cfg.resolvedRoceCpu() else null;
+         switch (cfg.backend) {
+             .nccl => {},

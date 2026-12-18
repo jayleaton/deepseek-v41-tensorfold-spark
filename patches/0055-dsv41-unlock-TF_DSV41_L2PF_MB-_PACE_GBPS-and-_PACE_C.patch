@@ -1,0 +1,280 @@
+From c719039df08a41c319a63e5392f847a27e15bfc0 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:48:35 +0700
+Subject: [PATCH 55/67] dsv41: unlock TF_DSV41_L2PF_MB, _PACE_GBPS and
+ _PACE_CTAS tuning knobs
+
+Propagate TF_DSV41_L2PF_MB (0..128 MiB, 16-byte aligned),
+TF_DSV41_L2PF_PACE_GBPS (1..1800 GB/s), and TF_DSV41_L2PF_PACE_CTAS
+(1..32) into block.Options via l2pf.apply before buffer planning so
+larger-L2/higher-bandwidth GPUs such as sm_120 can tune L2 prefetching
+while keeping the existing 12 MiB / 150 GB/s / 2 CTA defaults unchanged.
+
+Tighten the matching environment rules in environment_deepseek.zig
+(including pace_gbps >= 1 to avoid float-to-int overflow in paced ns
+calculation), allow 1e-4 MiB / GB/s rounding tolerance in l2pf.settings
+while still rejecting un-applied drift, and register l2pf.zig tests in
+cuda_test.zig. Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+0022-gb10-l2pf-tuning-and-f2-stripes.patch (Apache-2.0).
+---
+ tools/zig/env_lookups.py                      |  16 +--
+ zig/src/families/deepseek_v41/cuda_test.zig   |   1 +
+ zig/src/families/deepseek_v41/l2pf.zig        | 119 +++++++++++++++---
+ .../deepseek_v41/serve_knobs_apply.zig        |   1 +
+ zig/src/platform/environment_deepseek.zig     |   6 +-
+ .../platform/environment_deepseek_test.zig    |   3 +
+ 6 files changed, 120 insertions(+), 26 deletions(-)
+
+diff --git a/tools/zig/env_lookups.py b/tools/zig/env_lookups.py
+index 5d32559dde..83b493fad9 100644
+--- a/tools/zig/env_lookups.py
++++ b/tools/zig/env_lookups.py
+@@ -39,6 +39,8 @@ WRAPPERS = (
+     ("zig/src/families/deepseek_v41/kv/sched.zig", "envInt", 0, "file"),
+     ("zig/src/families/deepseek_v41/kv/sched.zig", "envFloat", 0, "file"),
+     ("zig/src/families/deepseek_v41/l2pf.zig", "get", 0, "file"),
++    ("zig/src/families/deepseek_v41/l2pf.zig", "getSlice", 0, (("zig/src/families/deepseek_v41/l2pf.zig",
++                                                                r"(?<![\w.])read\(", 0),)),
+     ("zig/src/families/deepseek_v41/prepared.zig", "on", 0, (("zig/src/families/deepseek_v41/prepared.zig",
+                                                               r"(?<![\w.])flag\(", 0),)),
+     ("zig/src/families/deepseek_v41/round_graph.zig", "env", 0, "public"),
+@@ -100,14 +102,14 @@ NAMED: dict[tuple[str, str], tuple[str, ...] | str] = {
+     ("zig/src/families/deepseek_v41/gate_kv.zig", ".environment.Process.get(.{},std.mem.span(name))"): (),
+     ("zig/src/families/deepseek_v41/graphs.zig", ".environment.rawText(name)"): ("TF_DSV41_GRAPH_BUCKET", "TF_DSV41_GRAPH_ROWS_MAX"),
+     ("zig/src/families/deepseek_v41/kv/budget.zig", ".environment.Process.get(.{},std.mem.span(name))"): (),
+-    ("zig/src/families/deepseek_v41/l2pf.zig", "get(k.name)"): ("TF_DSV41_L2PF_MB", "TF_DSV41_L2PF_CHUNK_KB",
+-                                                               "TF_DSV41_L2PF_PACE_GBPS", "TF_DSV41_L2PF_PACE_CTAS",
+-                                                               "TF_DSV41_L2PF_DELAY_US", "TF_DSV41_L2PF_SITES",
+-                                                               "TF_DSV41_L2PF_PACE_SITES", "TF_DSV41_L2PF_AT"),
+-    ("zig/src/families/deepseek_v41/l2pf.zig", "get(name)"): ("TF_DSV41_L2PF_SITES", "TF_DSV41_L2PF_PACE_SITES", "TF_DSV41_L2PF_AT"),
+-    ("zig/src/families/deepseek_v41/l2pf.zig", ".environment.value(f64,k.name,v,k.want)"):
++    ("zig/src/families/deepseek_v41/l2pf.zig", "read(k.name)"): ("TF_DSV41_L2PF_MB", "TF_DSV41_L2PF_CHUNK_KB",
++                                                                "TF_DSV41_L2PF_PACE_GBPS", "TF_DSV41_L2PF_PACE_CTAS",
++                                                                "TF_DSV41_L2PF_DELAY_US", "TF_DSV41_L2PF_SITES",
++                                                                "TF_DSV41_L2PF_PACE_SITES", "TF_DSV41_L2PF_AT"),
++    ("zig/src/families/deepseek_v41/l2pf.zig", "read(name)"): ("TF_DSV41_L2PF_SITES", "TF_DSV41_L2PF_PACE_SITES", "TF_DSV41_L2PF_AT"),
++    ("zig/src/families/deepseek_v41/l2pf.zig", "env.value(f64,k.name,v,k.want)"):
+         ("TF_DSV41_L2PF_MB", "TF_DSV41_L2PF_CHUNK_KB", "TF_DSV41_L2PF_PACE_GBPS", "TF_DSV41_L2PF_PACE_CTAS", "TF_DSV41_L2PF_DELAY_US"),
+-    ("zig/src/families/deepseek_v41/l2pf.zig", ".environment.check(name,get(name))"):
++    ("zig/src/families/deepseek_v41/l2pf.zig", "env.check(name,read(name))"):
+         ("TF_DSV41_L2PF_SITES", "TF_DSV41_L2PF_PACE_SITES", "TF_DSV41_L2PF_AT"),
+     ("zig/src/fabric/tp/config.zig", "get(backend)"): ("TF_COMM_BACKEND",),
+     ("zig/src/fabric/tp/config.zig", "get(fallback)"): ("TF_TP_ROCE_FALLBACK",),
+diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
+index 94fc7112d6..bad8d8c34f 100644
+--- a/zig/src/families/deepseek_v41/cuda_test.zig
++++ b/zig/src/families/deepseek_v41/cuda_test.zig
+@@ -15,6 +15,7 @@ test {
+     inline for (.{ @import("block.zig").Emitter, @import("block_attn.zig"), @import("block_index.zig"), @import("block_moe.zig"), @import("block_prefetch.zig"), @import("block_wide.zig"), @import("buffers.zig") }) |m| std.testing.refAllDecls(m);
+     _ = @import("catalog_test.zig");
+     _ = @import("cuda_format.zig");
++    _ = @import("l2pf.zig");
+     _ = @import("launch_bounds_test.zig");
+     inline for (.{ dk, dk.Kernels, dk.dense, dk.dense.Functions, dk.dense.Ops, dk.exl3, dk.exl3.Functions, dk.exl3.Ops, dk.ops, dk.ops.Functions, dk.ops.Ops, dk.replay, dk.kv_glue.Ops, dk.sampling }) |m| std.testing.refAllDecls(m);
+ }
+diff --git a/zig/src/families/deepseek_v41/l2pf.zig b/zig/src/families/deepseek_v41/l2pf.zig
+index e7773850dd..c1200e46a5 100644
+--- a/zig/src/families/deepseek_v41/l2pf.zig
++++ b/zig/src/families/deepseek_v41/l2pf.zig
+@@ -1,6 +1,7 @@
+ //! TF_DSV41_L2PF: the decode windows' L2 prefetch tables, filled at boot; prefetch launches on a side stream.
+ 
+ const std = @import("std");
++const quiet = @import("builtin").is_test;
+ const cuda = @import("cuda");
+ const block = @import("block.zig");
+ const fwd = @import("forward.zig");
+@@ -18,35 +19,69 @@ pub const Settings = struct {
+ 
+ pub const Error = error{ L2pfTable, L2pfSpan };
+ 
++pub const Get = *const fn ([]const u8) ?[]const u8;
++
+ fn get(name: [:0]const u8) ?[]const u8 {
+     const v = @import("sys").environment.Process.get(.{}, name) orelse return null;
+     const t = std.mem.trim(u8, v, " \t");
+     return if (t.len == 0) null else t;
+ }
+ 
+-/// The knobs as l2pf.settings reads them; the emitter's fixed values checked against their own knobs.
++fn getSlice(name: []const u8) ?[]const u8 {
++    var buf: [64]u8 = undefined;
++    if (name.len >= buf.len) return null;
++    @memcpy(buf[0..name.len], name);
++    buf[name.len] = 0;
++    return get(buf[0..name.len :0]);
++}
++
++/// Applies TF_DSV41_L2PF_MB, _PACE_GBPS and _PACE_CTAS before planning (defaults 12 / 150 / 2).
++pub fn apply(o: *block.Options, read: Get) !void {
++    const env = @import("sys").environment;
++    if (try env.value(u8, "TF_DSV41_L2PF", read("TF_DSV41_L2PF"), 0) == 0) return;
++    if (read("TF_DSV41_L2PF_MB")) |v| {
++        const mb = try env.value(f64, "TF_DSV41_L2PF_MB", v, mib(o.l2pf_budget));
++        const bytes = (@as(u64, @intFromFloat(@round(mb * (1 << 20)))) / 16) * 16;
++        if (bytes < 16) return error.InvalidEnvironment;
++        o.l2pf_budget = bytes;
++    }
++    if (read("TF_DSV41_L2PF_PACE_GBPS")) |v| {
++        o.l2pf_pace_gbps = try env.value(f64, "TF_DSV41_L2PF_PACE_GBPS", v, o.l2pf_pace_gbps);
++    }
++    if (read("TF_DSV41_L2PF_PACE_CTAS")) |v| {
++        const ctas = try env.value(f64, "TF_DSV41_L2PF_PACE_CTAS", v, @floatFromInt(o.l2pf_pace_ctas));
++        if (@floor(ctas) != ctas) return error.InvalidEnvironment;
++        o.l2pf_pace_ctas = @intFromFloat(ctas);
++    }
++}
++
++/// The knobs as l2pf.settings reads them; the emitter's values checked against their own knobs.
+ pub fn settings(o: block.Options) !Settings {
++    return settingsWith(o, getSlice);
++}
++
++pub fn settingsWith(o: block.Options, read: Get) !Settings {
++    const env = @import("sys").environment;
+     var s: Settings = .{};
+-    s.mode = @fromBackingInt(@intCast(try @import("sys").environment.read(u8, "TF_DSV41_L2PF", 0)));
++    s.mode = @fromBackingInt(@intCast(try env.value(u8, "TF_DSV41_L2PF", read("TF_DSV41_L2PF"), 0)));
+     if (s.mode == .off) return s;
+-    s.rows = try @import("sys").environment.read(u32, "TF_DSV41_L2PF_ROWS", s.rows);
+-    // the emitter's launches carry these values (block.Options defaults): another value is refused
+-    const fixed = [_]struct { name: [:0]const u8, want: f64 }{
+-        .{ .name = "TF_DSV41_L2PF_MB", .want = @as(f64, @floatFromInt(o.l2pf_budget)) / (1 << 20) },
+-        .{ .name = "TF_DSV41_L2PF_CHUNK_KB", .want = @as(f64, @floatFromInt(o.l2pf_chunk)) / 1024 },
+-        .{ .name = "TF_DSV41_L2PF_PACE_GBPS", .want = o.l2pf_pace_gbps },
+-        .{ .name = "TF_DSV41_L2PF_PACE_CTAS", .want = @floatFromInt(o.l2pf_pace_ctas) },
+-        .{ .name = "TF_DSV41_L2PF_DELAY_US", .want = 0 },
++    s.rows = try env.value(u32, "TF_DSV41_L2PF_ROWS", read("TF_DSV41_L2PF_ROWS"), s.rows);
++    const reals = [_]struct { name: [:0]const u8, want: f64, tol: f64 }{
++        .{ .name = "TF_DSV41_L2PF_MB", .want = mib(o.l2pf_budget), .tol = 1e-4 },
++        .{ .name = "TF_DSV41_L2PF_CHUNK_KB", .want = @as(f64, @floatFromInt(o.l2pf_chunk)) / 1024, .tol = 0 },
++        .{ .name = "TF_DSV41_L2PF_PACE_GBPS", .want = o.l2pf_pace_gbps, .tol = 1e-4 },
++        .{ .name = "TF_DSV41_L2PF_PACE_CTAS", .want = @floatFromInt(o.l2pf_pace_ctas), .tol = 0 },
++        .{ .name = "TF_DSV41_L2PF_DELAY_US", .want = 0, .tol = 0 },
+     };
+-    for (fixed) |k| if (get(k.name)) |v| {
+-        const x = @import("sys").environment.value(f64, k.name, v, k.want) catch return error.InvalidEnvironment;
+-        if (x != k.want) {
+-            log.err("{s}={s}: the Zig emitter's L2 prefetch launches use {d} (the reference's)", .{ k.name, v, k.want });
++    for (reals) |k| if (read(k.name)) |v| {
++        const x = env.value(f64, k.name, v, k.want) catch return error.InvalidEnvironment;
++        if (@abs(x - k.want) > k.tol) {
++            if (!quiet) log.err("{s}={s}: the Zig emitter's L2 prefetch launches use {d}", .{ k.name, v, k.want });
+             return error.InvalidEnvironment;
+         }
+     };
+     for ([_][:0]const u8{ "TF_DSV41_L2PF_SITES", "TF_DSV41_L2PF_PACE_SITES", "TF_DSV41_L2PF_AT" }) |name|
+-        try @import("sys").environment.check(name, get(name));
++        try env.check(name, read(name));
+     return s;
+ }
+ 
+@@ -146,7 +181,7 @@ fn fill(gpa: std.mem.Allocator, f: *fwd.Forward, weights: *const load.Weights, s
+         p.tables += 1;
+     };
+     r.l2pf = &p.side;
+-    log.info("l2pf: bulk, {d} MiB a site, {d} tables (o {d:.1} / f {d:.1} / x {d:.1} MiB), sites x / f paced at {d} GB/s on {d} CTAs, windows <= {d} rows, a side stream", .{ f.opts.l2pf_budget >> 20, p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
++    log.info("l2pf: bulk, {d:.1} MiB a site, {d} tables (o {d:.1} / f {d:.1} / x {d:.1} MiB), sites x / f paced at {d} GB/s on {d} CTAs, windows <= {d} rows, a side stream", .{ mib(f.opts.l2pf_budget), p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
+     return p;
+ }
+ 
+@@ -221,3 +256,55 @@ test "l2pf.take: l2pf.py's spans (aligned starts, whole sources, the last one's
+     try take(&out, a, &srcs, &all, 1 << 20);
+     try std.testing.expectEqual(rowsOf(&srcs, 1 << 20), out.items.len);
+ }
++
++test "l2pf.apply and settingsWith: keep defaults, accept tuned sm_120 ranges, refuse out-of-range and drift" {
++    const t = std.testing;
++    const Fake = struct {
++        var pairs: []const [2][]const u8 = &.{};
++        fn read(name: []const u8) ?[]const u8 {
++            for (pairs) |p| if (std.mem.eql(u8, p[0], name)) return p[1];
++            return null;
++        }
++    };
++    defer Fake.pairs = &.{};
++    Fake.pairs = &.{.{ "TF_DSV41_L2PF", "1" }};
++    var o: block.Options = .{};
++    try apply(&o, Fake.read);
++    try t.expectEqual(@as(u64, 12 << 20), o.l2pf_budget);
++    try t.expectEqual(@as(f64, 150), o.l2pf_pace_gbps);
++    try t.expectEqual(@as(i64, 2), o.l2pf_pace_ctas);
++    try t.expectEqual(Mode.bulk, (try settingsWith(o, Fake.read)).mode);
++    // Tuned values (incl. fractional MiB rounded to 16 B) round-trip through apply and settingsWith.
++    Fake.pairs = &.{ .{ "TF_DSV41_L2PF", "1" }, .{ "TF_DSV41_L2PF_MB", "128" }, .{ "TF_DSV41_L2PF_PACE_GBPS", "1800" }, .{ "TF_DSV41_L2PF_PACE_CTAS", "32" } };
++    try apply(&o, Fake.read);
++    try t.expectEqual(@as(u64, 128 << 20), o.l2pf_budget);
++    try t.expectEqual(@as(f64, 1800), o.l2pf_pace_gbps);
++    try t.expectEqual(@as(i64, 32), o.l2pf_pace_ctas);
++    try t.expectEqual(Mode.bulk, (try settingsWith(o, Fake.read)).mode);
++    // Drift between un-applied options and env is still refused.
++    try t.expectError(error.InvalidEnvironment, settingsWith(.{}, Fake.read));
++    Fake.pairs = &.{ .{ "TF_DSV41_L2PF", "1" }, .{ "TF_DSV41_L2PF_MB", "12.5" } };
++    o = .{};
++    try apply(&o, Fake.read);
++    try t.expectEqual(@as(u64, 12 * (1 << 20) + 512 * 1024), o.l2pf_budget);
++    try t.expectEqual(Mode.bulk, (try settingsWith(o, Fake.read)).mode);
++    for ([_][2][]const u8{
++        .{ "TF_DSV41_L2PF_MB", "0" },
++        .{ "TF_DSV41_L2PF_MB", "129" },
++        .{ "TF_DSV41_L2PF_MB", "1e-9" },
++        .{ "TF_DSV41_L2PF_PACE_GBPS", "0.5" },
++        .{ "TF_DSV41_L2PF_PACE_GBPS", "1801" },
++        .{ "TF_DSV41_L2PF_PACE_CTAS", "0" },
++        .{ "TF_DSV41_L2PF_PACE_CTAS", "2.5" },
++        .{ "TF_DSV41_L2PF_PACE_CTAS", "33" },
++    }) |bad| {
++        Fake.pairs = &.{ .{ "TF_DSV41_L2PF", "1" }, bad };
++        o = .{};
++        try t.expectError(error.InvalidEnvironment, apply(&o, Fake.read));
++    }
++    // Off leaves defaults untouched.
++    Fake.pairs = &.{ .{ "TF_DSV41_L2PF", "0" }, .{ "TF_DSV41_L2PF_MB", "64" } };
++    o = .{};
++    try apply(&o, Fake.read);
++    try t.expectEqual(@as(u64, 12 << 20), o.l2pf_budget);
++}
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index e1b9f705fa..0ab42176a2 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -36,6 +36,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.x3ld_down_sk = try @import("block_moe.zig").downSkEnv();
+     f.opts.attn_split_rows = try @import("block_index.zig").attnSplitRowsEnv();
+     f.opts.attn_split_swa_rows = try @import("block_index.zig").attnSplitSwaRowsEnv();
++    try @import("l2pf.zig").apply(&f.opts, &env);
+     f.opts.pfd = try pfDense(a, io, &env);
+     f.opts.pf_dense_fp8 = try pk.pfDenseFp8(&env);
+     f.opts.gm_fp8 = try pk.gmFp8(&env);
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 113f814d79..3a0a91120c 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -44,10 +44,10 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_LIN2_WK", .scope = .dsv41, .kind = .u32, .only = &.{ 4, 8 }, .trim = " \t\r\n", .forms = "a whole count 4 / 8 (default both)" },
+             .{ .name = "TF_DSV41_L2PF", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "none", "false", "1", "on", "true", "bulk" }, .word_values = &.{ 0, 0, 0, 0, 1, 1, 1, 1 }, .fold = true, .trim = " \t", .forms = "0 or off or none or false or 1 or on or true or bulk" },
+             .{ .name = "TF_DSV41_L2PF_ROWS", .scope = .dsv41, .kind = .u32, .trim = " \t", .forms = "a whole count 0..4294967295 (default 16)" },
+-            .{ .name = "TF_DSV41_L2PF_MB", .scope = .dsv41, .kind = .signed_real, .trim = " \t", .forms = "any finite number (default emitter value)" },
++            .{ .name = "TF_DSV41_L2PF_MB", .scope = .dsv41, .kind = .positive_real, .max = 128, .trim = " \t", .forms = "a finite number above 0 up to 128 MiB (default 12)" },
+             .{ .name = "TF_DSV41_L2PF_CHUNK_KB", .scope = .dsv41, .kind = .signed_real, .trim = " \t", .forms = "any finite number (default emitter value)" },
+-            .{ .name = "TF_DSV41_L2PF_PACE_GBPS", .scope = .dsv41, .kind = .signed_real, .trim = " \t", .forms = "any finite number (default emitter value)" },
+-            .{ .name = "TF_DSV41_L2PF_PACE_CTAS", .scope = .dsv41, .kind = .signed_real, .trim = " \t", .forms = "any finite number (default emitter value)" },
++            .{ .name = "TF_DSV41_L2PF_PACE_GBPS", .scope = .dsv41, .kind = .positive_real, .min = 1, .max = 1800, .trim = " \t", .forms = "a finite number from 1 to 1800 GB/s (default 150)" },
++            .{ .name = "TF_DSV41_L2PF_PACE_CTAS", .scope = .dsv41, .kind = .positive_real, .min = 1, .max = 32, .trim = " \t", .forms = "a whole count 1..32 (default 2)" },
+             .{ .name = "TF_DSV41_L2PF_DELAY_US", .scope = .dsv41, .kind = .signed_real, .trim = " \t", .forms = "any finite number (default emitter value)" },
+             .{ .name = "TF_DSV41_L2PF_SITES", .scope = .dsv41, .kind = .word_set, .words = &.{ "x", "o", "f" }, .fold = true, .split = ",", .items = 3, .trim = " \t", .forms = "comma-separated x, o or f, three entries" },
+             .{ .name = "TF_DSV41_L2PF_PACE_SITES", .scope = .dsv41, .kind = .word_set, .words = &.{ "x", "f" }, .fold = true, .split = ",", .items = 2, .trim = " \t", .forms = "comma-separated x or f, two entries" },
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index 5a3e1ad4df..3e8cac0ab7 100644
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -208,6 +208,9 @@ test "DeepSeek runtime: bounds and tool controls never leak into common startup"
+         .{ "TF_DSV41_MAX_ROWS", "17" },           .{ "TF_DSV41_TREE", "1" },
+         .{ "TF_DSV41_DRAFT_DEPTH", "64" },        .{ "TF_DSV41_STALL_EXIT_S", "18446744074" },
+         .{ "TF_DSV41_DRAFT_TEMP_SCALE", "-0.1" }, .{ "TF_DSV41_DRAFT_TEMP_SCALE", "nan" },
++        .{ "TF_DSV41_L2PF_MB", "0" },             .{ "TF_DSV41_L2PF_MB", "129" },
++        .{ "TF_DSV41_L2PF_PACE_GBPS", "0.5" },    .{ "TF_DSV41_L2PF_PACE_GBPS", "1801" },
++        .{ "TF_DSV41_L2PF_PACE_CTAS", "0" },      .{ "TF_DSV41_L2PF_PACE_CTAS", "33" },
+     }) |c| try t.expectError(error.InvalidEnvironment, e.parse(c[0], c[1]));
+     for ([_][]const u8{ "COUNT", "FN_LAYERS", "TF_TP_WORLD", "TF_TP_RANK", "HOME", "TF_DSV41_SESSION_SLOTS_TURNS" }) |name|
+         for (e.rules) |r| try t.expect(!std.mem.eql(u8, name, r.name));

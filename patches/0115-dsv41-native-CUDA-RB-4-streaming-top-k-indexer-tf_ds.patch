@@ -1,0 +1,746 @@
+From bc9c37163b6a964577ef36665dd3d0700f4bf394 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 13:32:18 +0700
+Subject: [PATCH 115/119] dsv41: native CUDA RB=4 streaming top-k indexer
+ (tf_dsv41_stream_topk_rb4)
+
+Add opt-in native CUDA replacement for Triton _stream_rb4 inside dsv41_attn (0 new env flags; active only when TF_DSV41_ATTN_PF_CUDA=1 and TF_DSV41_STREAM_RB=4 with H=32, D=128, K=512, ratio=2):
+- NT=512 (16 warps, WM=8 x WN=2), 87296 B dynamic SMEM (<= 101376 B, 128 B aligned), keeping QI [128, 128] in 32 fragment regs/thread.
+- Double-stage IK tiles (128 x 132 B = 16896 B) via cp.async overlapped with BF16 mma.sync.m16n8k16 GEMM (16 B bulk cp16z fast path when aligned and psh == 0 or psh >= 7; 4 B cp4 fallback for tail/small-page/4 B-aligned IK), reusing dsv41_attn::deq2 for exact (e4m3.f32 * sc).bf16.
+- Replace Triton's 4 serial global-memory _offer calls and 64-step 1-bit radix _compact with 4 parallel 128-thread per-row in-SMEM buffers (BUFS/BUFP [4][1024], synchronized with named bar.sync 1..4, 128) and 8-bit radix-256 compaction with exact position tie-break and early exit, writing the exact 512 int64 keys (KEY_NONE padded) into BUF for stream_merge.
+- Reuse kernels_attn_pf.Set (dsv41_attn module, 0 new fatbin units); register geometry in catalog_geometry.zig and dsv41_pending_2.zig; dispatch tf_dsv41_attn_cuda_v1.stream_topk via kernels_replay.zig / kernels_replay_ops.zig.
+- ptxas 13.0.88: 115r (89r unconstrained) on sm_90, 106r (88r unconstrained) on sm_120/sm_121, 5 barriers, 0 spills; 70/70 untouched decode kernels byte-for-byte PTX-identical on sm_120/sm_121.
+- Non-bit-exact vs Triton due to parallel head-sum reduction order; TF_DSV41_STREAM_RB=0/1/2 or TF_DSV41_ATTN_PF_CUDA=0 stays on the existing Triton path.
+---
+ zig/kernels/cuda/deepseek_v41/attn_cuda.cu    |   2 +
+ .../cuda/deepseek_v41/attn_pf_stream.cuh      | 423 ++++++++++++++++++
+ zig/src/core/contract/dsv41_pending_2.zig     |   1 +
+ .../deepseek_v41/block_prefill_select.zig     |   9 +
+ .../deepseek_v41/catalog_geometry.zig         |   1 +
+ .../families/deepseek_v41/kernels_attn_pf.zig |   5 +-
+ .../deepseek_v41/kernels_attn_stream.zig      | 110 +++++
+ .../families/deepseek_v41/kernels_replay.zig  |   1 +
+ .../deepseek_v41/kernels_replay_ops.zig       |  18 +
+ .../families/deepseek_v41/streamrb_test.zig   |  27 ++
+ 10 files changed, 596 insertions(+), 1 deletion(-)
+ create mode 100644 zig/kernels/cuda/deepseek_v41/attn_pf_stream.cuh
+ create mode 100644 zig/src/families/deepseek_v41/kernels_attn_stream.zig
+
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+index 23c588a6d5..c49162dd8a 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+@@ -423,6 +423,7 @@ cudaError_t launch_one(const Args& a, cudaStream_t stream) {
+ #include "attn_split.cuh"
+ #include "attn_rot.cuh"
+ #include "attn_pf.cuh"
++#include "attn_pf_stream.cuh"
+ 
+ template <int KW, bool ROWS, bool HAS_HI, int P>
+ cudaError_t launch_split(const Args& a, cudaStream_t stream) {
+@@ -576,3 +577,4 @@ template __global__ void dsv41_attn::split_rot_kernel<4, false, false, 4>(dsv41_
+ template __global__ void dsv41_attn::split_rot_kernel<4, true, false, 4>(dsv41_attn::Args, const dsv41_attn::RotIn);
+ extern "C" __global__ void __launch_bounds__(dsv41_attn::PF_NT, 1) tf_dsv41_attn_pf_swa(dsv41_attn::PfArgs a) { dsv41_attn::pf_body<false>(a); }
+ extern "C" __global__ void __launch_bounds__(dsv41_attn::PF_NT, 1) tf_dsv41_attn_pf_comp(dsv41_attn::PfArgs a) { dsv41_attn::pf_body<true>(a); }
++extern "C" __global__ void __launch_bounds__(dsv41_attn::ST_NT, 1) tf_dsv41_stream_topk_rb4(dsv41_attn::StreamArgs a) { dsv41_attn::stream_topk_body(a); }
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_pf_stream.cuh b/zig/kernels/cuda/deepseek_v41/attn_pf_stream.cuh
+new file mode 100644
+index 0000000000..4ac9509119
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/attn_pf_stream.cuh
+@@ -0,0 +1,423 @@
++// Opt-in native CUDA streaming top-k indexer (H=32, D=128, RB=4, K=512; inside namespace dsv41_attn; 87,296 B SMEM).
++#pragma once
++
++constexpr int ST_NT = 512;
++constexpr int ST_RB = 4;
++constexpr int ST_H = 32;
++constexpr int ST_D = 128;
++constexpr int ST_IKB = 132;
++constexpr int ST_BT = 128;
++constexpr int ST_K = 512;
++constexpr int ST_CAP = 1024;
++constexpr long long ST_KEY_NONE = static_cast<long long>(1ull << 63);
++
++constexpr uint32_t ST_SM_IKBF = 0;                   // [128, 128] bf16 swizzled (also QI load in prologue) 32,768
++constexpr uint32_t ST_SM_IKRAW = ST_SM_IKBF + 32768; // [128, 132] u8 raw e4m3+fp32 key rows (cp.async)     16,896
++constexpr uint32_t ST_SM_S = ST_SM_IKRAW + 16896;    // [4][2][128] fp32 partial scores (aliases hist[4][256]) 4,096
++constexpr uint32_t ST_SM_BUFS = ST_SM_S + 4096;      // [4][1024] u32 order-preserving score keys (hi 32)   16,384
++constexpr uint32_t ST_SM_BUFP = ST_SM_BUFS + 16384;  // [4][1024] u32 tie-break position keys (lo 32)       16,384
++constexpr uint32_t ST_SM_W = ST_SM_BUFP + 16384;     // [4][32] fp32 pre-scaled head weights                   512
++constexpr uint32_t ST_SM_META = ST_SM_W + 512;       // [4][16] u32 per-row scan and radix broadcast           256
++constexpr uint32_t ST_SMEM = ST_SM_META + 256;       // 87,296 B (<= 101,376 B on sm_120/sm_121)
++static_assert(ST_SMEM == 87296u && ST_SMEM <= 101376u, "attn_pf_stream shared memory exceeds limit");
++static_assert((ST_SMEM & 127u) == 0u, "attn_pf_stream shared memory alignment");
++
++struct StreamArgs {
++    const uint16_t* qi;
++    const float* w;
++    const uint8_t* ik;
++    const int* pos;
++    const int* pt;
++    long long* buf;
++    long long w_stride;
++    int R;
++    int nsplit;
++    int psh;
++    int split_keys;
++    int ratio;
++    int _pad;
++};
++static_assert(sizeof(StreamArgs) == 80, "StreamArgs ABI size");
++
++__device__ __forceinline__ uint32_t st_swz128(int r, int c) { return static_cast<uint32_t>((r * 16 + (c ^ (r & 7))) << 4); }
++
++__device__ __forceinline__ void st_bar(int r) {
++    if (r == 0) asm volatile("bar.sync 1, 128;" ::: "memory");
++    else if (r == 1) asm volatile("bar.sync 2, 128;" ::: "memory");
++    else if (r == 2) asm volatile("bar.sync 3, 128;" ::: "memory");
++    else asm volatile("bar.sync 4, 128;" ::: "memory");
++}
++
++__device__ __forceinline__ void st_sm_inc(uint32_t addr) {
++    asm volatile("red.shared.add.u32 [%0], 1;" :: "r"(addr) : "memory");
++}
++
++__device__ __forceinline__ uint32_t st_scan128(uint32_t meta, int r, int rtid, uint32_t val, uint32_t& total) {
++    const int rw = rtid >> 5, rl = rtid & 31;
++    uint32_t x = val;
++#pragma unroll
++    for (int off = 1; off < 32; off <<= 1) {
++        const uint32_t y = __shfl_up_sync(FULL, x, off);
++        if (rl >= off) x += y;
++    }
++    if (rl == 31) pf_sts32(meta + static_cast<uint32_t>(rw * 4), x);
++    st_bar(r);
++    const uint32_t w0 = pf_lds32(meta);
++    const uint32_t w1 = pf_lds32(meta + 4u);
++    const uint32_t w2 = pf_lds32(meta + 8u);
++    const uint32_t w3 = pf_lds32(meta + 12u);
++    total = w0 + w1 + w2 + w3;
++    const uint32_t woff = (rw == 0) ? 0u : (rw == 1 ? w0 : (rw == 2 ? (w0 + w1) : (w0 + w1 + w2)));
++    st_bar(r);
++    return woff + x - val;
++}
++
++__device__ __forceinline__ void st_radix_pick(uint32_t hist, uint32_t meta, int r, int rtid, uint32_t need,
++                                              uint32_t& digit_out, uint32_t& rem_out, bool& exact_out) {
++    const uint32_t d0 = static_cast<uint32_t>(255 - 2 * rtid);
++    const uint32_t d1 = d0 - 1u;
++    const uint32_t h0 = pf_lds32(hist + d0 * 4u);
++    const uint32_t h1 = pf_lds32(hist + d1 * 4u);
++    uint32_t tot = 0u;
++    const uint32_t prev = st_scan128(meta, r, rtid, h0 + h1, tot);
++    if (prev < need && prev + h0 >= need) {
++        const uint32_t rem = need - prev;
++        pf_sts32(meta + 16u, d0);
++        pf_sts32(meta + 20u, rem);
++        pf_sts32(meta + 24u, h0 == rem ? 1u : 0u);
++    } else if (prev + h0 < need && prev + h0 + h1 >= need) {
++        const uint32_t rem = need - (prev + h0);
++        pf_sts32(meta + 16u, d1);
++        pf_sts32(meta + 20u, rem);
++        pf_sts32(meta + 24u, h1 == rem ? 1u : 0u);
++    }
++    st_bar(r);
++    digit_out = pf_lds32(meta + 16u);
++    rem_out = pf_lds32(meta + 20u);
++    exact_out = pf_lds32(meta + 24u) != 0u;
++}
++
++__device__ __forceinline__ void st_score_key(float s, uint32_t j, uint32_t& us, uint32_t& up) {
++    int b = __float_as_int(s);
++    if (s == 0.0f) b = 0;
++    if (s != s) b = 0x7FC00000;
++    if (b < 0) b ^= 0x7FFFFFFF;
++    us = static_cast<uint32_t>(b) ^ 0x80000000u;
++    up = 0x7FFFFFFFu - j;
++}
++
++__device__ __forceinline__ bool st_gt(uint32_t as, uint32_t ap, uint32_t bs, uint32_t bp) {
++    return (as > bs) || (as == bs && ap > bp);
++}
++
++__device__ __forceinline__ void st_issue_cp(const StreamArgs& a, uint8_t* sm_u8, uint32_t sm_base, int t0, int hi) {
++    const int ft = pf_ftid();
++    const bool full = (t0 + ST_BT <= hi);
++    const bool bulk = full && (a.psh == 0 || a.psh >= 7) && ((reinterpret_cast<uintptr_t>(a.ik) & 15u) == 0u);
++    if (bulk) {
++        const long long p0 = a.psh > 0
++                                 ? (static_cast<long long>(a.pt[t0 >> a.psh]) << a.psh) + (t0 & ((1 << a.psh) - 1))
++                                 : static_cast<long long>(t0);
++        const uint8_t* src = a.ik + p0 * ST_IKB;
++        const uint32_t dst = sm_base + ST_SM_IKRAW;
++        tf_common::cp16z(dst + static_cast<uint32_t>(ft * 16), src + ft * 16, true);
++        tf_common::cp16z(dst + static_cast<uint32_t>((ft + 512) * 16), src + (ft + 512) * 16, true);
++        if (ft < 32) tf_common::cp16z(dst + static_cast<uint32_t>((ft + 1024) * 16), src + (ft + 1024) * 16, true);
++        return;
++    }
++#pragma unroll 1
++    for (int i = ft; i < ST_BT * (ST_IKB / 4); i += ST_NT) {
++        const int key = i / 33;
++        const int w = i - key * 33;
++        const int j = t0 + key;
++        if (j < hi) {
++            const long long phys = a.psh > 0
++                                       ? (static_cast<long long>(a.pt[j >> a.psh]) << a.psh) + (j & ((1 << a.psh) - 1))
++                                       : static_cast<long long>(j);
++            tf_common::cp4(sm_u8 + ST_SM_IKRAW + i * 4, a.ik + phys * ST_IKB + w * 4);
++        } else {
++            pf_sts32(sm_base + ST_SM_IKRAW + static_cast<uint32_t>(i * 4), 0u);
++        }
++    }
++}
++
++__device__ __forceinline__ void st_dequant_tile(uint32_t sm_base) {
++    const int ft = pf_ftid();
++    const int k_base = ft >> 3, l8 = ft & 7;
++#pragma unroll
++    for (int hk = 0; hk < 2; ++hk) {
++        const int key = k_base + hk * 64;
++        const uint32_t raw_row = sm_base + ST_SM_IKRAW + static_cast<uint32_t>(key * ST_IKB);
++        const float sc = pf_ldsf32(raw_row + 128u);
++#pragma unroll
++        for (int hc = 0; hc < 2; ++hc) {
++            const int c = hc * 8 + l8;
++            const uint32_t ra = raw_row + static_cast<uint32_t>(c * 8);
++            const uint32_t r0 = pf_lds32(ra);
++            const uint32_t r1 = pf_lds32(ra + 4u);
++            const uint4 out8 = make_uint4(deq2(r0 & 0xffffu, sc, sc), deq2(r0 >> 16, sc, sc),
++                                          deq2(r1 & 0xffffu, sc, sc), deq2(r1 >> 16, sc, sc));
++            pf_sts128(sm_base + ST_SM_IKBF + st_swz128(key, c), out8);
++        }
++    }
++}
++
++// Compact row r [0..n) -> [0..512) in place (aliases sm_S[r] as hist[256]); requires uniform n > ST_K.
++__device__ __forceinline__ void st_compact(uint32_t sm_base, int r, int rtid, uint32_t& n, uint32_t& thr_s,
++                                           uint32_t& thr_p) {
++    const uint32_t bs = sm_base + ST_SM_BUFS + static_cast<uint32_t>(r * ST_CAP * 4);
++    const uint32_t bp = sm_base + ST_SM_BUFP + static_cast<uint32_t>(r * ST_CAP * 4);
++    const uint32_t hist = sm_base + ST_SM_S + static_cast<uint32_t>(r * 1024);
++    const uint32_t meta = sm_base + ST_SM_META + static_cast<uint32_t>(r * 64);
++
++    uint32_t pref_s = 0u, mask_s = 0u, need = static_cast<uint32_t>(ST_K);
++    bool exact = false;
++#pragma unroll 1
++    for (int shift = 24; shift >= 0; shift -= 8) {
++        pf_sts32(hist + static_cast<uint32_t>(rtid * 4), 0u);
++        pf_sts32(hist + static_cast<uint32_t>((rtid + 128) * 4), 0u);
++        st_bar(r);
++        for (int k = 0; k < 8; ++k) {
++            const uint32_t i = static_cast<uint32_t>(k * 128 + rtid);
++            if (i < n) {
++                const uint32_t u = pf_lds32(bs + i * 4u);
++                if ((u & mask_s) == pref_s) st_sm_inc(hist + ((u >> shift) & 255u) * 4u);
++            }
++        }
++        st_bar(r);
++        uint32_t d = 0u, rem = 0u;
++        st_radix_pick(hist, meta, r, rtid, need, d, rem, exact);
++        pref_s |= d << shift;
++        mask_s |= 255u << shift;
++        need = rem;
++        if (exact) break;
++    }
++
++    uint32_t pref_p = 0u, mask_p = 0u;
++    if (!exact) {
++#pragma unroll 1
++        for (int shift = 24; shift >= 0; shift -= 8) {
++            pf_sts32(hist + static_cast<uint32_t>(rtid * 4), 0u);
++            pf_sts32(hist + static_cast<uint32_t>((rtid + 128) * 4), 0u);
++            st_bar(r);
++            for (int k = 0; k < 8; ++k) {
++                const uint32_t i = static_cast<uint32_t>(k * 128 + rtid);
++                if (i < n && pf_lds32(bs + i * 4u) == pref_s) {
++                    const uint32_t p = pf_lds32(bp + i * 4u);
++                    if ((p & mask_p) == pref_p) st_sm_inc(hist + ((p >> shift) & 255u) * 4u);
++                }
++            }
++            st_bar(r);
++            uint32_t d = 0u, rem = 0u;
++            bool ex_p = false;
++            st_radix_pick(hist, meta, r, rtid, need, d, rem, ex_p);
++            pref_p |= d << shift;
++            mask_p |= 255u << shift;
++            need = rem;
++            if (ex_p) break;
++        }
++    }
++
++    // Load into registers (dots is dead) before overwriting sm_bufs/sm_bufp[0..512) in place.
++    uint32_t us[8], up[8];
++    uint32_t kmask = 0u;
++#pragma unroll
++    for (int k = 0; k < 8; ++k) {
++        const uint32_t i = static_cast<uint32_t>(k * 128 + rtid);
++        if (i < n) {
++            const uint32_t u = pf_lds32(bs + i * 4u);
++            const uint32_t p = pf_lds32(bp + i * 4u);
++            us[k] = u;
++            up[k] = p;
++            if ((u > pref_s) || (u == pref_s && p >= pref_p)) kmask |= 1u << k;
++        } else {
++            us[k] = 0u;
++            up[k] = 0u;
++        }
++    }
++    uint32_t tot = 0u;
++    uint32_t dst = st_scan128(meta, r, rtid, static_cast<uint32_t>(__popc(kmask)), tot);
++#pragma unroll
++    for (int k = 0; k < 8; ++k) {
++        if ((kmask >> k) & 1u) {
++            pf_sts32(bs + dst * 4u, us[k]);
++            pf_sts32(bp + dst * 4u, up[k]);
++            ++dst;
++        }
++    }
++    st_bar(r);
++    n = static_cast<uint32_t>(ST_K);
++    thr_s = pref_s;
++    thr_p = pref_p;
++}
++
++__device__ __forceinline__ void stream_topk_body(StreamArgs a) {
++    extern __shared__ __align__(16) uint4 sm_raw[];
++    uint8_t* sm_u8 = reinterpret_cast<uint8_t*>(sm_raw);
++    const uint32_t sm_base = static_cast<uint32_t>(__cvta_generic_to_shared(sm_raw));
++    const int r0 = static_cast<int>(blockIdx.x) * ST_RB;
++    const int c = static_cast<int>(blockIdx.y);
++    const int q0 = a.pos[0] + r0;
++    const int lo = static_cast<int>(static_cast<long long>(c) * a.split_keys);
++    const int split_end = lo + a.split_keys;
++    const int h0 = min(split_end, (q0 + 1) / a.ratio);
++    const int h1 = (r0 + 1 < a.R) ? min(split_end, (q0 + 2) / a.ratio) : lo;
++    const int h2 = (r0 + 2 < a.R) ? min(split_end, (q0 + 3) / a.ratio) : lo;
++    const int h3 = (r0 + 3 < a.R) ? min(split_end, (q0 + 4) / a.ratio) : lo;
++    const int hi = max(max(h0, h1), max(h2, h3));
++
++    if (hi > lo) {
++        st_issue_cp(a, sm_u8, sm_base, lo, hi);
++        tf_common::cp_commit();
++    }
++
++    uint32_t qf[8][4];
++    if (hi > lo) {
++        const uint64_t evict_pol = tf_common::l2_evict_first_policy();
++        const int ft = pf_ftid();
++        const int r_in = ft >> 4, cc = ft & 15;
++#pragma unroll
++        for (int blk = 0; blk < 4; ++blk) {
++            const int mr = blk * 32 + r_in;
++            const int rg = min(r0 + (mr >> 5), a.R - 1);
++            const uint4* q4 = reinterpret_cast<const uint4*>(
++                a.qi + (static_cast<long long>(rg) * ST_H + (mr & 31)) * ST_D);
++            pf_sts128(sm_base + ST_SM_IKBF + st_swz128(mr, cc), tf_common::ld_global_l2(q4 + cc, evict_pol));
++        }
++        if (ft < ST_RB * ST_H) {
++            const int rg = min(r0 + (ft >> 5), a.R - 1);
++            const float ws = __int_as_float(0x3E3504F3); // 1 / sqrt(32)
++            pf_stsf32(sm_base + ST_SM_W + static_cast<uint32_t>(ft * 4),
++                      __fmul_rn(a.w[static_cast<long long>(rg) * a.w_stride + (ft & 31)], ws));
++        }
++        __syncthreads();
++        const int fw = ft >> 5, fl = ft & 31;
++        const int wm = fw >> 1;
++        const int qr = 16 * wm + ((fl >> 3) & 1) * 8 + (fl & 7);
++        const int q_sub = fl >> 4;
++#pragma unroll
++        for (int s = 0; s < 8; ++s) {
++            qmm_frag::ldmatrix4(qf[s], sm_base + ST_SM_IKBF + st_swz128(qr, s * 2 + q_sub));
++        }
++        tf_common::cp_wait<0>();
++        asm volatile("" ::: "memory");
++        __syncthreads();
++        st_dequant_tile(sm_base);
++        __syncthreads();
++    }
++
++    uint32_t n = 0u, thr_s = 0u, thr_p = 0u;
++    const int my_r = pf_ftid() >> 7;
++    const int my_hi = (my_r == 0) ? h0 : (my_r == 1 ? h1 : (my_r == 2 ? h2 : h3));
++    const bool my_live = (r0 + my_r < a.R);
++
++#pragma unroll 1
++    for (int t0 = lo; t0 < hi; t0 += ST_BT) {
++        const bool has_nxt = (t0 + ST_BT < hi);
++        if (has_nxt) {
++            st_issue_cp(a, sm_u8, sm_base, t0 + ST_BT, hi);
++            tf_common::cp_commit();
++        }
++        {
++            const int ft = pf_ftid(), fw = ft >> 5, fl = ft & 31;
++            const int wn = fw & 1;
++            const int kr_lo = (fl >> 4) * 8 + (fl & 7);
++            const int k_sub = (fl >> 3) & 1;
++            float dots[8][4];
++#pragma unroll
++            for (int s = 0; s < 8; ++s) {
++#pragma unroll
++                for (int nblk = 0; nblk < 4; ++nblk) {
++                    uint32_t kb[4];
++                    qmm_frag::ldmatrix4(kb, sm_base + ST_SM_IKBF + st_swz128(wn * 64 + nblk * 16 + kr_lo, s * 2 + k_sub));
++                    if (s == 0) {
++                        qmm_frag::mma0(dots[2 * nblk], qf[s], kb[0], kb[1]);
++                        qmm_frag::mma0(dots[2 * nblk + 1], qf[s], kb[2], kb[3]);
++                    } else {
++                        qmm_frag::mma(dots[2 * nblk], qf[s], kb[0], kb[1]);
++                        qmm_frag::mma(dots[2 * nblk + 1], qf[s], kb[2], kb[3]);
++                    }
++                }
++            }
++            const int wm = fw >> 1, rr = wm >> 1, hh = wm & 1;
++            const int g = fl >> 2, tq = fl & 3;
++            const float w0 = pf_ldsf32(sm_base + ST_SM_W + static_cast<uint32_t>((rr * 32 + hh * 16 + g) * 4));
++            const float w1 = pf_ldsf32(sm_base + ST_SM_W + static_cast<uint32_t>((rr * 32 + hh * 16 + g + 8) * 4));
++            const float sc = __int_as_float(0x3DB504F3); // 1 / sqrt(128)
++            const uint32_t s_row = sm_base + ST_SM_S + static_cast<uint32_t>((rr * 2 + hh) * 512 + (wn * 64 + 2 * tq) * 4);
++#pragma unroll
++            for (int n8 = 0; n8 < 8; ++n8) {
++                float v0 = __fadd_rn(__fmul_rn(w0, fmaxf(__fmul_rn(dots[n8][0], sc), 0.0f)),
++                                     __fmul_rn(w1, fmaxf(__fmul_rn(dots[n8][2], sc), 0.0f)));
++                float v1 = __fadd_rn(__fmul_rn(w0, fmaxf(__fmul_rn(dots[n8][1], sc), 0.0f)),
++                                     __fmul_rn(w1, fmaxf(__fmul_rn(dots[n8][3], sc), 0.0f)));
++#pragma unroll
++                for (int off = 16; off >= 4; off >>= 1) {
++                    v0 = __fadd_rn(v0, __shfl_xor_sync(FULL, v0, off));
++                    v1 = __fadd_rn(v1, __shfl_xor_sync(FULL, v1, off));
++                }
++                if (g == 0) {
++                    pf_sts64(s_row + static_cast<uint32_t>(n8 * 32),
++                             make_uint2(__float_as_uint(v0), __float_as_uint(v1)));
++                }
++            }
++        }
++        if (has_nxt) {
++            tf_common::cp_wait<0>();
++            asm volatile("" ::: "memory");
++        }
++        __syncthreads();
++
++        if (has_nxt) st_dequant_tile(sm_base);
++
++        if (my_live) {
++            const int ft = pf_ftid(), r = ft >> 7, rtid = ft & 127;
++            const int j = t0 + rtid;
++            const bool ok = (j < my_hi);
++            const uint32_t s_base = sm_base + ST_SM_S + static_cast<uint32_t>(r * 1024 + rtid * 4);
++            const float sv = ok ? __fadd_rn(pf_ldsf32(s_base), pf_ldsf32(s_base + 512u)) : -INFINITY;
++            uint32_t us = 0u, up = 0u;
++            st_score_key(sv, static_cast<uint32_t>(j), us, up);
++            const uint32_t meta = sm_base + ST_SM_META + static_cast<uint32_t>(r * 64);
++            bool m = ok && st_gt(us, up, thr_s, thr_p);
++            uint32_t cnt = 0u;
++            uint32_t off = st_scan128(meta, r, rtid, m ? 1u : 0u, cnt);
++            if (n + cnt > static_cast<uint32_t>(ST_CAP)) {
++                st_compact(sm_base, r, rtid, n, thr_s, thr_p);
++                m = ok && st_gt(us, up, thr_s, thr_p);
++                off = st_scan128(meta, r, rtid, m ? 1u : 0u, cnt);
++            }
++            if (cnt > 0u) {
++                if (m) {
++                    const uint32_t idx = (n + off) * 4u;
++                    pf_sts32(sm_base + ST_SM_BUFS + static_cast<uint32_t>(r * ST_CAP * 4) + idx, us);
++                    pf_sts32(sm_base + ST_SM_BUFP + static_cast<uint32_t>(r * ST_CAP * 4) + idx, up);
++                }
++                n += cnt;
++            }
++        }
++        if (has_nxt) __syncthreads();
++    }
++
++    if (my_live) {
++        const int ft = pf_ftid(), r = ft >> 7, rtid = ft & 127;
++        st_bar(r);
++        if (n > static_cast<uint32_t>(ST_K)) st_compact(sm_base, r, rtid, n, thr_s, thr_p);
++        long long* dst = a.buf + (static_cast<long long>(r0 + r) * a.nsplit + c) * ST_CAP;
++        const uint32_t bs = sm_base + ST_SM_BUFS + static_cast<uint32_t>(r * ST_CAP * 4);
++        const uint32_t bp = sm_base + ST_SM_BUFP + static_cast<uint32_t>(r * ST_CAP * 4);
++        const uint32_t keep_n = n;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const uint32_t i = static_cast<uint32_t>(k * 128 + rtid);
++            if (i < keep_n) {
++                const uint32_t u = pf_lds32(bs + i * 4u);
++                const uint32_t p = pf_lds32(bp + i * 4u);
++                dst[i] = static_cast<long long>((static_cast<unsigned long long>(u ^ 0x80000000u) << 32) |
++                                                static_cast<unsigned long long>(p));
++            } else {
++                dst[i] = ST_KEY_NONE;
++            }
++        }
++    }
++}
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index f2083098a2..6503823380 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -130,6 +130,7 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn16split_rot_kernelILi4ELb1ELb0ELi4EEEvNS_4ArgsENS_5RotInE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn16split_rot_kernelILi4ELb1ELb0ELi4EEEvNS_4ArgsENS_5RotInE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_pf_swa", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_pf_swa", .threads = 512, .dynamic = 87296, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_pf_comp", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_pf_comp", .threads = 512, .dynamic = 87296, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn tf_dsv41_stream_topk_rb4", .image = "dsv41_attn", .symbol = "tf_dsv41_stream_topk_rb4", .threads = 512, .dynamic = 87296, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_topk _ZN10dsv41_topk11topk_kernelENS_4ArgsE", .image = "dsv41_topk", .symbol = "_ZN10dsv41_topk11topk_kernelENS_4ArgsE", .threads = 512, .dynamic = 63488, .cluster = 8, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 64, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_topk_b _ZN10dsv41_topk13topk_b_kernelENS_4ArgsE", .image = "dsv41_topk_b", .symbol = "_ZN10dsv41_topk13topk_b_kernelENS_4ArgsE", .threads = 512, .dynamic = 63488, .cluster = 8, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 72, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_topk_b _ZN10dsv41_topk20topk_b_stream_kernelENS_4ArgsE", .image = "dsv41_topk_b", .symbol = "_ZN10dsv41_topk20topk_b_stream_kernelENS_4ArgsE", .threads = 512, .dynamic = 0, .cluster = 8, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 72, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/block_prefill_select.zig b/zig/src/families/deepseek_v41/block_prefill_select.zig
+index e556626162..58f658cf7c 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_select.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_select.zig
+@@ -230,6 +230,15 @@ pub fn streamSelect(s: *Seg, src: u32, ratio: i64, topk: i64, out: Arg, mine: [2
+         const nk = @max(@divFloor(e.start + a + rows, ratio), 1);
+         const ns = longpf.splits(nk);
+         const buf = try e.buf("L.ix.stream", .{}, .i64, &.{ rows, ns, 2 * topk });
++        if (e.o.attn_pf_cuda and e.o.stream_rb == 4 and IH == 32 and ID == 128 and topk == 512 and ratio == 2 and
++            (spg.psh == 0 or (spg.psh < 31 and spg.pt != .none)))
++        {
++            const qi = try e.view(.{ .buf = "L.qi" }, .bf16, &.{ rows, IH, ID }, &.{ IH * ID, ID, 1 }, (e.row0 + a) * IH * ID * 2);
++            const w = try e.view(.{ .buf = "L.ix_w" }, .f32, &.{ rows, IH }, &.{ IH, 1 }, (e.row0 + a) * IH * 4);
++            try e.ext("tf_dsv41_attn_cuda_v1.stream_topk", &.{ qi, w, try indexKeys(e, src), p, spg.pt, buf, .{ .i = spg.psh }, .{ .i = longpf.split_keys }, .{ .i = ratio } });
++            try e.glue("stream_merge", &.{ buf, try rowsOf(e, out, .i32, a, rows, topk), .{ .i = topk }, try e.buf("L.ix.keys", .{}, .i64, &.{ rows, ns * topk }) });
++            continue;
++        }
+         if (e.o.stream_rb == 1 or e.o.stream_rb == 2 or e.o.stream_rb == 4) {
+             // TF_DSV41_STREAM_RB: `_stream_pf` (1) or `_stream_rb<N>`, N rows a program (same buffers and merge)
+             const rb = e.o.stream_rb;
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 3dece2ea02..e25908dd87 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -133,6 +133,7 @@ pub fn attnRot(f: dk.attn_rot.Rot) void {
+ pub fn attnPf(f: dk.attn_pf.Set) void {
+     note(f.swa, dk.attn_pf.NT, dk.attn_pf.smem, 1);
+     note(f.comp, dk.attn_pf.NT, dk.attn_pf.smem, 1);
++    note(f.stream, dk.attn_pf.stream.NT, dk.attn_pf.stream.smem, 1);
+ }
+ pub fn pfdFp8(f: dk.pfd_fp8.Set) void {
+     const p = dk.ops.pfd;
+diff --git a/zig/src/families/deepseek_v41/kernels_attn_pf.zig b/zig/src/families/deepseek_v41/kernels_attn_pf.zig
+index 92da2d21de..bdb974327b 100644
+--- a/zig/src/families/deepseek_v41/kernels_attn_pf.zig
++++ b/zig/src/families/deepseek_v41/kernels_attn_pf.zig
+@@ -3,6 +3,7 @@
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const ops = @import("kernels_ops.zig");
++pub const stream = @import("kernels_attn_stream.zig");
+ const fitShared = cuda.qlinear.block.experts.fitShared;
+ 
+ pub const name: [:0]const u8 = "TF_DSV41_ATTN_PF_CUDA";
+@@ -59,13 +60,14 @@ pub fn knob(raw: ?[]const u8) !bool {
+ pub const Set = struct {
+     swa: cuda.Function,
+     comp: cuda.Function,
++    stream: cuda.Function,
+ 
+     pub fn resolve(m_attn: cuda.Module, optin: u32) !Set {
+         const swa = try m_attn.function(swa_symbol);
+         if (!try fitShared(swa, swa_symbol, smem, optin)) return error.SharedMemoryTooSmall;
+         const comp = try m_attn.function(comp_symbol);
+         if (!try fitShared(comp, comp_symbol, smem, optin)) return error.SharedMemoryTooSmall;
+-        return .{ .swa = swa, .comp = comp };
++        return .{ .swa = swa, .comp = comp, .stream = try stream.resolve(m_attn, optin) };
+     }
+ };
+ 
+@@ -94,6 +96,7 @@ pub fn launch(o: ops.Ops, set: ?Set, a: Args, comp: bool) !void {
+ }
+ 
+ test "attn_pf: ABI layout, SMEM bound, symbols, knob and argument validation" {
++    _ = stream;
+     const t = std.testing;
+     try t.expectEqual(@as(usize, 176), @sizeOf(Args));
+     try t.expectEqual(@as(u32, 87296), smem);
+diff --git a/zig/src/families/deepseek_v41/kernels_attn_stream.zig b/zig/src/families/deepseek_v41/kernels_attn_stream.zig
+new file mode 100644
+index 0000000000..01fbef9cec
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kernels_attn_stream.zig
+@@ -0,0 +1,110 @@
++//! Opt-in native CUDA streaming top-k indexer (attn_pf_stream.cuh in dsv41_attn, TF_DSV41_ATTN_PF_CUDA + STREAM_RB=4).
++
++const std = @import("std");
++const cuda = @import("cuda");
++const ops = @import("kernels_ops.zig");
++const fitShared = cuda.qlinear.block.experts.fitShared;
++
++pub const symbol: [:0]const u8 = "tf_dsv41_stream_topk_rb4";
++pub const NT: u32 = 512;
++pub const RB: u32 = 4;
++pub const H: u32 = 32;
++pub const D: u32 = 128;
++pub const K: u32 = 512;
++pub const CAP: u32 = 1024;
++pub const BT: u32 = 128;
++pub const IKB: u32 = 132;
++pub const smem: u32 = 87296; // IKBF 32768 + IKRAW 16896 + S/hist 4096 + BUFS/P 32768 + W 512 + meta 256
++
++pub const Error = error{ Shape, SharedMemoryTooSmall };
++
++/// ABI mirror of dsv41_attn::StreamArgs in attn_pf_stream.cuh.
++pub const Args = extern struct {
++    qi: u64 = 0,
++    w: u64 = 0,
++    ik: u64 = 0,
++    pos: u64 = 0,
++    pt: u64 = 0,
++    buf: u64 = 0,
++    w_stride: i64 = 0,
++    R: c_int = 0,
++    nsplit: c_int = 0,
++    psh: c_int = 0,
++    split_keys: c_int = 0,
++    ratio: c_int = 0,
++    _pad: c_int = 0,
++};
++
++comptime {
++    std.debug.assert(@sizeOf(Args) == 80);
++    std.debug.assert(@offsetOf(Args, "w_stride") == 48 and @offsetOf(Args, "R") == 56 and @offsetOf(Args, "ratio") == 72);
++    std.debug.assert(smem <= 101376 and smem % 128 == 0);
++}
++
++pub fn resolve(m_attn: cuda.Module, optin: u32) !cuda.Function {
++    const fun = try m_attn.function(symbol);
++    if (!try fitShared(fun, symbol, smem, optin)) return error.SharedMemoryTooSmall;
++    return fun;
++}
++
++pub fn validate(a: Args) Error!void {
++    if (a.R < 1 or a.nsplit < 1 or a.ratio < 1 or a.w_stride < H) return error.Shape;
++    if (a.split_keys < BT or (a.split_keys & @as(c_int, @intCast(BT - 1))) != 0) return error.Shape;
++    if (a.psh < 0 or a.psh >= 31 or (a.psh > 0 and a.pt == 0)) return error.Shape;
++    if (a.qi == 0 or a.w == 0 or a.ik == 0 or a.pos == 0 or a.buf == 0) return error.Shape;
++    if ((a.qi & 15) != 0 or (a.w & 3) != 0 or (a.ik & 3) != 0 or (a.pos & 3) != 0 or (a.buf & 7) != 0) return error.Shape;
++}
++
++pub fn launch(o: ops.Ops, fun: cuda.Function, a: Args) !void {
++    try validate(a);
++    var args: cuda.Args = .{};
++    args.add(a);
++    const R: usize = @intCast(a.R);
++    const ns: usize = @intCast(a.nsplit);
++    try o.go(fun, .{ (R + RB - 1) / RB, ns, 1 }, NT, smem, null, &args);
++}
++
++test "attn_pf_stream: ABI layout, SMEM bound, symbol and argument validation" {
++    const t = std.testing;
++    try t.expectEqual(@as(usize, 80), @sizeOf(Args));
++    try t.expectEqual(@as(u32, 87296), smem);
++    try t.expectEqualStrings("tf_dsv41_stream_topk_rb4", symbol);
++    const base: Args = .{
++        .qi = 0x100,
++        .w = 0x200,
++        .ik = 0x300,
++        .pos = 0x400,
++        .pt = 0x500,
++        .buf = 0x600,
++        .w_stride = 32,
++        .R = 4032,
++        .nsplit = 5,
++        .psh = 7,
++        .split_keys = 16384,
++        .ratio = 2,
++    };
++    try validate(base);
++    var ok_4b = base;
++    ok_4b.ik = 0x304;
++    ok_4b.pt = 0;
++    ok_4b.psh = 0;
++    try validate(ok_4b);
++    var bad = base;
++    bad.qi = 0x108;
++    try t.expectError(error.Shape, validate(bad));
++    bad = base;
++    bad.ik = 0x302;
++    try t.expectError(error.Shape, validate(bad));
++    bad = base;
++    bad.split_keys = 100;
++    try t.expectError(error.Shape, validate(bad));
++    bad = base;
++    bad.pt = 0;
++    try t.expectError(error.Shape, validate(bad));
++    bad = base;
++    bad.w_stride = 16;
++    try t.expectError(error.Shape, validate(bad));
++    bad = base;
++    bad.ratio = 0;
++    try t.expectError(error.Shape, validate(bad));
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index 591148a12a..f3ac5924be 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -197,6 +197,7 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
+     if (is(ext, "tf_dsv41_x3gm_v1")) return x3gmExt(k.experts(s), func, args, kwargs, k.gm_v3, k.gm_fp8);
+     if (is(ext, "tf_dsv41_x3ld_epi_v1")) return x3ldEpiExt(k.experts(s), func, args, kwargs);
+     if (is(ext, "tf_dsv41_attn_cuda_v1") and is(func, "pf")) return replay_ops.attnPfExt(k.others(s), k.attn_pf, args, kwargs);
++    if (is(ext, "tf_dsv41_attn_cuda_v1") and is(func, "stream_topk")) return replay_ops.streamTopkExt(k.others(s), k.attn_pf, args, kwargs);
+     if (is(ext, "tf_dsv41_attn_cuda_v1")) return attnExt(k.others(s), func, args, kwargs, k.attn_swa_direct);
+     if (is(ext, "tf_dsv41_topk_b_v1") and is(func, "topk")) return topkCall(k.others(s), args, kwargs, true);
+     if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "run")) return mhcRun(k.others(s), args, kwargs);
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index 20f4269e01..094a26b50f 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -151,6 +151,24 @@ pub fn attnPfExt(o: ops.Ops, set: ?attn_pf.Set, args: []const Arg, kwargs: []con
+     return true;
+ }
+ 
++/// tf_dsv41_attn_cuda_v1.stream_topk (attn_pf_stream.cuh): native CUDA RB=4 streaming top-k indexer.
++pub fn streamTopkExt(o: ops.Ops, set: ?attn_pf.Set, args: []const Arg, kwargs: []const Kw) !bool {
++    const s = set orelse return error.AttnPfNotLoaded;
++    const st = attn_pf.stream;
++    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "qi", "w", "ik", "pos", "pt", "buf", "psh", "split_keys", "ratio" } };
++    const qi = try c.tensor(0);
++    const w = try c.tensor(1);
++    const ik = try c.tensor(2);
++    const pos = try c.tensor(3);
++    const buf = try c.tensor(5);
++    const R = try dim(qi, 0);
++    if (qi.dtype != .bf16 or try dim(qi, 1) != st.H or try dim(qi, 2) != st.D or qi.stride.len != 3 or qi.stride[0] != st.H * st.D or qi.stride[1] != st.D or qi.stride[2] != 1) return error.WrongArgument;
++    if (w.dtype != .f32 or try dim(w, 0) != R or try dim(w, 1) != st.H or w.stride.len != 2 or w.stride[1] != 1) return error.WrongArgument;
++    if (ik.dtype != .u8 or ik.stride.len < 2 or ik.stride[0] != st.IKB or ik.stride[1] != 1 or pos.dtype != .i32 or buf.dtype != .i64 or try dim(buf, 0) != R or try dim(buf, 2) != st.CAP) return error.WrongArgument;
++    try st.launch(o, s.stream, .{ .qi = tp(qi), .w = tp(w), .ik = tp(ik), .pos = tp(pos), .pt = try c.ptrOrNull(4), .buf = tp(buf), .w_stride = w.stride[0], .R = @intCast(R), .nsplit = @intCast(try dim(buf, 1)), .psh = @intCast(try c.int(6)), .split_keys = @intCast(try c.int(7)), .ratio = @intCast(try c.int(8)) });
++    return true;
++}
++
+ /// The attention call's rsuh (each wo_a group's suh), rxh (fp16) and rxh_off: rot_in's arguments for the same rows.
+ fn rotIn(c: Call, a: ops.attn.Args) !attn_rot.RotIn {
+     const suh = try c.list(25);
+diff --git a/zig/src/families/deepseek_v41/streamrb_test.zig b/zig/src/families/deepseek_v41/streamrb_test.zig
+index 5630e96be1..152197574f 100644
+--- a/zig/src/families/deepseek_v41/streamrb_test.zig
++++ b/zig/src/families/deepseek_v41/streamrb_test.zig
+@@ -91,3 +91,30 @@ test "TF_DSV41_STREAM_RB on the long-context prefill: _stream_rb<N> in place of
+         }
+     };
+ }
++
++test "TF_DSV41_ATTN_PF_CUDA + TF_DSV41_STREAM_RB=4 emits native stream_topk with identical buf and merge" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const aa = arena.allocator();
++    const cfg: Config = .{};
++    var w: block.Widths = .{};
++    try check.parseDense(aa, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(aa, &w, @embedFile("fixtures/expert-k2.txt"));
++    var enc: [21]u32 = undefined;
++    for (&enc, 0..) |*l, i| l.* = @intCast(i);
++    var o: block.Options = .{ .gm_v2 = .one, .limit = 1 << 20, .rope_rows = (1 << 20) + 2048, .index_budget = 64 << 20, .attn_pf_cuda = true, .stream_rb = 4 };
++    const on = try bp.emitReplay(aa, &cfg, &w, o, &enc, 2048, 2 * 4096, .encoder);
++    var native: usize = 0;
++    var triton_rb4: usize = 0;
++    for (on) |c| {
++        if (std.mem.eql(u8, c.name, "tf_dsv41_attn_cuda_v1.stream_topk")) native += 1;
++        if (std.mem.eql(u8, c.name, "_stream_rb4")) triton_rb4 += 1;
++    }
++    try testing.expect(native > 0);
++    try testing.expectEqual(@as(usize, 0), triton_rb4);
++    o.stream_rb = 2;
++    const rb2 = try bp.emitReplay(aa, &cfg, &w, o, &enc, 2048, 2 * 4096, .encoder);
++    var seen_rb2: usize = 0;
++    for (rb2) |c| seen_rb2 += @intFromBool(std.mem.eql(u8, c.name, "_stream_rb2"));
++    try testing.expectEqual(native, seen_rb2);
++}

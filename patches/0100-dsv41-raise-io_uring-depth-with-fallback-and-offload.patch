@@ -1,0 +1,415 @@
+From e74b41632a1ca3d7d9dc658d8b3c2208d15ef60b Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:31:32 +0700
+Subject: [PATCH 100/106] dsv41: raise io_uring depth with fallback and offload
+ bulk Gate.issue
+
+---
+ .../deepseek_v41/engram_dedup_test.zig        |  19 +++
+ zig/src/families/deepseek_v41/engram_gate.zig |  83 ++++++++-
+ .../deepseek_v41/engram_gate_test.zig         | 158 ++++++++++++++++++
+ zig/src/families/deepseek_v41/engram_io.zig   |   2 +-
+ .../deepseek_v41/engram_rows_linux.zig        |  13 +-
+ .../families/deepseek_v41/forward_engram.zig  |   5 +
+ 6 files changed, 272 insertions(+), 8 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/engram_gate_test.zig
+
+diff --git a/zig/src/families/deepseek_v41/engram_dedup_test.zig b/zig/src/families/deepseek_v41/engram_dedup_test.zig
+index 84c11da2c2..be8c8ec5fc 100644
+--- a/zig/src/families/deepseek_v41/engram_dedup_test.zig
++++ b/zig/src/families/deepseek_v41/engram_dedup_test.zig
+@@ -519,4 +519,23 @@ test "engram_rows_linux: fused settle, parallel eviction, >64 pending batches, a
+         const rec = raw_file[er.header_bytes + k * er.row_bytes ..][0..er.row_bytes];
+         for (0..32) |j| try t.expectEqual(rp.lut[@as(usize, rec[256]) << 8 | rec[j]], out70[p * 32 + j]);
+     }
++    // Larger io_uring ring falls back cleanly to >=256 and 256-entry ring still drains mid-batch SubmissionQueueFull.
++    if (try openRows(a, io, &tmp, .uring, 4096, "0")) |ru| {
++        defer ru.close();
++        try t.expect(ru.ring.?.sq.sqes.len >= 256);
++        ru.ring.?.deinit();
++        ru.ring = try std.os.linux.IoUring.init(256, 0);
++        const n_ext: usize = 300;
++        var eids: [n_ext]i64 = undefined;
++        for (&eids, 0..) |*x, i| x.* = @intCast(lo + i * 20);
++        const eout = try a.alloc(u16, n_ext * 32);
++        defer a.free(eout);
++        try ru.rows(0, &eids, 32, eout);
++        try t.expectEqual(@as(u32, 0), ru.ring.?.cq.overflow.*);
++        for (eids, 0..) |id, p| {
++            const k: usize = @intCast(@as(u64, @intCast(id)) - lo);
++            const rec = raw_file[er.header_bytes + k * er.row_bytes ..][0..er.row_bytes];
++            for (0..32) |j| try t.expectEqual(ru.lut[@as(usize, rec[256]) << 8 | rec[j]], eout[p * 32 + j]);
++        }
++    }
+ }
+diff --git a/zig/src/families/deepseek_v41/engram_gate.zig b/zig/src/families/deepseek_v41/engram_gate.zig
+index bb830f1010..f1af7fa7ff 100644
+--- a/zig/src/families/deepseek_v41/engram_gate.zig
++++ b/zig/src/families/deepseek_v41/engram_gate.zig
+@@ -11,6 +11,8 @@ pub const ctl_want = 0;
+ pub const ctl_ready = 1;
+ pub const ctl_err = 7;
+ pub const ctl_n = 8;
++pub const async_issue_min: usize = 512;
++pub const max_queued_issues: usize = 8;
+ 
+ pub const Settings = struct {
+     on: bool = false,
+@@ -40,6 +42,8 @@ const Job = struct {
+     tails: []u32,
+     /// per item: ids and tail lengths
+     lens: []u32,
++    issue_li: u32 = 0,
++    issue_idx: []i64 = &.{},
+     finished: bool = false,
+     failed: ?anyerror = null,
+ 
+@@ -47,6 +51,7 @@ const Job = struct {
+         a.free(j.ids);
+         a.free(j.tails);
+         a.free(j.lens);
++        if (j.issue_idx.len > 0) a.free(j.issue_idx);
+         a.destroy(j);
+     }
+ 
+@@ -91,6 +96,8 @@ pub const Gate = struct {
+     work: std.c.pthread_cond_t = .{},
+     done: std.c.pthread_cond_t = .{},
+     jobs: std.ArrayList(*Job) = .empty,
++    queued_issues: usize = 0,
++    urgent: u32 = 0,
+     stop: bool = false,
+     thread: ?std.Thread = null,
+     seq: u64 = 0,
+@@ -237,6 +244,51 @@ pub const Gate = struct {
+         _ = std.c.pthread_cond_broadcast(&g.work);
+     }
+ 
++    fn pushIssue(g: *Gate, li: usize, idx: []const i64) bool {
++        const copy = g.a.dupe(i64, idx) catch return false;
++        const j = g.a.create(Job) catch {
++            g.a.free(copy);
++            return false;
++        };
++        j.* = .{ .seq = 0, .n = 0, .fill = 0, .ids = &.{}, .tails = &.{}, .lens = &.{}, .issue_li = @intCast(li), .issue_idx = copy };
++        var dropped: ?*Job = null;
++        _ = std.c.pthread_mutex_lock(&g.mu);
++        if (g.stop) {
++            _ = std.c.pthread_mutex_unlock(&g.mu);
++            j.free(g.a);
++            return true;
++        }
++        if (g.queued_issues >= max_queued_issues) {
++            for (g.jobs.items, 0..) |it, i| if (it.seq == 0 and it.issue_idx.len > 0) {
++                dropped = g.jobs.orderedRemove(i);
++                g.queued_issues -= 1;
++                break;
++            };
++        }
++        g.jobs.append(g.a, j) catch {
++            _ = std.c.pthread_mutex_unlock(&g.mu);
++            if (dropped) |d| d.free(g.a);
++            j.free(g.a);
++            return false;
++        };
++        g.queued_issues += 1;
++        _ = std.c.pthread_cond_broadcast(&g.work);
++        _ = std.c.pthread_mutex_unlock(&g.mu);
++        if (dropped) |d| d.free(g.a);
++        return true;
++    }
++
++    fn nextJob(g: *Gate) ?*Job {
++        for (g.jobs.items, 0..) |j, i| if (j.seq != 0) return g.jobs.orderedRemove(i);
++        if (g.stop or g.urgent > 0) return null;
++        for (g.jobs.items, 0..) |j, i| if (j.issue_idx.len == 0) return g.jobs.orderedRemove(i);
++        if (g.jobs.items.len > 0) {
++            g.queued_issues -= 1;
++            return g.jobs.orderedRemove(0);
++        }
++        return null;
++    }
++
+     /// Reads ahead of a window (a commit's bonus row, a pass's drafts): cache only, nothing published.
+     pub fn warm(g: *Gate, items: []const Item) void {
+         const j = g.job(0, items, 0) catch return;
+@@ -325,12 +377,14 @@ pub const Gate = struct {
+     fn loop(g: *Gate) void {
+         while (true) {
+             _ = std.c.pthread_mutex_lock(&g.mu);
+-            while (g.jobs.items.len == 0 and !g.stop) _ = std.c.pthread_cond_wait(&g.work, &g.mu);
+-            if (g.jobs.items.len == 0) {
+-                _ = std.c.pthread_mutex_unlock(&g.mu);
+-                return;
+-            }
+-            const j = g.jobs.orderedRemove(0);
++            const j: *Job = while (true) {
++                if (g.nextJob()) |picked| break picked;
++                if (g.stop) {
++                    _ = std.c.pthread_mutex_unlock(&g.mu);
++                    return;
++                }
++                _ = std.c.pthread_cond_wait(&g.work, &g.mu);
++            };
+             _ = std.c.pthread_mutex_unlock(&g.mu);
+             g.run(j) catch |e| {
+                 j.failed = e;
+@@ -351,6 +405,12 @@ pub const Gate = struct {
+         _ = std.c.pthread_mutex_lock(&g.lock);
+         defer _ = std.c.pthread_mutex_unlock(&g.lock);
+         var at: [2]usize = .{ 0, 0 };
++        if (j.seq == 0 and j.issue_idx.len > 0) {
++            g.src.vtable.issue(g.src.ptr, j.issue_li, j.issue_idx) catch |e| {
++                if (!quiet) log.warn("engram: prefetch of layer index {d} failed ({t})", .{ j.issue_li, e });
++            };
++            return;
++        }
+         if (j.seq == 0) {
+             for (0..j.items()) |i| {
+                 const it = j.item(i, &at);
+@@ -393,6 +453,7 @@ pub const Gate = struct {
+ 
+     fn issueFn(p: *anyopaque, li: usize, idx: []const i64) anyerror!void {
+         const g: *Gate = @ptrCast(@alignCast(p));
++        if (idx.len >= async_issue_min and g.pushIssue(li, idx)) return;
+         _ = std.c.pthread_mutex_lock(&g.lock);
+         defer _ = std.c.pthread_mutex_unlock(&g.lock);
+         return g.src.vtable.issue(g.src.ptr, li, idx);
+@@ -400,6 +461,16 @@ pub const Gate = struct {
+ 
+     fn rowsFn(p: *anyopaque, li: usize, idx: []const i64, dim: usize, out: []u16) anyerror!void {
+         const g: *Gate = @ptrCast(@alignCast(p));
++        _ = std.c.pthread_mutex_lock(&g.mu);
++        g.urgent += 1;
++        _ = std.c.pthread_mutex_unlock(&g.mu);
++        defer {
++            _ = std.c.pthread_mutex_lock(&g.mu);
++            g.urgent -= 1;
++            const wake = g.urgent == 0;
++            _ = std.c.pthread_mutex_unlock(&g.mu);
++            if (wake) _ = std.c.pthread_cond_broadcast(&g.work);
++        }
+         _ = std.c.pthread_mutex_lock(&g.lock);
+         defer _ = std.c.pthread_mutex_unlock(&g.lock);
+         return g.src.vtable.rows(g.src.ptr, li, idx, dim, out);
+diff --git a/zig/src/families/deepseek_v41/engram_gate_test.zig b/zig/src/families/deepseek_v41/engram_gate_test.zig
+new file mode 100644
+index 0000000000..3e20a5ee78
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_gate_test.zig
+@@ -0,0 +1,158 @@
++//! Unit tests for Gate async bulk issue offload, urgent rowsFn priority, bounded queue, error isolation, and close.
++const std = @import("std");
++const t = std.testing;
++const eh = @import("engram_host.zig");
++const eg = @import("engram_gate.zig");
++
++const Probe = struct {
++    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
++    cv: std.c.pthread_cond_t = .{},
++    hold_first: bool = false,
++    first_entered: bool = false,
++    release_first: bool = false,
++    fail_issue: bool = false,
++    issues: usize = 0,
++    last_len: usize = 0,
++    first_val: i64 = -1,
++    rows_calls: usize = 0,
++    rows_ran_while_queued: bool = false,
++
++    fn source(p: *Probe) eh.Source {
++        return .{ .ptr = p, .vtable = &.{ .issue = issue, .rows = rows } };
++    }
++
++    fn issue(ptr: *anyopaque, _: usize, idx: []const i64) anyerror!void {
++        const p: *Probe = @ptrCast(@alignCast(ptr));
++        _ = std.c.pthread_mutex_lock(&p.mu);
++        if (p.hold_first and !p.first_entered and idx.len >= eg.async_issue_min) {
++            p.first_entered = true;
++            _ = std.c.pthread_cond_broadcast(&p.cv);
++            while (!p.release_first) _ = std.c.pthread_cond_wait(&p.cv, &p.mu);
++        }
++        p.issues += 1;
++        p.last_len = idx.len;
++        if (idx.len > 0) p.first_val = idx[0];
++        const should_fail = p.fail_issue;
++        _ = std.c.pthread_cond_broadcast(&p.cv);
++        _ = std.c.pthread_mutex_unlock(&p.mu);
++        if (should_fail) return error.EngramReadFailed;
++    }
++
++    fn rows(ptr: *anyopaque, _: usize, idx: []const i64, dim: usize, out: []u16) anyerror!void {
++        const p: *Probe = @ptrCast(@alignCast(ptr));
++        _ = std.c.pthread_mutex_lock(&p.mu);
++        p.rows_calls += 1;
++        p.rows_ran_while_queued = (p.issues == 2);
++        _ = std.c.pthread_cond_broadcast(&p.cv);
++        _ = std.c.pthread_mutex_unlock(&p.mu);
++        for (idx, 0..) |r, i| for (0..dim) |j| {
++            out[i * dim + j] = @truncate(@as(u64, @bitCast(r)) +% j);
++        };
++    }
++
++    fn waitIssues(p: *Probe, want: usize) void {
++        _ = std.c.pthread_mutex_lock(&p.mu);
++        while (p.issues < want) _ = std.c.pthread_cond_wait(&p.cv, &p.mu);
++        _ = std.c.pthread_mutex_unlock(&p.mu);
++    }
++
++    fn waitFirstEntered(p: *Probe) void {
++        _ = std.c.pthread_mutex_lock(&p.mu);
++        while (!p.first_entered) _ = std.c.pthread_cond_wait(&p.cv, &p.mu);
++        _ = std.c.pthread_mutex_unlock(&p.mu);
++    }
++
++    fn release(p: *Probe) void {
++        _ = std.c.pthread_mutex_lock(&p.mu);
++        p.release_first = true;
++        _ = std.c.pthread_cond_broadcast(&p.cv);
++        _ = std.c.pthread_mutex_unlock(&p.mu);
++    }
++};
++
++fn makeHost(layers_buf: *[2]u32, tok_map: *[8]u32) eh.Host {
++    layers_buf.* = .{ 1, 14 };
++    for (tok_map, 0..) |*x, i| x.* = @intCast(i);
++    var h: eh.Host = .{ .layer_ids = layers_buf, .max_ngram = 4, .heads = 2, .token_map = tok_map, .pad_id = 0 };
++    h.mult = .{ .{ 3, 5, 7, 11, 0, 0, 0, 0 }, .{ 13, 17, 19, 23, 0, 0, 0, 0 }, @splat(0), @splat(0) };
++    h.layout(16);
++    return h;
++}
++
++test "engram_gate: small issue stays sync, bulk issue offloads async, rowsFn preempts, errors stay isolated, close drops queued" {
++    const a = std.heap.c_allocator;
++    var layers_buf: [2]u32 = undefined;
++    var tok_map: [8]u32 = undefined;
++    const h = makeHost(&layers_buf, &tok_map);
++    const dim: usize = 4;
++    const cols = h.headShard(0, 2)[1] * dim;
++    const s: eg.Settings = .{ .on = true, .rows = 8 };
++    var ctl: [eg.ctl_n]i64 = undefined;
++    const staging = try a.alloc(u16, 2 * h.layer_ids.len * s.rows * cols);
++    defer a.free(staging);
++
++    var probe: Probe = .{ .hold_first = true };
++    const g = try eg.Gate.init(a, &h, probe.source(), h.layer_ids, 0, 2, dim, s, .{ .ctl = &ctl, .staging = staging });
++    const src = g.source();
++
++    // Small issue (< async_issue_min) completes synchronously before return.
++    var small: [12]i64 = @splat(7);
++    try src.vtable.issue(src.ptr, 0, &small);
++    try t.expectEqual(@as(usize, 1), probe.issues);
++
++    // Bulk issue returns immediately even while worker blocks inside it; mutating caller slice is safe.
++    var bulk: [eg.async_issue_min]i64 = @splat(42);
++    try src.vtable.issue(src.ptr, 0, &bulk);
++    bulk[0] = 999;
++    probe.waitFirstEntered();
++    try t.expectEqual(@as(usize, 1), probe.issues);
++
++    // Overflowing queue caps at max_queued_issues by dropping oldest queued bulk issue.
++    for (0..eg.max_queued_issues + 4) |k| {
++        bulk[0] = @intCast(100 + k);
++        try src.vtable.issue(src.ptr, 1, &bulk);
++    }
++    _ = std.c.pthread_mutex_lock(&g.mu);
++    try t.expectEqual(eg.max_queued_issues, g.queued_issues);
++    _ = std.c.pthread_mutex_unlock(&g.mu);
++
++    // Spawn rowsFn while worker finishes first bulk issue; urgent flag preempts the queued bulk issues.
++    const Reader = struct {
++        src: eh.Source,
++        probe: *Probe,
++        fn run(x: @This()) void {
++            var out: [4 * 4]u16 = undefined;
++            const ids = [_]i64{ 1, 2, 3, 4 };
++            x.src.vtable.rows(x.src.ptr, 0, &ids, 4, &out) catch unreachable;
++        }
++    };
++    const rt = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, Reader.run, .{Reader{ .src = src, .probe = &probe }});
++    while (true) {
++        _ = std.c.pthread_mutex_lock(&g.mu);
++        const u = g.urgent;
++        _ = std.c.pthread_mutex_unlock(&g.mu);
++        if (u > 0) break;
++        std.atomic.spinLoopHint();
++    }
++    probe.release();
++    rt.join();
++    try t.expectEqual(@as(usize, 1), probe.rows_calls);
++    try t.expect(probe.rows_ran_while_queued);
++    const warm0 = g.stats.warm;
++    g.close();
++    try t.expectEqual(@as(u64, 0), warm0);
++
++    // Separate gate: failing async bulk issue does not increment stats.failed, and armed round preempts bulk issue.
++    var p2: Probe = .{ .fail_issue = true };
++    const g2 = try eg.Gate.init(a, &h, p2.source(), h.layer_ids, 0, 2, dim, s, .{ .ctl = &ctl, .staging = staging });
++    defer g2.close();
++    const s2 = g2.source();
++    bulk[0] = 55;
++    try s2.vtable.issue(s2.ptr, 0, &bulk);
++    p2.waitIssues(1);
++    try t.expectEqual(@as(i64, 55), p2.first_val);
++    try g2.arm(&.{.{ .ids = &.{ 1, 2 }, .tail = &.{} }}, 2);
++    try g2.check();
++    try t.expectEqual(@as(u64, 0), g2.stats.failed);
++    try t.expectEqual(@as(u64, 0), g2.stats.warm);
++}
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+index 9b976a39ca..ff4073343d 100644
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -485,7 +485,7 @@ pub fn reap(r: *Rows, at_least: u32) !void {
+     r.noteReap(at_least);
+     if (r.aio != null) return r.aioReap(at_least);
+     const g = &(r.ring orelse return);
+-    var cqes: [64]linux.io_uring_cqe = undefined;
++    var cqes: [256]linux.io_uring_cqe = undefined;
+     var need = at_least;
+     while (true) {
+         const n = try g.copy_cqes(&cqes, need);
+diff --git a/zig/src/families/deepseek_v41/engram_rows_linux.zig b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+index 325c8f478a..7142b84332 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -97,7 +97,7 @@ pub const Rows = struct {
+         r.dedup = try dedupEnv();
+         // TF_DSV41_ENGRAM_URING=0: the reader threads even where io_uring works (a container that allows it, A/B)
+         const uring_off = !try @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_URING", true);
+-        r.ring = (if (uring_off) error.PermissionDenied else linux.IoUring.init(256, 0)) catch |e| blk: {
++        r.ring = (if (uring_off) error.PermissionDenied else initRing()) catch |e| blk: {
+             if ((try aioEnv())) {
+                 if (Aio.init()) |a| {
+                     r.aio = a;
+@@ -556,6 +556,17 @@ pub const Rows = struct {
+     }
+ };
+ 
++fn initRing() !linux.IoUring {
++    var last_err: anyerror = error.PermissionDenied;
++    for ([_]u13{ 4096, 1024, 256 }) |qd| {
++        return linux.IoUring.init(qd, 0) catch |e| {
++            last_err = e;
++            continue;
++        };
++    }
++    return last_err;
++}
++
+ fn poolFor(r: anytype, len: usize) ?*work.WorkerPool {
+     if (comptime !@hasField(@TypeOf(r.*), "workers")) return null;
+     if (len < 2 * decode_share) return null;
+diff --git a/zig/src/families/deepseek_v41/forward_engram.zig b/zig/src/families/deepseek_v41/forward_engram.zig
+index c79a52086f..fba3c9999b 100644
+--- a/zig/src/families/deepseek_v41/forward_engram.zig
++++ b/zig/src/families/deepseek_v41/forward_engram.zig
+@@ -407,3 +407,8 @@ test "forward_engram: issueEngramFirst and deferred Ahead preserve order, respec
+     (Ahead{ .ids = &ids, .at = 0, .n = 3, .seg = 3, .next_piece = &.{} }).run(&f);
+     try t.expect(f.engram_opened and !f.engram_prefetch and tr.len == 0);
+ }
++
++test {
++    _ = @import("engram_gate.zig");
++    _ = @import("engram_gate_test.zig");
++}

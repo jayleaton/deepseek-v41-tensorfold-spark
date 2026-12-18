@@ -1,0 +1,708 @@
+From 1595f49f7cb8f5f65f63d6ae50c648e0fab36f0c Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:49:44 +0700
+Subject: [PATCH 138/138] cuda(exl3_block): add deterministic multi-CTA
+ hist/scan/scatter x3gm_plan
+
+Parallelize dsv41_x3gm_plan across up to 48 CTAs (512t) via three
+regular launches in zig/kernels/cuda/exl3_block/x3gm_plan.cu:
+- tf_dsv41_x3gm_plan_hist: per-CTA shared histogram over contiguous
+  512-aligned slices [lo, hi) -> hist[G][512].
+- tf_dsv41_x3gm_plan_scan: single-CTA exclusive prefix over b=0..G-1
+  and warp-shuffle block scan for base[0..E] and pend[0..E-1], emitting
+  pe/poff/pcnt/npass and storing base[0..E] at hist[G][0..E].
+- tf_dsv41_x3gm_plan_scatter: stable chunked scatter per CTA using
+  alignas(16) uint8_t wc[512][16] (1 STS.128 clear/iter, 0 integer
+  div/mod, SWAR sum4_u8 with 0xffff mask for all-512-equal safety).
+
+Also apply the warp-shuffle scan and uint8_t wc[512][16] layout to the
+single-CTA plan_kernel fallback (used for pairs <= 4096 or scratch == 0;
+preserves exact symbol name and signature). Scratch is (48 + 1) * 512 *
+4 = 100,352 B (98 KiB), allocated lazily in forward_prefill.State.plan_ws
+(0 bytes when P <= 4096, no pre-zeroing required).
+
+Register the 3 new symbols in exl3_block_exl3.zig, catalog_geometry.zig,
+and dsv41_pending_1.zig (with local nvcc 13.0.88 sm_121a/sm_121 counts;
+plan_kernel 53r/38,980 B -> 40r/12,544 B, hist 30r/2,048 B, scan
+40r/4,352 B, scatter 31r/10,240 B; 0/0/0 stack/spill on sm_121a,
+sm_121, sm_120a, and sm_80). Extend experts_cases.zig planCases to check
+both single-CTA and 0xcc-poisoned multi-CTA paths against torch fixtures,
+and add host reference simulator unit tests in exl3_block_x3gm.zig.
+Strictly integer bit-exact, 0 new env flags.
+---
+ zig/kernels/cuda/exl3_block/x3gm_plan.cu      | 227 +++++++++++++-----
+ zig/src/core/contract/dsv41_pending_1.zig     |   5 +-
+ zig/src/cuda/exl3_block_exl3.zig              |   6 +
+ zig/src/cuda/exl3_block_x3gm.zig              | 218 ++++++++++++++++-
+ .../deepseek_v41/catalog_geometry.zig         |   1 +
+ .../families/deepseek_v41/forward_prefill.zig |   3 +
+ .../deepseek_v41/forward_prefill_glue.zig     |   6 +-
+ zig/tests/cuda/deepseek_v41/experts_cases.zig |  18 +-
+ 8 files changed, 404 insertions(+), 80 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/x3gm_plan.cu b/zig/kernels/cuda/exl3_block/x3gm_plan.cu
+index ee7355a061..39c872d47c 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm_plan.cu
++++ b/zig/kernels/cuda/exl3_block/x3gm_plan.cu
+@@ -1,104 +1,201 @@
+-// x3gm's pass tables on the device in one launch: same integers as the torch ops of x3gm.plan.
++// x3gm's pass tables on the device: exact same integers as the torch ops of x3gm.plan (0..E, E = masked sentinel).
+ 
+-// order = stable argsort(pick); cnt/off/npe/pend per expert; pass t -> expert e, poff, pcnt; npass = pend[E - 1].
+-
+-// One CTA (E < 512): histogram, scan, stable chunked scatter (per-warp counts + match_any); integers only, so exact.
++// Single-CTA plan_kernel for small P / null scratch; multi-CTA hist/scan/scatter for G <= 48 (100,352 B scratch).
+ 
+ #include <cstdint>
+ 
+ namespace dsv41_x3gm_plan {
+ 
+-constexpr int NT = 512, NW = NT / 32, EMAX = 512;   // E <= 511: the routers take <= 512 experts (GE_MAX)
++constexpr int NT = 512, NW = NT / 32, EMAX = 512;  // E <= 511 (GE_MAX): V = E + 1 <= 512 = NT
+ 
+-__global__ void __launch_bounds__(NT) plan_kernel(const int* __restrict__ pick, int P, int E, int bm,
+-                                                  int* __restrict__ order, int* __restrict__ pe,
+-                                                  int* __restrict__ poff, int* __restrict__ pcnt,
+-                                                  int* __restrict__ npass) {
+-    __shared__ int cnt[EMAX + 1];        // counts of values 0..E, then (scatter) the moving bases
+-    __shared__ int pend[EMAX];           // inclusive scan of passes an expert
+-    __shared__ int wc[NW][EMAX + 1];     // a chunk's per-warp counts of each value (scatter)
+-    __shared__ int scan_tmp[NT];
+-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, V = E + 1;
++__device__ __forceinline__ int warp_scan_inc(int x, int lane) {
++#pragma unroll
++    for (int o = 1; o < 32; o <<= 1) {
++        const int y = __shfl_up_sync(0xffffffffu, x, o);
++        if (lane >= o) x += y;
++    }
++    return x;
++}
+ 
+-    for (int v = tid; v < V; v += NT) cnt[v] = 0;
++__device__ __forceinline__ int block_scan_inc(int x, int* wt, int lane, int warp) {
++    x = warp_scan_inc(x, lane);
++    if (lane == 31) wt[warp] = x;
+     __syncthreads();
+-    for (int i = tid; i < P; i += NT) atomicAdd(&cnt[pick[i]], 1);    // counts: order-free
++    if (warp == 0) wt[lane] = warp_scan_inc(lane < NW ? wt[lane] : 0, lane);
+     __syncthreads();
++    return x + (warp > 0 ? wt[warp - 1] : 0);
++}
+ 
+-    // exclusive scans: bases of values 0..E and pend over the first E; V <= NT * 2, two elements a thread
+-    auto block_scan = [&](int x) {       // inclusive scan of one value a thread
+-        scan_tmp[tid] = x;
+-        __syncthreads();
+-        for (int o = 1; o < NT; o <<= 1) {
+-            const int y = tid >= o ? scan_tmp[tid - o] : 0;
+-            __syncthreads();
+-            scan_tmp[tid] += y;
+-            __syncthreads();
+-        }
+-        const int r = scan_tmp[tid];
+-        __syncthreads();
+-        return r;
+-    };
+-    int c0 = 2 * tid < V ? cnt[2 * tid] : 0, c1 = 2 * tid + 1 < V ? cnt[2 * tid + 1] : 0;
+-    const int b_end = block_scan(c0 + c1);                    // inclusive over pairs of values
+-    const int n0 = 2 * tid < E ? (c0 + bm - 1) / bm : 0, n1 = 2 * tid + 1 < E ? (c1 + bm - 1) / bm : 0;
+-    const int p_end = block_scan(n0 + n1);
+-    __syncthreads();
+-    if (2 * tid < V) cnt[2 * tid] = b_end - c0 - c1;           // base of value 2 tid
+-    if (2 * tid + 1 < V) cnt[2 * tid + 1] = b_end - c1;
+-    if (2 * tid < E) pend[2 * tid] = p_end - n1;
+-    if (2 * tid + 1 < E) pend[2 * tid + 1] = p_end;
+-    __syncthreads();
++// Sum four unsigned bytes packed in x (max 4 * 255 = 1020; caller ensures no inter-byte carry before calling).
++__device__ __forceinline__ int sum4_u8(uint32_t x) {
++    const uint32_t s = (x & 0x00ff00ffu) + ((x >> 8) & 0x00ff00ffu);
++    return static_cast<int>((s + (s >> 16)) & 0xffffu);
++}
+ 
+-    // pass tables (counts recomputed from the bases: base[v + 1] - base[v], base[E + 1] = P)
++__device__ __forceinline__ int chunk_of(int P, int G) {
++    const int chunks = (P + NT - 1) / NT;
++    return ((chunks + G - 1) / G) * NT;
++}
++
++__device__ __forceinline__ void emit_passes(int P, int E, int bm, const int* base, const int* pend,
++                                            int* __restrict__ pe, int* __restrict__ poff, int* __restrict__ pcnt,
++                                            int* __restrict__ npass, int tid) {
++    const int V = E + 1;
+     const int tmax = P / bm + E + 1;
+     const int npe_last = E > 0 ? pend[E - 1] : 0;
+     for (int t = tid; t < tmax; t += NT) {
+-        int lo = 0, hi = E;                                    // searchsorted(pend, t, right): first pend > t
++        int lo = 0, hi = E;
+         while (lo < hi) {
+             const int mid = (lo + hi) >> 1;
+-            if (pend[mid] <= t) lo = mid + 1; else hi = mid;
++            if (pend[mid] <= t) lo = mid + 1;
++            else hi = mid;
+         }
+         const int e = lo < E - 1 ? lo : E - 1;
+-        const int ce = (e + 1 < V ? cnt[e + 1] : P) - cnt[e];
++        const int ce = (e + 1 < V ? base[e + 1] : P) - base[e];
+         const int npe_e = (ce + bm - 1) / bm;
+-        const long long j = (long long)t - (pend[e] - npe_e);
+-        long long o = (long long)cnt[e] + j * bm;
++        const long long j = static_cast<long long>(t) - (pend[e] - npe_e);
++        long long o = static_cast<long long>(base[e]) + j * bm;
+         const long long cap = P - 1 > 0 ? P - 1 : 0;
+         if (o > cap) o = cap;
+-        long long c = (long long)ce - j * bm;
++        long long c = static_cast<long long>(ce) - j * bm;
+         c = c < 0 ? 0 : (c > bm ? bm : c);
+         pe[t] = e;
+-        poff[t] = (int)o;
+-        pcnt[t] = (int)c;
++        poff[t] = static_cast<int>(o);
++        pcnt[t] = static_cast<int>(c);
+     }
+     if (tid == 0) npass[0] = npe_last;
+-    __syncthreads();
++}
+ 
+-    // stable scatter, NT pairs a chunk in index order
+-    for (int base = 0; base < P; base += NT) {
+-        for (int i = tid; i < NW * V; i += NT) (&wc[0][0])[(i / V) * (EMAX + 1) + i % V] = 0;
++// Stable scatter of [lo, hi) using moving per-value bases in cnt[0..E]; each warp contributes <= 32 to wc[v][warp].
++__device__ __forceinline__ void scatter_range(const int* __restrict__ pick, int lo, int hi, int* cnt,
++                                              uint8_t (*wc)[16], int* __restrict__ order, int tid, int lane, int warp) {
++    const unsigned lane_mask = (1u << lane) - 1u;
++    const int wg = warp >> 2;
++    const unsigned tail_mask = (1u << ((warp & 3) * 8)) - 1u;
++    uint4* wc4 = reinterpret_cast<uint4*>(wc);
++    for (int base = lo; base < hi; base += NT) {
++        wc4[tid] = make_uint4(0u, 0u, 0u, 0u);
+         __syncthreads();
+         const int i = base + tid;
+-        const bool live = i < P;
++        const bool live = i < hi;
+         const int v = live ? pick[i] : -1;
+         const unsigned same = __match_any_sync(0xffffffffu, v);
+-        const int before = __popc(same & ((1u << lane) - 1u));  // equal values in earlier lanes of the warp
+-        if (live && before == 0) wc[warp][v] = __popc(same);     // the warp's count of v, by its first lane
++        const int before = __popc(same & lane_mask);
++        if (live && before == 0) wc[v][warp] = static_cast<uint8_t>(__popc(same));
+         __syncthreads();
+         if (live) {
+-            int slot = cnt[v] + before;
+-            for (int w = 0; w < warp; ++w) slot += wc[w][v];
+-            order[slot] = i;
++            const uint4 w4 = wc4[v];
++            const uint32_t m0 = 0 < wg ? w4.x : (0 == wg ? (w4.x & tail_mask) : 0u);
++            const uint32_t m1 = 1 < wg ? w4.y : (1 == wg ? (w4.y & tail_mask) : 0u);
++            const uint32_t m2 = 2 < wg ? w4.z : (2 == wg ? (w4.z & tail_mask) : 0u);
++            const uint32_t m3 = 3 == wg ? (w4.w & tail_mask) : 0u;
++            order[cnt[v] + before + sum4_u8(m0 + m1 + m2 + m3)] = i;
+         }
+-        __syncthreads();
+-        for (int u = tid; u < V; u += NT) {                       // the bases move past this chunk's pairs
+-            int s = 0;
+-            for (int w = 0; w < NW; ++w) s += wc[w][u];
+-            cnt[u] += s;
++        if (base + NT < hi) {
++            __syncthreads();
++            const uint4 u4 = wc4[tid];
++            cnt[tid] += sum4_u8(u4.x + u4.y + u4.z + u4.w);
+         }
+-        __syncthreads();
+     }
+ }
+ 
++__device__ __forceinline__ void hist_body(const int* __restrict__ pick, int P, int G, int* __restrict__ hist) {
++    __shared__ int sh[EMAX];
++    const int tid = threadIdx.x;
++    sh[tid] = 0;
++    __syncthreads();
++    const int chunk = chunk_of(P, G);
++    const int b = static_cast<int>(blockIdx.x);
++    const int lo = b * chunk;
++    const int hi = lo + chunk < P ? lo + chunk : P;
++    for (int i = lo + tid; i < hi; i += NT) atomicAdd(&sh[pick[i]], 1);
++    __syncthreads();
++    hist[b * EMAX + tid] = sh[tid];
++}
++
++__device__ __forceinline__ void scan_body(int P, int E, int bm, int G, int* __restrict__ hist, int* __restrict__ pe,
++                                          int* __restrict__ poff, int* __restrict__ pcnt, int* __restrict__ npass) {
++    __shared__ int base[EMAX];
++    __shared__ int pend[EMAX];
++    __shared__ int wt0[32];
++    __shared__ int wt1[32];
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, V = E + 1;
++    int run = 0;
++    if (tid < V) {
++        for (int b = 0; b < G; ++b) {
++            const int idx = b * EMAX + tid;
++            const int c = hist[idx];
++            hist[idx] = run;
++            run += c;
++        }
++    }
++    const int npe = tid < E ? (run + bm - 1) / bm : 0;
++    const int b_inc = block_scan_inc(run, wt0, lane, warp);
++    const int p_inc = block_scan_inc(npe, wt1, lane, warp);
++    if (tid < V) {
++        const int b0 = b_inc - run;
++        base[tid] = b0;
++        hist[G * EMAX + tid] = b0;
++    }
++    if (tid < E) pend[tid] = p_inc;
++    __syncthreads();
++    emit_passes(P, E, bm, base, pend, pe, poff, pcnt, npass, tid);
++}
++
++__device__ __forceinline__ void scatter_body(const int* __restrict__ pick, int P, int E, int G,
++                                             const int* __restrict__ hist, int* __restrict__ order) {
++    const int chunk = chunk_of(P, G);
++    const int b = static_cast<int>(blockIdx.x);
++    const int lo = b * chunk;
++    if (lo >= P) return;
++    const int hi = lo + chunk < P ? lo + chunk : P;
++    __shared__ int cnt[EMAX];
++    __shared__ alignas(16) uint8_t wc[EMAX][16];
++    const int tid = threadIdx.x;
++    cnt[tid] = tid <= E ? (hist[G * EMAX + tid] + hist[b * EMAX + tid]) : 0;
++    scatter_range(pick, lo, hi, cnt, wc, order, tid, tid & 31, tid >> 5);
++}
++
++__global__ void __launch_bounds__(NT) plan_kernel(const int* __restrict__ pick, int P, int E, int bm,
++                                                  int* __restrict__ order, int* __restrict__ pe,
++                                                  int* __restrict__ poff, int* __restrict__ pcnt,
++                                                  int* __restrict__ npass) {
++    __shared__ int cnt[EMAX];
++    __shared__ int pend[EMAX];
++    __shared__ alignas(16) uint8_t wc[EMAX][16];
++    __shared__ int wt0[32];
++    __shared__ int wt1[32];
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, V = E + 1;
++    cnt[tid] = 0;
++    __syncthreads();
++    for (int i = tid; i < P; i += NT) atomicAdd(&cnt[pick[i]], 1);
++    __syncthreads();
++    const int c = tid < V ? cnt[tid] : 0;
++    const int npe = tid < E ? (c + bm - 1) / bm : 0;
++    const int b_inc = block_scan_inc(c, wt0, lane, warp);
++    const int p_inc = block_scan_inc(npe, wt1, lane, warp);
++    if (tid < V) cnt[tid] = b_inc - c;
++    if (tid < E) pend[tid] = p_inc;
++    __syncthreads();
++    emit_passes(P, E, bm, cnt, pend, pe, poff, pcnt, npass, tid);
++    __syncthreads();
++    scatter_range(pick, 0, P, cnt, wc, order, tid, lane, warp);
++}
++
+ }  // namespace dsv41_x3gm_plan
++
++extern "C" __global__ void __launch_bounds__(dsv41_x3gm_plan::NT) tf_dsv41_x3gm_plan_hist(
++    const int* __restrict__ pick, int P, int G, int* __restrict__ hist) {
++    dsv41_x3gm_plan::hist_body(pick, P, G, hist);
++}
++
++extern "C" __global__ void __launch_bounds__(dsv41_x3gm_plan::NT) tf_dsv41_x3gm_plan_scan(
++    int P, int E, int bm, int G, int* __restrict__ hist, int* __restrict__ pe, int* __restrict__ poff,
++    int* __restrict__ pcnt, int* __restrict__ npass) {
++    dsv41_x3gm_plan::scan_body(P, E, bm, G, hist, pe, poff, pcnt, npass);
++}
++
++extern "C" __global__ void __launch_bounds__(dsv41_x3gm_plan::NT) tf_dsv41_x3gm_plan_scatter(
++    const int* __restrict__ pick, int P, int E, int G, const int* __restrict__ hist, int* __restrict__ order) {
++    dsv41_x3gm_plan::scatter_body(pick, P, E, G, hist, order);
++}
+diff --git a/zig/src/core/contract/dsv41_pending_1.zig b/zig/src/core/contract/dsv41_pending_1.zig
+index 5c2db8f961..186a29bbcc 100644
+--- a/zig/src/core/contract/dsv41_pending_1.zig
++++ b/zig/src/core/contract/dsv41_pending_1.zig
+@@ -226,7 +226,10 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_fp8_dn_v2", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_fp8_dn_v2", .threads = 512, .dynamic = 69632, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_fp8_gu_v2_acc16", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_fp8_gu_v2_acc16", .threads = 512, .dynamic = 94208, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm3 tf_dsv41_x3gm_fp8_dn_v2_acc16", .image = "dsv41_x3gm3", .symbol = "tf_dsv41_x3gm_fp8_dn_v2_acc16", .threads = 512, .dynamic = 69632, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_x3gm_plan _ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_", .image = "dsv41_x3gm_plan", .symbol = "_ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_", .threads = 512, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 53, .static = 38980, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3gm_plan _ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_", .image = "dsv41_x3gm_plan", .symbol = "_ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_", .threads = 512, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 12544, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3gm_plan tf_dsv41_x3gm_plan_hist", .image = "dsv41_x3gm_plan", .symbol = "tf_dsv41_x3gm_plan_hist", .threads = 512, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 30, .static = 2048, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3gm_plan tf_dsv41_x3gm_plan_scan", .image = "dsv41_x3gm_plan", .symbol = "tf_dsv41_x3gm_plan_scan", .threads = 512, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 4352, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3gm_plan tf_dsv41_x3gm_plan_scatter", .image = "dsv41_x3gm_plan", .symbol = "tf_dsv41_x3gm_plan_scatter", .threads = 512, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 31, .static = 10240, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm _ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li1EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .image = "dsv41_x3gm", .symbol = "_ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li1EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 24, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm _ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li2EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .image = "dsv41_x3gm", .symbol = "_ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li2EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 29, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm _ZN10dsv41_x3gm10rot_kernelI6__halfLi1EEEvPKT_iPKiPKS1_S8_PS1_S9_iii", .image = "dsv41_x3gm", .symbol = "_ZN10dsv41_x3gm10rot_kernelI6__halfLi1EEEvPKT_iPKiPKS1_S8_PS1_S9_iii", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 24, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/cuda/exl3_block_exl3.zig b/zig/src/cuda/exl3_block_exl3.zig
+index 4c542386cf..319fa8d97d 100644
+--- a/zig/src/cuda/exl3_block_exl3.zig
++++ b/zig/src/cuda/exl3_block_exl3.zig
+@@ -102,6 +102,8 @@ pub const gm2DnSymbol = gmk.gm2DnSymbol;
+ pub const gmSmemBytes = gmk.gmSmemBytes;
+ pub const GmKind = gmk.GmKind;
+ pub const plan_max_experts = gmk.plan_max_experts;
++pub const plan_multi_min_pairs = gmk.plan_multi_min_pairs;
++pub const plan_scratch_bytes = gmk.plan_scratch_bytes;
+ pub const planPasses = gmk.planPasses;
+ pub const gmFits = gmk.gmFits;
+ pub const gmMembers = gmk.gmMembers;
+@@ -146,6 +148,7 @@ pub const Functions = struct {
+     gm_rot: [2][2]cuda.Function, // [bf16, fp16][mats - 1]
+     gm_dequant: [gm_k2s.len]cuda.Function,
+     gm_plan: cuda.Function,
++    gm_plan_mp: [3]cuda.Function,
+     gm2_gu: [2][v2_gu.len]Gm, // [xm - 1][cfg]
+     gm2_dn: Gm,
+     /// gm2_kernel at GU2 (128-member gate / up, two inputs): x3gm3.cu's instance (TF_DSV41_GM_GU2)
+@@ -198,6 +201,7 @@ pub const Functions = struct {
+         f.gm2_gu2 = try gmResolve(x3gm3, gm2GuSymbol(2, gu2_cfg), gm2Shape(2, 2, gu_tiles[gu2_cfg]), optin);
+         inline for (v3_variants, 0..) |v, i| f.gm3[i] = try gmResolve(x3gm3, gm3Symbol(v), gm2Shape(v.mats, v.xm, v.t), optin);
+         f.gm_plan = try x3gm_plan.function("_ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_");
++        inline for ([_][:0]const u8{ "tf_dsv41_x3gm_plan_hist", "tf_dsv41_x3gm_plan_scan", "tf_dsv41_x3gm_plan_scatter" }, 0..) |nm, i| f.gm_plan_mp[i] = try x3gm_plan.function(nm);
+         f.gm_rot = .{ .{ try x3gm.function(gm_sym.rot_bf16_1), try x3gm.function(gm_sym.rot_bf16_2) }, .{ try x3gm.function(gm_sym.rot_f16_1), try x3gm.function(gm_sym.rot_f16_2) } };
+         return f;
+     }
+@@ -469,6 +473,7 @@ pub const Ops = struct {
+     pub const gm3Gateup = gmk.gm3Gateup;
+     pub const gm3Down = gmk.gm3Down;
+     pub const gmPlan = gmk.gmPlan;
++    pub const gmPlanScratch = gmk.gmPlanScratch;
+     pub const gmDequant = gmk.gmDequant;
+ 
+     pub fn gmLaunch(o: Ops, g: Gm, args: GmArgs, ticket: bool) !void {
+@@ -484,6 +489,7 @@ pub const Ops = struct {
+ };
+ 
+ test "ranges as dispatch_ranges and TF_RANGES pick them" {
++    _ = gmk;
+     try std.testing.expectEqual(@as(?usize, 0), rangeIndex(8, 8));
+     try std.testing.expectEqual(@as(?usize, 1), rangeIndex(4, 10));
+     try std.testing.expectEqual(@as(?usize, 1), rangeIndex(8, 10));
+diff --git a/zig/src/cuda/exl3_block_x3gm.zig b/zig/src/cuda/exl3_block_x3gm.zig
+index 1f15d13c0d..9e30212468 100644
+--- a/zig/src/cuda/exl3_block_x3gm.zig
++++ b/zig/src/cuda/exl3_block_x3gm.zig
+@@ -139,8 +139,22 @@ pub fn gmSmemBytes(t: [5]u32, mats: u32, xm: u32, k2: u32) usize {
+ 
+ pub const GmKind = enum { gu, dn };
+ 
+-/// x3gm_plan.cu takes E < 512 experts.
+-pub const plan_max_experts = 512;
++/// x3gm_plan.cu takes E < 512 experts (V = E + 1 <= 512 = NT).
++pub const plan_max_experts: usize = 512;
++/// Max CTAs for the multi-CTA x3gm_plan hist/scan/scatter path (scratch = (G + 1) * 512 int32 = 100,352 B).
++pub const plan_max_blocks: usize = 48;
++/// Pair count above which gmPlanScratch uses the 3-kernel multi-CTA path instead of single-CTA plan_kernel.
++pub const plan_multi_min_pairs: usize = 4096;
++/// Required int32 scratch buffer size in bytes for gmPlanScratch (49 * 512 * 4 = 100,352 B; no pre-zeroing needed).
++pub const plan_scratch_bytes: usize = (plan_max_blocks + 1) * plan_max_experts * 4;
++
++/// Multi-CTA grid count for `pairs` on a GPU with `sms` multiprocessors (1 when using the single-CTA path).
++pub fn planGrid(pairs: usize, sms: usize) usize {
++    if (pairs <= plan_multi_min_pairs) return 1;
++    const chunks = (pairs + 511) / 512;
++    const cap = @min(plan_max_blocks, if (sms > 0) sms else plan_max_blocks);
++    return @max(1, @min(cap, chunks));
++}
+ 
+ /// x3gm.plan's table length: P / bm + E + 1 passes at most.
+ pub fn planPasses(pairs: usize, experts: usize, bm: usize) usize {
+@@ -344,12 +358,36 @@ pub fn gm3Down(o: Ops, v: usize, xd: u64, td: u64, k2e: u64, order: u64, pe: u64
+ 
+ /// x3gm.plan on the device (x3gm_plan.cu): order [pairs], pe / poff / pcnt [planPasses], npass [1] in `bm` members.
+ pub fn gmPlan(o: Ops, pick: u64, pairs: usize, E: usize, bm: usize, order: u64, pe: u64, poff: u64, pcnt: u64, npass: u64) !void {
++    return gmPlanScratch(o, pick, pairs, E, bm, order, pe, poff, pcnt, npass, 0);
++}
++
++/// Bit-identical to gmPlan; uses multi-CTA hist/scan/scatter when scratch != 0 and pairs > plan_multi_min_pairs.
++pub fn gmPlanScratch(o: Ops, pick: u64, pairs: usize, E: usize, bm: usize, order: u64, pe: u64, poff: u64, pcnt: u64, npass: u64, scratch: u64) !void {
+     if (E < 1 or E >= plan_max_experts or bm < 1 or pairs < 1) return error.Shape;
+-    var a: cuda.Args = .{};
+-    a.add(pick);
+-    for ([_]usize{ pairs, E, bm }) |v| a.add(int(v));
+-    for ([_]u64{ order, pe, poff, pcnt, npass }) |v| a.add(v);
+-    try go(o.f.gm_plan, o.s, .{ 1, 1, 1 }, 512, 0, false, &a);
++    const g = if (scratch != 0) planGrid(pairs, o.sms) else 1;
++    if (g <= 1) {
++        var a: cuda.Args = .{};
++        a.add(pick);
++        for ([_]usize{ pairs, E, bm }) |v| a.add(int(v));
++        for ([_]u64{ order, pe, poff, pcnt, npass }) |v| a.add(v);
++        return go(o.f.gm_plan, o.s, .{ 1, 1, 1 }, 512, 0, false, &a);
++    }
++    var ha: cuda.Args = .{};
++    ha.add(pick);
++    ha.add(int(pairs));
++    ha.add(int(g));
++    ha.add(scratch);
++    try go(o.f.gm_plan_mp[0], o.s, .{ g, 1, 1 }, 512, 0, false, &ha);
++    var sa: cuda.Args = .{};
++    for ([_]usize{ pairs, E, bm, g }) |v| sa.add(int(v));
++    for ([_]u64{ scratch, pe, poff, pcnt, npass }) |v| sa.add(v);
++    try go(o.f.gm_plan_mp[1], o.s, .{ 1, 1, 1 }, 512, 0, false, &sa);
++    var ca: cuda.Args = .{};
++    ca.add(pick);
++    for ([_]usize{ pairs, E, g }) |v| ca.add(int(v));
++    ca.add(scratch);
++    ca.add(order);
++    try go(o.f.gm_plan_mp[2], o.s, .{ g, 1, 1 }, 512, 0, false, &ca);
+ }
+ 
+ /// dsv41_x3gm_dequant_cuda: W_q [K, N] fp16 through the gm kernels' decode_a (tests).
+@@ -361,3 +399,169 @@ pub fn gmDequant(o: Ops, t: u64, out: u64, K: usize, N: usize, k2: u32) !void {
+     a.add(int(N));
+     try go(o.f.gm_dequant[ki], o.s, .{ K / 16, N / 16, 1 }, 32, 0, false, &a);
+ }
++
++fn sum4U8(x: u32) usize {
++    const s = (x & 0x00ff00ff) + ((x >> 8) & 0x00ff00ff);
++    return (s + (s >> 16)) & 0xffff;
++}
++
++/// Host reference of x3gm_plan.cu's 3-kernel hist/scan/scatter algorithm (including uint8 wc[512][16] + sum4_u8).
++fn simMultiPlan(pick: []const usize, E: usize, bm: usize, g: usize, order: []usize, pe: []usize, poff: []usize, pcnt: []usize) usize {
++    const P = pick.len;
++    const V = E + 1;
++    const nt: usize = 512;
++    const chunk = (((P + nt - 1) / nt + g - 1) / g) * nt;
++    var hist: [(plan_max_blocks + 1) * plan_max_experts]usize = @splat(0x55aa);
++    for (0..g) |b| {
++        @memset(hist[b * plan_max_experts ..][0..plan_max_experts], 0);
++        const lo = b * chunk;
++        if (lo >= P) continue;
++        const hi = @min(lo + chunk, P);
++        for (lo..hi) |i| hist[b * plan_max_experts + pick[i]] += 1;
++    }
++    var base: [plan_max_experts]usize = @splat(0);
++    var pend: [plan_max_experts]usize = @splat(0);
++    var b_run: usize = 0;
++    var p_run: usize = 0;
++    for (0..V) |v| {
++        var run: usize = 0;
++        for (0..g) |b| {
++            const idx = b * plan_max_experts + v;
++            const c = hist[idx];
++            hist[idx] = run;
++            run += c;
++        }
++        base[v] = b_run;
++        hist[g * plan_max_experts + v] = b_run;
++        b_run += run;
++        if (v < E) {
++            p_run += (run + bm - 1) / bm;
++            pend[v] = p_run;
++        }
++    }
++    const tmax = planPasses(P, E, bm);
++    for (0..tmax) |t| {
++        var lo: usize = 0;
++        var hi: usize = E;
++        while (lo < hi) {
++            const mid = (lo + hi) >> 1;
++            if (pend[mid] <= t) lo = mid + 1 else hi = mid;
++        }
++        const e = @min(lo, E - 1);
++        const ce = (if (e + 1 < V) base[e + 1] else P) - base[e];
++        const npe_e = (ce + bm - 1) / bm;
++        const j: i64 = @as(i64, @intCast(t)) - @as(i64, @intCast(pend[e] - npe_e));
++        const o: i64 = @min(@as(i64, @intCast(base[e])) + j * @as(i64, @intCast(bm)), @max(@as(i64, @intCast(P)) - 1, 0));
++        const c: i64 = std.math.clamp(@as(i64, @intCast(ce)) - j * @as(i64, @intCast(bm)), 0, @as(i64, @intCast(bm)));
++        pe[t] = e;
++        poff[t] = @intCast(o);
++        pcnt[t] = @intCast(c);
++    }
++    for (0..g) |b| {
++        const lo = b * chunk;
++        if (lo >= P) continue;
++        const hi = @min(lo + chunk, P);
++        var cnt: [plan_max_experts]usize = @splat(0);
++        for (0..V) |v| cnt[v] = hist[g * plan_max_experts + v] + hist[b * plan_max_experts + v];
++        var at = lo;
++        while (at < hi) : (at += nt) {
++            var wc: [plan_max_experts][16]u8 = @splat(@splat(0));
++            const end = @min(at + nt, hi);
++            for (at..end) |i| wc[pick[i]][(i - at) >> 5] += 1;
++            for (0..16) |w| {
++                const wg = w >> 2;
++                const mask: u32 = (@as(u32, 1) << @intCast((w & 3) * 8)) - 1;
++                var seen: [plan_max_experts]usize = @splat(0);
++                for (0..32) |lane| {
++                    const i = at + w * 32 + lane;
++                    if (i >= end) break;
++                    const v = pick[i];
++                    const words: [4]u32 = @bitCast(wc[v]);
++                    const m0 = if (0 < wg) words[0] else if (0 == wg) (words[0] & mask) else 0;
++                    const m1 = if (1 < wg) words[1] else if (1 == wg) (words[1] & mask) else 0;
++                    const m2 = if (2 < wg) words[2] else if (2 == wg) (words[2] & mask) else 0;
++                    const m3 = if (3 == wg) (words[3] & mask) else 0;
++                    order[cnt[v] + seen[v] + sum4U8(m0 + m1 + m2 + m3)] = i;
++                    seen[v] += 1;
++                }
++            }
++            if (at + nt < hi) for (0..V) |v| {
++                const words: [4]u32 = @bitCast(wc[v]);
++                cnt[v] += sum4U8(words[0] + words[1] + words[2] + words[3]);
++            };
++        }
++    }
++    return pend[E - 1];
++}
++
++test "x3gm plan: grid sizing, scratch size, and multi-CTA algorithm match naive stable counting sort" {
++    const t = std.testing;
++    try t.expectEqual(@as(usize, 100352), plan_scratch_bytes);
++    try t.expectEqual(@as(usize, 1), planGrid(1, 48));
++    try t.expectEqual(@as(usize, 1), planGrid(4096, 48));
++    try t.expectEqual(@as(usize, 9), planGrid(4097, 48));
++    try t.expectEqual(@as(usize, 24), planGrid(12288, 48));
++    try t.expectEqual(@as(usize, 48), planGrid(48384, 48));
++    try t.expectEqual(@as(usize, 48), planGrid(48384, 188));
++    try t.expectEqual(@as(usize, 48), planGrid(48384, 0));
++    try t.expectEqual(@as(usize, 512), sum4U8(0x80808080));
++    try t.expectEqual(@as(usize, 1020), sum4U8(0xffffffff));
++
++    const gpa = t.allocator;
++    var rng = std.Random.DefaultPrng.init(0x31415926);
++    const cases = [_]struct { P: usize, E: usize, bm: usize, mode: u8 }{
++        .{ .P = 1, .E = 1, .bm = 1, .mode = 0 },
++        .{ .P = 512, .E = 1, .bm = 64, .mode = 1 }, // all 512 identical (max wc sum = 512)
++        .{ .P = 1024, .E = 384, .bm = 64, .mode = 2 }, // all masked sentinel E
++        .{ .P = 513, .E = 511, .bm = 128, .mode = 0 }, // max E = 511, V = 512
++        .{ .P = 4097, .E = 17, .bm = 64, .mode = 0 },
++        .{ .P = 10000, .E = 384, .bm = 128, .mode = 0 },
++        .{ .P = 48384, .E = 384, .bm = 128, .mode = 0 },
++    };
++    for (cases) |c| {
++        const pick = try gpa.alloc(usize, c.P);
++        defer gpa.free(pick);
++        for (pick, 0..) |*p, i| p.* = switch (c.mode) {
++            1 => 0,
++            2 => c.E,
++            else => if (i % 7 == 0) c.E else rng.random().uintLessThan(usize, c.E),
++        };
++        const V = c.E + 1;
++        var counts: [plan_max_experts]usize = @splat(0);
++        for (pick) |v| counts[v] += 1;
++        var offs: [plan_max_experts]usize = @splat(0);
++        for (1..V) |v| offs[v] = offs[v - 1] + counts[v - 1];
++        const ref_order = try gpa.alloc(usize, c.P);
++        defer gpa.free(ref_order);
++        var cur = offs;
++        for (pick, 0..) |v, i| {
++            ref_order[cur[v]] = i;
++            cur[v] += 1;
++        }
++        const tmax = planPasses(c.P, c.E, c.bm);
++        const got_order = try gpa.alloc(usize, c.P);
++        defer gpa.free(got_order);
++        const pe = try gpa.alloc(usize, tmax);
++        defer gpa.free(pe);
++        const poff = try gpa.alloc(usize, tmax);
++        defer gpa.free(poff);
++        const pcnt = try gpa.alloc(usize, tmax);
++        defer gpa.free(pcnt);
++        for ([_]usize{ 1, 4, 48 }) |g| {
++            const npass = simMultiPlan(pick, c.E, c.bm, g, got_order, pe, poff, pcnt);
++            try t.expectEqualSlices(usize, ref_order, got_order);
++            var seen_passes: usize = 0;
++            for (0..c.E) |e| {
++                const npe = (counts[e] + c.bm - 1) / c.bm;
++                for (0..npe) |j| {
++                    try t.expectEqual(e, pe[seen_passes]);
++                    try t.expectEqual(offs[e] + j * c.bm, poff[seen_passes]);
++                    try t.expectEqual(@min(c.bm, counts[e] - j * c.bm), pcnt[seen_passes]);
++                    seen_passes += 1;
++                }
++            }
++            try t.expectEqual(seen_passes, npass);
++            for (npass..tmax) |ti| try t.expectEqual(@as(usize, 0), pcnt[ti]);
++        }
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 6ee98c6a27..a82114e99f 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -91,6 +91,7 @@ pub fn experts(f: dk.exl3.Functions) void {
+     for (f.gm_dequant) |fun| note(fun, 32, 0, 1);
+     for (f.gm_rot) |row| for (row) |fun| note(fun, 256, 0, 1);
+     note(f.gm_plan, 512, 0, 1);
++    for (f.gm_plan_mp) |fun| note(fun, 512, 0, 1);
+     for (f.gm_gu) |row| for (row) |cfg| for (cfg) |fun| gm(fun);
+     for (f.gm_dn) |row| for (row) |fun| gm(fun);
+     for (f.gm2_gu) |row| for (row) |fun| gm(fun);
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index b2a37a4660..4420b4d2f1 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -33,6 +33,8 @@ pub const State = struct {
+     ids: std.ArrayList(u32) = .empty,
+     /// gm_plan's width-masked picks (int32 [P])
+     masked: ?cuda.DeviceBuffer = null,
++    /// gm_plan's multi-CTA histogram scratch (plan_scratch_bytes = 100,352 B)
++    plan_ws: ?cuda.DeviceBuffer = null,
+     /// the segment's layers and the MoE blocks seen: gm_ticket starts each layer's MoE, gm_plan reads its K2 table
+     layers: []const u32 = &.{},
+     moe: usize = 0,
+@@ -70,6 +72,7 @@ pub const State = struct {
+         if (s.k4ws.send) |*b| b.free();
+         if (s.k4ws.gathered) |*b| b.free();
+         if (s.masked) |*b| b.free();
++        if (s.plan_ws) |*b| b.free();
+         s.ids.deinit(gpa);
+         s.next.deinit(gpa);
+         if (s.agreement) |*x| x.deinit();
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_glue.zig b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+index 696285f3c8..0ef34baed7 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+@@ -2,6 +2,7 @@
+ 
+ const std = @import("std");
+ const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
+ const calls = @import("block_calls.zig");
+ const buffers = @import("buffers.zig");
+ const run = @import("run.zig");
+@@ -253,15 +254,16 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
+         const down = x[7].arg.b;
+         const bm: usize = @intCast(x[8].arg.i);
+         const Et: usize = @intCast(x[9].arg.i);
++        const ws: u64 = if (P > dk.exl3.plan_multi_min_pairs) try grow(&st.plan_ws, r.d, dk.exl3.plan_scratch_bytes) else 0;
+         // k2 0 (x3gm._run_v2's one plan, gm2pf.zig): every pick, no width mask
+-        if (k2 == 0) return r.kernels.experts(r.stream).gmPlan(try r.tensorAddr(pk), P, Et, bm, try r.tensorAddr(x[1].arg.t), try r.tensorAddr(x[2].arg.t), try r.tensorAddr(x[3].arg.t), try r.tensorAddr(x[4].arg.t), try r.tensorAddr(x[5].arg.t));
++        if (k2 == 0) return r.kernels.experts(r.stream).gmPlanScratch(try r.tensorAddr(pk), P, Et, bm, try r.tensorAddr(x[1].arg.t), try r.tensorAddr(x[2].arg.t), try r.tensorAddr(x[3].arg.t), try r.tensorAddr(x[4].arg.t), try r.tensorAddr(x[5].arg.t), ws);
+         var nb: [64]u8 = undefined;
+         // forms' "s.L<i>.ex.k2_{g,d}": each routed expert's K2 (gate = up), the shared expert's past Et (never read)
+         const tab = r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.ex.k2_{s}", .{ st.layer, if (down) "d" else "g" })) orelse return error.NoK2Table;
+         const masked = try grow(&st.masked, r.d, 4 * P);
+         try k.widthMask(try r.tensorAddr(pk), P, tab, Et, k2, masked);
+         const t = [5]u64{ try r.tensorAddr(x[1].arg.t), try r.tensorAddr(x[2].arg.t), try r.tensorAddr(x[3].arg.t), try r.tensorAddr(x[4].arg.t), try r.tensorAddr(x[5].arg.t) };
+-        return r.kernels.experts(r.stream).gmPlan(masked, P, Et, bm, t[0], t[1], t[2], t[3], t[4]);
++        return r.kernels.experts(r.stream).gmPlanScratch(masked, P, Et, bm, t[0], t[1], t[2], t[3], t[4], ws);
+     }
+     if (eql(u8, step, "swiglu")) {
+         // the shared expert's silu(min(g, limit)) * clamp(u, +-limit), fp32
+diff --git a/zig/tests/cuda/deepseek_v41/experts_cases.zig b/zig/tests/cuda/deepseek_v41/experts_cases.zig
+index 0daee6535e..360d9023f0 100644
+--- a/zig/tests/cuda/deepseek_v41/experts_cases.zig
++++ b/zig/tests/cuda/deepseek_v41/experts_cases.zig
+@@ -292,11 +292,19 @@ pub fn planCases(gpu: Gpu, k: *const dsv41.Kernels, dir: []const u8) !void {
+         const poff = try b.zeros(T * 4, 0xee);
+         const pcnt = try b.zeros(T * 4, 0xee);
+         const npass = try b.zeros(4, 0xee);
+-        try o.gmPlan(pk.ptr, P, E, bm, order.ptr, pe.ptr, poff.ptr, pcnt.ptr, npass.ptr);
+-        try stream.synchronize();
+-        for ([_][]const u8{ "order", "pe", "poff", "pcnt", "npass" }, [_]cuda.DeviceBuffer{ order, pe, poff, pcnt, npass }) |part, buf| {
+-            const name = try std.fmt.bufPrint(&name_buf, "c{d}_{s}", .{ i, part });
+-            try same(gpu, fx, buf, name, name);
++        const ws = try b.zeros(exl3.plan_scratch_bytes, 0xcc);
++        for ([_]u64{ 0, ws.ptr }) |scratch| {
++            try order.fill8(0xee, stream.handle);
++            try pe.fill8(0xee, stream.handle);
++            try poff.fill8(0xee, stream.handle);
++            try pcnt.fill8(0xee, stream.handle);
++            try npass.fill8(0xee, stream.handle);
++            try o.gmPlanScratch(pk.ptr, P, E, bm, order.ptr, pe.ptr, poff.ptr, pcnt.ptr, npass.ptr, scratch);
++            try stream.synchronize();
++            for ([_][]const u8{ "order", "pe", "poff", "pcnt", "npass" }, [_]cuda.DeviceBuffer{ order, pe, poff, pcnt, npass }) |part, buf| {
++                const name = try std.fmt.bufPrint(&name_buf, "c{d}_{s}", .{ i, part });
++                try same(gpu, fx, buf, name, name);
++            }
+         }
+     }
+     check.pass("BITEXACT x3gm_plan.cu == torch x3gm.plan on {d} cases (up to 24,576 pairs, 384 experts)", .{n});

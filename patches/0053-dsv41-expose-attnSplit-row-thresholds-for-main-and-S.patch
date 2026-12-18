@@ -1,0 +1,228 @@
+From c375c16579c7e4a6da1464befbc1ad4f08259e1f Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:39:43 +0700
+Subject: [PATCH 53/67] dsv41: expose attnSplit row thresholds for main and SWA
+ attention
+
+Add TF_DSV41_ATTN_SPLIT_ROWS and TF_DSV41_ATTN_SPLIT_SWA_ROWS (0..128, default 2) to control the row cutoff where R1 attention switches from split=4 to split=1, avoiding the R=3 drop on high-SM GPUs while keeping the default identical to the 2-row baseline.
+
+Store the thresholds on block.Options and read them strictly via serve_knobs_apply.zig (no global mutable cache or swallowed parse errors), registering both variables in environment_dsv41_rules.zig, env_validate_test.zig, docs/environment-names.md, and docs/environment.md. Also bound ticketLen to max(1024, n * tiles(heads) * 4) under r1/r1_sig so 128-row buckets never exceed s.attn.ticket (unchanged 1024 for n <= 64).
+
+Note: dspark_emit.zig (and TF_DSV41_DRAFT_ATTN_SPLIT_ROWS) is intentionally left untouched to avoid editing dspark* concurrently with sibling tracks; dspark_emit.zig continues calling Emitter.attnSplit(n) (default 2) with zero dead env vars.
+
+Ported and adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks zig/patches-upstream/0008-attn-split-thresholds.patch (Apache-2.0).
+---
+ docs/environment-names.md                     |  2 ++
+ docs/environment.md                           |  2 ++
+ zig/src/families/deepseek_v41/block.zig       |  4 +++
+ zig/src/families/deepseek_v41/block_attn.zig  |  6 ++--
+ zig/src/families/deepseek_v41/block_index.zig | 21 ++++++++++--
+ .../deepseek_v41/env_validate_test.zig        |  6 +++-
+ .../deepseek_v41/serve_knobs_apply.zig        |  2 ++
+ .../families/deepseek_v41/sm_plan_test.zig    | 34 +++++++++++++++++++
+ zig/src/platform/environment_dsv41_rules.zig  |  2 ++
+ 9 files changed, 73 insertions(+), 6 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index a3e2f85a09..399c233457 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -359,6 +359,8 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_ASSETS` | tool, test | loads |
+ | `TF_DSV41_ATTN_ROPE` | tool, test | other |
+ | `TF_DSV41_ATTN_SPLIT` | tool, test | other |
++| `TF_DSV41_ATTN_SPLIT_ROWS` | tool, test | other |
++| `TF_DSV41_ATTN_SPLIT_SWA_ROWS` | tool, test | other |
+ | `TF_DSV41_BATCH_SHORT` | tool, test | other |
+ | `TF_DSV41_BIAS_VL` | tool, test | other |
+ | `TF_DSV41_BOOT_GROWTH_GIB` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 8f9c5a85f7..ec431cb436 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -695,6 +695,8 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_MHC_DEFER_AT` | 0 or off or exchange (case-insensitive) |
+ | `TF_DSV41_MHC_DEFER_AT_ROWS` | a whole count 0..64 (default 0) |
+ | `TF_DSV41_ATTN_SPLIT` | a whole count 0..18446744073709551615 (default 0) |
++| `TF_DSV41_ATTN_SPLIT_ROWS` | a whole row count from 0 to 128 (default 2) |
++| `TF_DSV41_ATTN_SPLIT_SWA_ROWS` | a whole row count from 0 to 128 (default 2) |
+ | `TF_DSV41_ATTN_ROPE` | 0 or 1 |
+ | `TF_DSV41_MHC_TAIL` | 0 or 1 |
+ | `TF_DSV41_MOE_BF16` | 0 or 1 |
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 9f78669ac9..bd5b996204 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -107,6 +107,9 @@ pub const Options = struct {
+     rot_fold: u3 = 0,
+     /// decode knob set (same bits): ATTN_SPLIT, ATTN_ROPE, MHC_TAIL, MHC_DEFER, RG_PRUNE, PRUNE_KIT, MOE_BF16, RMS_FOLD
+     r1: bool = false,
++    /// TF_DSV41_ATTN_SPLIT_ROWS / _SWA_ROWS (with `r1`): max decode rows using ATTN_SPLIT=4 (default 2)
++    attn_split_rows: u32 = block_index.default_attn_split_rows,
++    attn_split_swa_rows: u32 = block_index.default_attn_split_rows,
+     /// TF_DSV41_ROUTER_GROUP_ROT: wide grouping and expert input rotation in one launch (default off).
+     router_group_rot: bool = false,
+     /// TF_DSV41_X3LD_EPI: decode x3ld + epilogues as two fused launches (ticket words "s.ex.epi" / "s.dx.epi")
+@@ -487,6 +490,7 @@ pub const Emitter = struct {
+     pub const selection = block_index.selection;
+     pub const ticketLen = block_index.ticketLen;
+     pub const attnSplit = block_index.attnSplit;
++    pub const attnSplitFor = block_index.attnSplitFor;
+     pub const rms = block_attn.rms;
+     pub const kvNormStoreOn = block_attn.kvNormStoreOn;
+     pub const normStore = block_attn.normStore;
+diff --git a/zig/src/families/deepseek_v41/block_attn.zig b/zig/src/families/deepseek_v41/block_attn.zig
+index 7d86eecf70..3a009ccc9b 100644
+--- a/zig/src/families/deepseek_v41/block_attn.zig
++++ b/zig/src/families/deepseek_v41/block_attn.zig
+@@ -10,7 +10,7 @@ const Proj = block.Emitter.Proj;
+ const Norm = block.Emitter.Norm;
+ const Paging = block.Emitter.Paging;
+ const Received = block.Emitter.Received;
+-const attnSplit = block.Emitter.attnSplit;
++const attnSplitFor = block.Emitter.attnSplitFor;
+ 
+ // attention ----------------------------------------------------------------------------------------------------
+ 
+@@ -364,11 +364,11 @@ pub fn attention(e: *Emitter, L: u32) !void {
+         .{ .i = 0 },                                                         .{ .i = 4 },
+     });
+     if (e.o.r1) {
+-        // ATTN_SPLIT 4 (a cluster of 4 a chunk up to ATTN_SPLIT_ROWS = 2 rows, 1 above) and ATTN_ROPE
++        // ATTN_SPLIT 4 (a cluster of 4 a chunk up to attn_split_rows / _swa_rows, 1 above) and ATTN_ROPE
+         const last = &e.out.items[e.out.items.len - 1];
+         const more = try e.a.alloc(calls.Named, last.args.len + 2);
+         @memcpy(more[0..last.args.len], last.args);
+-        more[last.args.len] = .{ .arg = .{ .i = attnSplit(n) } };
++        more[last.args.len] = .{ .arg = .{ .i = attnSplitFor(n, ratio == 0, e.o.attn_split_rows, e.o.attn_split_swa_rows) } };
+         more[last.args.len + 1] = .{ .arg = .{ .i = 1 } };
+         last.args = more;
+     } else if (e.o.r1_sig) try e.appendLast(&.{ .{ .i = 0 }, .{ .i = 0 } });
+diff --git a/zig/src/families/deepseek_v41/block_index.zig b/zig/src/families/deepseek_v41/block_index.zig
+index f0d5bb772c..938f08b89f 100644
+--- a/zig/src/families/deepseek_v41/block_index.zig
++++ b/zig/src/families/deepseek_v41/block_index.zig
+@@ -33,12 +33,29 @@ pub fn selection(e: *Emitter, src: u32) ![2]Arg {
+ 
+ /// attn_cuda's ticket words: a (row, head tile)'s ranks, 4 with the split kernel (`r1` or `r1_sig`)
+ pub fn ticketLen(e: *const Emitter) i64 {
+-    return if (e.o.r1 or e.o.r1_sig) 1024 else 256;
++    const tiles = @import("dsv41_kernels").ops.attn.tiles(@as(i64, e.cfg.heads));
++    return if (e.o.r1 or e.o.r1_sig) @max(@as(i64, 1024), e.n * tiles * 4) else 256;
++}
++
++pub const default_attn_split_rows: u32 = 2;
++
++pub fn attnSplitRowsEnv() !u32 {
++    return @import("sys").environment.read(u32, "TF_DSV41_ATTN_SPLIT_ROWS", default_attn_split_rows);
++}
++
++pub fn attnSplitSwaRowsEnv() !u32 {
++    return @import("sys").environment.read(u32, "TF_DSV41_ATTN_SPLIT_SWA_ROWS", default_attn_split_rows);
+ }
+ 
+ /// attn_cuda.split: CTAs a chunk with `r1` (ATTN_SPLIT 4 up to ATTN_SPLIT_ROWS = 2 rows, 1 above)
+ pub fn attnSplit(n: i64) i64 {
+-    return if (n <= 2) 4 else 1;
++    return attnSplitFor(n, false, default_attn_split_rows, default_attn_split_rows);
++}
++
++/// attn_cuda.split with separate SWA-only and compressed/full row thresholds (default 2 each).
++pub fn attnSplitFor(n: i64, swa_only: bool, rows: u32, swa_rows: u32) i64 {
++    const lim: i64 = @intCast(if (swa_only) swa_rows else rows);
++    return if (n <= lim) 4 else 1;
+ }
+ 
+ /// The indexer: query projection and rope, scores over the keys, top-k (and a candidate source's blocks).
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index e5c4fb77a0..6e3df3924a 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 106, 56, 34, 54 }, counts);
++    try t.expectEqual([4]usize{ 106, 58, 34, 54 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -167,6 +167,10 @@ test "DeepSeek strict env: every numeric refusal is named, not defaulted or clam
+     for ([_][]const u8{ "3", "110001", "-1" }) |raw| try check("TF_DSV41_VISION_MAX_ROWS", raw, false);
+     for ([_][]const u8{ "1", " 2 ", "3", "32" }) |raw| try check("TF_DSV41_X3LD_DOWN_SK", raw, true);
+     for ([_][]const u8{ "0", "33", "-1", "auto" }) |raw| try check("TF_DSV41_X3LD_DOWN_SK", raw, false);
++    for ([_][]const u8{ "TF_DSV41_ATTN_SPLIT_ROWS", "TF_DSV41_ATTN_SPLIT_SWA_ROWS" }) |name| {
++        for ([_][]const u8{ "0", "2", " 8 ", "128" }) |raw| try check(name, raw, true);
++        for ([_][]const u8{ "129", "-1", "auto" }) |raw| try check(name, raw, false);
++    }
+ }
+ 
+ test "DeepSeek strict env: layer ranges, row buckets, image, index split and rot fold modes refuse ignored tails" {
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 1721b10059..e1b9f705fa 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -34,6 +34,8 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.router_group_rot = try routerGroupRot(&env);
+     f.opts.x3ld_epi = try x3ldEpi(&env);
+     f.opts.x3ld_down_sk = try @import("block_moe.zig").downSkEnv();
++    f.opts.attn_split_rows = try @import("block_index.zig").attnSplitRowsEnv();
++    f.opts.attn_split_swa_rows = try @import("block_index.zig").attnSplitSwaRowsEnv();
+     f.opts.pfd = try pfDense(a, io, &env);
+     f.opts.pf_dense_fp8 = try pk.pfDenseFp8(&env);
+     f.opts.gm_fp8 = try pk.gmFp8(&env);
+diff --git a/zig/src/families/deepseek_v41/sm_plan_test.zig b/zig/src/families/deepseek_v41/sm_plan_test.zig
+index 71bc229df5..b8fa2994ca 100644
+--- a/zig/src/families/deepseek_v41/sm_plan_test.zig
++++ b/zig/src/families/deepseek_v41/sm_plan_test.zig
+@@ -256,3 +256,37 @@ test "PfDense.pickFor: 48-SM matches pick(), 188-SM re-prices wave efficiency an
+     }
+     try t.expect(checked > 0);
+ }
++
++test "attnSplitFor: default threshold stays 2, SWA and full layers split independently, ticketLen covers 128 rows" {
++    const bi = @import("block_index.zig");
++    try t.expectEqual(@as(i64, 4), bi.attnSplit(1));
++    try t.expectEqual(@as(i64, 4), bi.attnSplit(2));
++    try t.expectEqual(@as(i64, 1), bi.attnSplit(3));
++    try t.expectEqual(@as(i64, 1), bi.attnSplitFor(1, false, 0, 8));
++    try t.expectEqual(@as(i64, 4), bi.attnSplitFor(8, true, 0, 8));
++    try t.expectEqual(@as(i64, 4), bi.attnSplitFor(8, false, 8, 2));
++    try t.expectEqual(@as(i64, 1), bi.attnSplitFor(3, true, 8, 2));
++
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const w = try widths(a);
++    const c: Config = .{};
++    // Layer 0 is SWA-only (ratio=0); layer 2 is compressed/full (ratio=2).
++    const cs = try block.emit(a, &c, &w, .{ .r1 = true, .attn_split_rows = 8, .attn_split_swa_rows = 2 }, &.{ 0, 2 }, 4, 0, false);
++    var splits: [2]i64 = .{ 0, 0 };
++    var idx: usize = 0;
++    for (cs) |call| {
++        if (!std.mem.eql(u8, call.name, "tf_dsv41_attn_cuda_v1.attn")) continue;
++        splits[idx] = call.args[23].arg.i;
++        idx += 1;
++    }
++    try t.expectEqual(@as(usize, 2), idx);
++    try t.expectEqual([2]i64{ 1, 4 }, splits);
++
++    var e64: block.Emitter = .{ .a = a, .cfg = &c, .w = &w, .o = .{ .r1 = true }, .n = 64, .start = 0 };
++    try t.expectEqual(@as(i64, 1024), e64.ticketLen());
++    var e128: block.Emitter = .{ .a = a, .cfg = &c, .w = &w, .o = .{ .r1 = true }, .n = 128, .start = 0 };
++    try t.expectEqual(@as(i64, 2048), e128.ticketLen());
++    _ = .{ &e64, &e128 };
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 6439d0064b..eb61f539be 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -78,6 +78,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_CONTEXT", .scope = .dsv41, .kind = .u64, .min = 1, .max = std.math.maxInt(i64), .forms = "a whole position count from 1 to 9223372036854775807" },
+     .{ .name = "TF_DSV41_SLOTS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 32, .forms = "a whole slot count from 1 to 32" },
+     .{ .name = "TF_DSV41_X3LD_DOWN_SK", .scope = .dsv41, .kind = .u32, .trim = " \t", .min = 1, .max = 32, .forms = "a whole K-split count from 1 to 32 (unset: auto; non-fused x3ld down only)" },
++    .{ .name = "TF_DSV41_ATTN_SPLIT_ROWS", .scope = .dsv41, .kind = .u32, .trim = " \t", .max = 128, .forms = "a whole row count from 0 to 128 (default 2)" },
++    .{ .name = "TF_DSV41_ATTN_SPLIT_SWA_ROWS", .scope = .dsv41, .kind = .u32, .trim = " \t", .max = 128, .forms = "a whole row count from 0 to 128 (default 2)" },
+     .{ .name = "TF_DSV41_NUCLEUS", .scope = .dsv41, .kind = .u32, .forms = "a whole candidate count from 0 to 4294967295 (0 disables the nucleus)" },
+     .{ .name = "TF_DSV41_POOL_TOKENS", .scope = .dsv41, .kind = .u64, .forms = "a whole unsigned 64-bit token count" },
+     .{ .name = "TF_DSV41_KV_SPLIT_UNION_MIB", .scope = .dsv41, .kind = .u64, .max = std.math.maxInt(i64) >> 20, .forms = "a whole MiB count from 0 to 8796093022207" },

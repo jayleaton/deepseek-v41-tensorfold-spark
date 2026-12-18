@@ -1,0 +1,98 @@
+From 72ce7983c3a60d7597b5d2baaa9227228207628e Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 03:11:11 +0700
+Subject: [PATCH 141/145] dsv41: validate swiglu_rot_quant strides/suh and
+ swigluProj row shape
+
+Address Wave 13 review Minor 2 and Nit 4 (0-ULP polish):
+- kernels_replay.zig (pfdenseSwigluRotQuant): enforce stride.len >= 2 and inner stride == 1 on g, u, and x8, plus suh.dtype == .f16 and suh.stride[len - 1] == 1 (with non-empty stride check), matching kernels_attn_pf.zig:182-194; add unit test covering valid f32/bf16 dispatch and invalid inputs.
+- block_prefill.zig (Seg.swigluProj): derive m from g.t.shape[0] instead of e.n, verify 2D g/u [m, k] and y [m, n] shapes match, and scope e.n = m around downstream fp8Pre/proj emission.
+---
+ .../families/deepseek_v41/block_prefill.zig   |  7 ++-
+ .../families/deepseek_v41/kernels_replay.zig  | 46 +++++++++++++++++--
+ 2 files changed, 48 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index 89e21b4d67..2dd1618af7 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -308,7 +308,12 @@ pub const Seg = struct {
+     /// Fuses fp32/bf16 swiglu(g, u, lim) into rot_quant before `w` when TF_DSV41_PF_DENSE_FP8 applies, else L.sh.act.
+     pub fn swigluProj(s: *Seg, w: []const u8, form: Form, g: Arg, u: Arg, lim: f64, k: i64, n: i64, y: Arg) !void {
+         const e = s.e;
+-        const m = e.n;
++        if (g.t.shape.len != 2 or u.t.shape.len != 2 or y.t.shape.len != 2) return error.Unsupported;
++        const m = g.t.shape[0];
++        if (u.t.shape[0] != m or g.t.shape[1] != k or u.t.shape[1] != k or y.t.shape[0] != m or y.t.shape[1] != n) return error.Unsupported;
++        const seg_rows = e.n;
++        e.n = m;
++        defer e.n = seg_rows;
+         if (g.t.dt == u.t.dt and (g.t.dt == .f32 or g.t.dt == .bf16)) {
+             if (try s.fp8K2(w, form, m, k, n)) |k2| {
+                 const x8 = try e.buf("s.pf.xh8", .{}, .u8, &.{ m, k });
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index 629630ac67..7691c7197e 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -234,15 +234,19 @@ fn pfdenseSwigluRotQuant(o: @import("kernels_ops.zig").Ops, args: []const Arg, k
+     const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "g", "u", "suh", "x8", "xsc", "limit" } };
+     const g = try c.tensor(0);
+     const u = try c.tensor(1);
++    const suh = try c.tensor(2);
+     const x8 = try c.tensor(3);
+     const xsc = try c.tensor(4);
+     const M = try dim(g, 0);
+     const K = try dim(g, 1);
+-    if (g.dtype != u.dtype or (g.dtype != .f32 and g.dtype != .bf16) or g.stride[0] != K or u.stride[0] != K) return error.WrongArgument;
+-    if (try dim(u, 0) != M or try dim(u, 1) != K or numel(try c.tensor(2)) < K) return error.WrongArgument;
+-    if (x8.dtype != .u8 or try dim(x8, 0) != M or try dim(x8, 1) != K or x8.stride[0] != K) return error.WrongArgument;
++    if (g.dtype != u.dtype or (g.dtype != .f32 and g.dtype != .bf16)) return error.WrongArgument;
++    if (g.stride.len < 2 or u.stride.len < 2 or x8.stride.len < 2) return error.WrongArgument;
++    if (g.stride[0] != K or g.stride[1] != 1 or u.stride[0] != K or u.stride[1] != 1) return error.WrongArgument;
++    if (try dim(u, 0) != M or try dim(u, 1) != K) return error.WrongArgument;
++    if (suh.dtype != .f16 or numel(suh) < K or suh.stride.len == 0 or suh.stride[suh.stride.len - 1] != 1) return error.WrongArgument;
++    if (x8.dtype != .u8 or try dim(x8, 0) != M or try dim(x8, 1) != K or x8.stride[0] != K or x8.stride[1] != 1) return error.WrongArgument;
+     if (xsc.dtype != .f32 or numel(xsc) < M) return error.WrongArgument;
+-    try @import("kernels_pfd_fp8.zig").swigluRotQuant(o, g.ptr, u.ptr, try c.ptr(2), x8.ptr, xsc.ptr, @intCast(M), @intCast(K), @floatCast(try c.float(5)), g.dtype == .bf16);
++    try @import("kernels_pfd_fp8.zig").swigluRotQuant(o, g.ptr, u.ptr, suh.ptr, x8.ptr, xsc.ptr, @intCast(M), @intCast(K), @floatCast(try c.float(5)), g.dtype == .bf16);
+     return true;
+ }
+ const paced = replay_ops.paced;
+@@ -274,3 +278,37 @@ test "attention qropeFlags encodes bit 1 only for split 1 or 4 when enabled" {
+     try std.testing.expectEqual(@as(c_int, 2), f(0, 4, true));
+     try std.testing.expectEqual(@as(c_int, 3), f(1, 4, true));
+ }
++
++test "pfdenseSwigluRotQuant validates inner strides, suh dtype, and matching dtypes" {
++    const tt = std.testing;
++    var funcs: ops.Functions = undefined;
++    funcs.pfd_fp8 = null;
++    const o: ops.Ops = .{ .f = &funcs, .s = undefined };
++    const sh2 = [_]i64{ 4, 128 };
++    const st2 = [_]i64{ 128, 1 };
++    const st2_bad = [_]i64{ 128, 2 };
++    const base_g: Tensor = .{ .ptr = 256, .dtype = .bf16, .shape = &sh2, .stride = &st2 };
++    const base_suh: Tensor = .{ .ptr = 512, .dtype = .f16, .shape = &.{128}, .stride = &.{1} };
++    const base_x8: Tensor = .{ .ptr = 1024, .dtype = .u8, .shape = &sh2, .stride = &st2 };
++    const base_xsc: Tensor = .{ .ptr = 2048, .dtype = .f32, .shape = &.{4}, .stride = &.{1} };
++    for ([_]DType{ .f32, .bf16 }) |dt| {
++        var g = base_g;
++        g.dtype = dt;
++        const ok = [_]Arg{ .{ .tensor = g }, .{ .tensor = g }, .{ .tensor = base_suh }, .{ .tensor = base_x8 }, .{ .tensor = base_xsc }, .{ .float = 7.0 } };
++        try tt.expectError(error.Unsupported, pfdenseSwigluRotQuant(o, &ok, &.{}));
++    }
++    const bads = [_][4]Tensor{
++        .{ .{ .ptr = 256, .dtype = .bf16, .shape = &sh2, .stride = &st2_bad }, base_g, base_suh, base_x8 },
++        .{ base_g, .{ .ptr = 256, .dtype = .bf16, .shape = &sh2, .stride = &st2_bad }, base_suh, base_x8 },
++        .{ base_g, base_g, base_suh, .{ .ptr = 1024, .dtype = .u8, .shape = &sh2, .stride = &st2_bad } },
++        .{ base_g, base_g, .{ .ptr = 512, .dtype = .bf16, .shape = &.{128}, .stride = &.{1} }, base_x8 },
++        .{ base_g, base_g, .{ .ptr = 512, .dtype = .f16, .shape = &.{128}, .stride = &.{2} }, base_x8 },
++        .{ base_g, base_g, .{ .ptr = 512, .dtype = .f16, .shape = &.{128}, .stride = &.{} }, base_x8 },
++        .{ base_g, .{ .ptr = 256, .dtype = .f32, .shape = &sh2, .stride = &st2 }, base_suh, base_x8 },
++        .{ .{ .ptr = 256, .dtype = .bf16, .shape = &sh2, .stride = &.{128} }, base_g, base_suh, base_x8 },
++    };
++    for (bads) |b| {
++        const a = [_]Arg{ .{ .tensor = b[0] }, .{ .tensor = b[1] }, .{ .tensor = b[2] }, .{ .tensor = b[3] }, .{ .tensor = base_xsc }, .{ .float = 7.0 } };
++        try tt.expectError(error.WrongArgument, pfdenseSwigluRotQuant(o, &a, &.{}));
++    }
++}

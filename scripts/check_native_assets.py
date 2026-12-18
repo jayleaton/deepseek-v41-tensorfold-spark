@@ -77,11 +77,16 @@ def identity(args):
             or layers != len(cfg['engram_layer_ids']) or len(data) != 96 + layers * 232 + vocab * 4
             or data[32:64].hex() != files['tokenizer.json'] or data[64:96].hex() != files['config.json']):
         raise ValueError('Engram token-map geometry/provenance differs from this pack')
+    world = getattr(args, 'world', 2)
+    total_heads = (order - 1) * heads
+    if world < 1 or world > 64 or not 0 <= args.rank < world or total_heads % world != 0:
+        raise ValueError(f'invalid rank/world ({args.rank}/{world}) for {total_heads} Engram heads')
+    part = total_heads // world
     for i, layer in enumerate(cfg['engram_layer_ids']):
         got_layer, total = struct.unpack_from('<2I', data, 96 + i * 232)
         primes = struct.unpack_from('<24I', data, 136 + i * 232)
-        lo, hi = sum(primes[:args.rank * 12]), sum(primes[:(args.rank + 1) * 12])
-        shard = args.engram / f'engram-l{layer}-r{args.rank}of2.bin'
+        lo, hi = sum(primes[:args.rank * part]), sum(primes[:(args.rank + 1) * part])
+        shard = args.engram / f'engram-l{layer}-r{args.rank}of{world}.bin'
         with shard.open('rb') as stream:
             header = struct.unpack('<6Q', stream.read(48))
         if (got_layer != layer or total != sum(primes) or header != (0x31344E4531565344, layer, lo, hi, total, 264)
@@ -92,10 +97,18 @@ def identity(args):
         files['assets/' + name] = sha(args.assets / name)
     # The forwarded engine settings both ranks must share; rank-local ones are left out.
     _, settings = engine_settings.manifest()
+    backend = os.environ.get('TF_COMM_BACKEND', 'roce')
     profile = {k: os.environ[k] for k in engine_settings.forwarded(os.environ, settings)
-               if not k.startswith('NCCL_') and k not in engine_settings.RANK_LOCAL}
+               if not k.startswith('NCCL_') and k not in engine_settings.RANK_LOCAL
+               and (backend == 'roce' or not k.startswith(('TF_TP_ROCE_', 'TF_ROCE')))}
+    # Launcher-gated knobs: run-zig.sh unexports them when omitted (e.g. non-aarch64 / non-GB10),
+    # so hashing exported non-empty values still catches pair drift on 2x DGX Spark.
+    for key in ('TF_CUDA_HOST_WFE', 'TF_DSV41_L2PF_PACE_GBPS'):
+        if key in settings and os.environ.get(key):
+            profile[key] = os.environ[key]
     transport = {key: os.environ.get(key, default) for key, default in
-                 [('TF_COMM_BACKEND', 'roce'), ('TF_TP_MASTER', ''), ('TF_TP_PORT', '29571')]}
+                 [('TF_COMM_BACKEND', 'roce'), ('TF_TP_MASTER', ''), ('TF_TP_PORT', '29571'),
+                  ('TF_TP_WORLD', str(world))]}
     value = {'engine': args.revision, 'image': args.image_id, 'files': files,
              'profile': profile, 'transport': transport}
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
@@ -105,7 +118,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--needs', type=Path)
     parser.add_argument('--aot', type=Path)
-    parser.add_argument('--rank', type=int, choices=(0, 1))
+    parser.add_argument('--rank', type=int)
+    parser.add_argument('--world', type=int, default=2)
     for name in ('model', 'engram', 'assets'):
         parser.add_argument('--' + name, type=Path)
     parser.add_argument('--context', type=int)

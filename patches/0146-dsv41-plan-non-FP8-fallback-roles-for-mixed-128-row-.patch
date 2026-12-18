@@ -1,0 +1,271 @@
+From aed20afa432cad954f37fc4d6cf3de2fde5107d7 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 14:28:55 +0700
+Subject: [PATCH] dsv41: plan non-FP8 fallback roles for mixed <128-row VL k4
+ and 2K prefill chunks
+
+Under TF_DSV41_BIAS_VL=1 with TF_DSV41_GM_FP8=1 and/or TF_DSV41_PF_DENSE_FP8=1,
+forward_prefill_k4.planWorkspace only sampled image_rows=-1 (both ni and nt at
+seg_rows >= 128), omitting non-FP8 fallback roles (s.ex.xg, L.sh.act, and
+s.pf.xh on all-FP8 dense packs) from ws.plan and k4Trim's keep-set. Mixed VL
+chunks where 0 < nt < 128 or 0 < ni < 128 fell back to non-FP8 in moeSplit and
+failed with error.Unbound.
+
+Sample fp8Below (min_rows - 1 = 127) in both planWorkspace (when image_rows < 0)
+and planPrograms (also fixing 65..127-row 2K fallback sizing), and sample
+image_rows=0 when image_rows < 0 with pf_overlap >= 2. Under PF_WS_SHARE=1,
+k4Trim shares the <128-row fallback roles from the forward's 2K plan for 0 B
+extra k4~ workspace VRAM.
+---
+ .../families/deepseek_v41/forward_prefill.zig |   4 +-
+ .../deepseek_v41/forward_prefill_k4.zig       |  27 +++
+ zig/src/families/deepseek_v41/pf4k_test.zig   | 159 ++++++++++++++++++
+ 3 files changed, 189 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index 4420b4d2f1..2be4e33d49 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -159,7 +159,8 @@ pub fn planPrograms(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u3
+     // The second streams buffer runs at up to split_rows rows, so plan a program there too.
+     const split_below: u32 = if (f.opts.mhc_pf_split) @intCast(@import("mhc_split.zig").min_rows - 1) else 0;
+     const pf_below: u32 = if (f.opts.mhc_pf_fused) @intCast(block_prefill.pf_rows - 1) else 0;
+-    const sizes = [_]u32{ rows, split_below, pf_below, 64, @intCast(block_prefill.split_rows), 17, 16 };
++    const fb = pf_k4.fp8Below(f.opts);
++    const sizes = [_]u32{ rows, split_below, pf_below, fb[0], fb[1], 64, @intCast(block_prefill.split_rows), 17, 16 };
+     for (sizes, 0..) |n, i| {
+         if (n == 0 or n > rows) continue; // no segment is that long
+         if (i > 0 and n == sizes[i - 1]) continue;
+@@ -182,6 +183,7 @@ pub fn planPrograms(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u3
+     runs_o.image_rows = 0; // emitMulti rejects split-MoE image_rows != 0, while text runs still execute with image_rows = 0
+     const runs = try block_prefill.planRuns(ra.allocator(), f.cfg, f.widths, runs_o, if (replay) try encoderLayers(f, layers) else layers, if (replay) try decoderLayers(f, layers) else null, rows, if (replay) .encoder else .whole);
+     for (runs.items) |cs| try p.add(cs);
++    if (runs.items.len == 0 and f.opts.pf_overlap >= 2 and image_opts.planOptions(f).image_rows < 0) try p.add(try block_prefill.emitPrefill(ra.allocator(), f.cfg, f.widths, runs_o, layers, rows, 0, !replay and !f.front_stage));
+     try @import("index_scratch.zig").plan(p, rows, image_opts.planOptions(f), f.cfg, "");
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_k4.zig b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+index 7b2667e10b..10a5fac01e 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_k4.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+@@ -4,6 +4,7 @@ const std = @import("std");
+ const scratch = @import("prefill_scratch.zig");
+ const quiet = @import("builtin").is_test; // a test's stderr is the build runner's channel
+ const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
+ const calls = @import("block_calls.zig");
+ const buffers = @import("buffers.zig");
+ const block = @import("block.zig");
+@@ -42,6 +43,13 @@ pub fn k4Trim(gpa: std.mem.Allocator, wp: *buffers.Plan, forward: *const buffers
+     }
+ }
+ 
++/// Largest row counts strictly below FP8 prefill thresholds (non-FP8 fallback ceiling).
++pub fn fp8Below(o: block.Options) [2]u32 {
++    const gm: u32 = if (o.gm_fp8 and o.gm_v2 != .off) @intCast(dk.gm_fp8.min_rows - 1) else 0;
++    const pfd: u32 = if (o.pf_dense_fp8 and o.pfd != null) @intCast(dk.ops.pfd.fp8_min_rows - 1) else 0;
++    return .{ gm, if (pfd == gm) 0 else pfd };
++}
++
+ /// The workspace programs: TF_DSV41_PF_4K's 4,096-row encoder segment and TF_DSV41_PF_TBO's pair, at 0 and last start.
+ pub fn planWorkspace(f: *Forward, wp: *buffers.Plan, rows: u32, layers: []const u32) !void {
+     const replay = pf.state(f).mode == .replay;
+@@ -56,6 +64,25 @@ pub fn planWorkspace(f: *Forward, wp: *buffers.Plan, rows: u32, layers: []const
+             const cs = try block_prefill.emitReplay(ka.allocator(), f.cfg, f.widths, o4, enc, seg_rows, start, .encoder);
+             try wp.add(try block_prefill.ownCalls(ka.allocator(), cs, K4.tag));
+         }
++        if (o4.image_rows < 0) {
++            for (fp8Below(o4)) |below| if (below > 0 and below < seg_rows) {
++                var om = o4;
++                om.image_rows = below;
++                var ka = std.heap.ArenaAllocator.init(f.gpa);
++                defer ka.deinit();
++                const cs = try block_prefill.emitReplay(ka.allocator(), f.cfg, f.widths, om, enc, seg_rows, 0, .encoder);
++                try wp.add(try block_prefill.ownCalls(ka.allocator(), cs, K4.tag));
++            };
++            if (o4.pf_overlap >= 2) {
++                var ot = o4;
++                ot.image_rows = 0;
++                ot.image_keep = false;
++                var ka = std.heap.ArenaAllocator.init(f.gpa);
++                defer ka.deinit();
++                const cs = try block_prefill.emitReplay(ka.allocator(), f.cfg, f.widths, ot, enc, seg_rows, 0, .encoder);
++                try wp.add(try block_prefill.ownCalls(ka.allocator(), cs, K4.tag));
++            }
++        }
+         try @import("index_scratch.zig").plan(wp, seg_rows, o4, f.cfg, K4.tag);
+     }
+     if (replay and f.opts.pf_tbo and rows >= 2 * block_prefill.tbo_min) {
+diff --git a/zig/src/families/deepseek_v41/pf4k_test.zig b/zig/src/families/deepseek_v41/pf4k_test.zig
+index 74c438aedc..7c3541b400 100644
+--- a/zig/src/families/deepseek_v41/pf4k_test.zig
++++ b/zig/src/families/deepseek_v41/pf4k_test.zig
+@@ -430,6 +430,165 @@ test "TF_DSV41_PF_8K: requires memory ack, rejects PF_4K combo, emits 8,064-row
+     try testing.expectError(error.Unsupported, bp.emitReplay(a, &cfg, &w, o8, &layers, 8192, 0, .encoder));
+ }
+ 
++fn bindPlan(r: *@import("run.zig").Runner, pl: *const buffers.Plan) !void {
++    for (pl.sizes.keys()) |k| try r.external(k, 0x10000);
++}
++
++fn verifyArgBound(r: *const @import("run.zig").Runner, x: calls.Arg, p: *const buffers.Plan, wp: *const buffers.Plan) !void {
++    switch (x) {
++        .list => |items| for (items) |y| try verifyArgBound(r, y, p, wp),
++        .t, .opaque_table => |t| {
++            if (t.role != .buf) return;
++            const need = buffers.extent(t);
++            if (need == 0) return;
++            _ = try r.tensorAddr(t);
++            const b = t.role.buf;
++            const have = if (std.mem.indexOf(u8, b, fp.K4.tag) != null) wp.sizes.get(b) orelse 0 else p.sizes.get(b) orelse 0;
++            try testing.expect(have >= need);
++        },
++        else => {},
++    }
++}
++
++fn verifyCallsBound(r: *const @import("run.zig").Runner, cs: []const calls.Call, p: *const buffers.Plan, wp: *const buffers.Plan) !void {
++    for (cs) |c| for (c.args) |a| try verifyArgBound(r, a.arg, p, wp);
++}
++
++test "BIAS_VL + GM_FP8 + PF_DENSE_FP8: mixed <128-row VL splits stay bound and within planned sizes in k4~ and 2K" {
++    const ws = @import("forward_prefill_k4.zig");
++    const scratch = @import("prefill_scratch.zig");
++    const run = @import("run.zig");
++    const PfDense = @import("knob_types.zig").PfDense;
++    const cuda = @import("cuda");
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const aa = arena.allocator();
++    const cfg: Config = .{};
++    var layers: [25]u32 = undefined;
++    for (&layers, 0..) |*l, i| l.* = @intCast(i);
++    const enc = layers[0..21];
++    const pfd_cfg: PfDense = .{};
++    var w_mix = try widths(aa);
++    for (layers) |L| try w_mix.gm.put(aa, L, .{ (1 << 3) | (1 << 5), (1 << 4) | (1 << 10) });
++    // All-FP8 dense pack: every encoder dense weight is K2=10 so s.pf.xh is omitted at n >= 128.
++    var w_all_fp8 = try widths(aa);
++    var vit = w_all_fp8.dense.valueIterator();
++    while (vit.next()) |v| v.* = 10;
++    for (layers) |L| try w_all_fp8.gm.put(aa, L, .{ (1 << 3) | (1 << 5), (1 << 4) | (1 << 10) });
++
++    const cases = [_]struct { w: *const block.Widths, cap: u32, ov: i64, gm_mode: @import("knob_types.zig").GmMode }{
++        .{ .w = &w_mix, .cap = 8064, .ov = 0, .gm_mode = .one },
++        .{ .w = &w_all_fp8, .cap = 8064, .ov = 0, .gm_mode = .one },
++        .{ .w = &w_mix, .cap = 4096, .ov = 0, .gm_mode = .split },
++        .{ .w = &w_all_fp8, .cap = 4096, .ov = 2, .gm_mode = .one },
++    };
++    for (cases) |tc| {
++        const base: block.Options = .{
++            .world = 2,
++            .gm_v2 = tc.gm_mode,
++            .gm_fp8 = true,
++            .gm_fp8_v2 = true,
++            .pf_dense_fp8 = true,
++            .pfd = &pfd_cfg,
++            .attn_pf_cuda = true,
++            .mhc_pf_fused = true,
++            .mhc_pf_split = tc.ov == 0,
++            .branches = tc.ov > 0,
++            .pf_overlap = tc.ov,
++            .rg_tc = true,
++            .limit = 1 << 16,
++            .rope_rows = (1 << 16) + 2048,
++            .index_budget = 64 << 20,
++            .taps = tc.ov == 0,
++        };
++        var f = @import("forward.zig").Forward.init(aa, &cfg, tc.w, base, undefined, undefined);
++        f.layers = &layers;
++        f.images = true;
++        f.image_bias = true;
++        var st: fp.State = .{ .mode = .replay, .k4 = true, .k4ws = .{ .seg_rows = tc.cap } };
++        f.prefill_state = &st;
++        var p: buffers.Plan = .{ .a = aa };
++        var orig_wp: buffers.Plan = .{ .a = aa };
++        try fp.planPrograms(&f, &p, 2048, &layers);
++        try ws.planWorkspace(&f, &orig_wp, 2048, &layers);
++
++        if (tc.ov == 0) {
++            // Measure exact k4~ workspace byte delta vs pre-fix (image_rows = -1 endpoints only).
++            var pre_wp: buffers.Plan = .{ .a = aa };
++            const o4 = ws.k4OptionsRows(@import("image_opts.zig").planOptions(&f), tc.cap);
++            const top4 = try fp.lastStartWith(&f, o4, enc, tc.cap, .encoder);
++            for ([_]i64{ 0, top4 }) |start| {
++                const cs = try bp.emitReplay(aa, &cfg, tc.w, o4, enc, tc.cap, start, .encoder);
++                try pre_wp.add(try bp.ownCalls(aa, cs, fp.K4.tag));
++            }
++            try @import("index_scratch.zig").plan(&pre_wp, tc.cap, o4, &cfg, fp.K4.tag);
++            const delta_unshared_alias = scratch.Layout.init(&orig_wp, true).bytes - scratch.Layout.init(&pre_wp, true).bytes;
++            const delta_unshared_raw = scratch.Layout.init(&orig_wp, false).bytes - scratch.Layout.init(&pre_wp, false).bytes;
++            const iw: u64 = @intCast((try @import("partition.zig").expertShare(&cfg, 0, 2)).len);
++            const sh_act_bytes: u64 = std.mem.alignForward(u64, 127 * iw * 4, 256);
++            const ex_xg_bytes: u64 = std.mem.alignForward(u64, 127 * @as(u64, cfg.topk) * iw * 2, 256);
++            const pf_xh_bytes: u64 = if (pre_wp.sizes.contains("s.k4~pf.xh")) 0 else std.mem.alignForward(u64, 127 * @as(u64, cfg.hidden) * 2, 256);
++            try testing.expectEqual(sh_act_bytes + pf_xh_bytes, delta_unshared_alias);
++            try testing.expectEqual(sh_act_bytes + ex_xg_bytes + pf_xh_bytes, delta_unshared_raw);
++            // Under PF_WS_SHARE=1 (k4Trim), all <128-row fallback roles share the forward's 2K plan: 0 extra k4~ bytes.
++            var pre_trim: buffers.Plan = .{ .a = aa };
++            for (pre_wp.sizes.keys(), pre_wp.sizes.values()) |k, v| try pre_trim.sizes.put(aa, k, v);
++            var pre_keep: bp.Keep = .empty;
++            try fp.k4Trim(aa, &pre_trim, &p, &pre_keep);
++            var post_trim: buffers.Plan = .{ .a = aa };
++            for (orig_wp.sizes.keys(), orig_wp.sizes.values()) |k, v| try post_trim.sizes.put(aa, k, v);
++            var post_keep: bp.Keep = .empty;
++            try fp.k4Trim(aa, &post_trim, &p, &post_keep);
++            try testing.expectEqual(scratch.Layout.init(&pre_trim, true).bytes, scratch.Layout.init(&post_trim, true).bytes);
++            try testing.expectEqual(scratch.Layout.init(&pre_trim, false).bytes, scratch.Layout.init(&post_trim, false).bytes);
++        }
++
++        for ([_]bool{ false, true }) |shared| {
++            var wp: buffers.Plan = .{ .a = aa };
++            for (orig_wp.sizes.keys(), orig_wp.sizes.values()) |k, v| try wp.sizes.put(aa, k, v);
++            var keep: bp.Keep = .empty;
++            if (shared) try fp.k4Trim(aa, &wp, &p, &keep);
++
++            var triton: cuda.aot.Set = undefined;
++            triton.variants = &.{};
++            var runner: run.Runner = .{ .gpa = testing.allocator, .d = undefined, .stream = undefined, .kernels = undefined, .triton = &triton, .weights = undefined, .glue = undefined };
++            defer {
++                var it = runner.addrs.keyIterator();
++                while (it.next()) |k| testing.allocator.free(k.*);
++                runner.addrs.deinit(testing.allocator);
++            }
++            try bindPlan(&runner, &p);
++            try bindPlan(&runner, &wp);
++
++            const cap: i64 = @intCast(tc.cap);
++            const img_cases = [_]i64{ cap - 110, 110, cap - 127, 127, cap - 1, 1, 0, cap };
++            for (img_cases) |ni| {
++                var tmp = std.heap.ArenaAllocator.init(testing.allocator);
++                defer tmp.deinit();
++                const ta = tmp.allocator();
++                var seg_o = ws.k4OptionsRows(base, tc.cap);
++                seg_o.image_keep = ni > 0;
++                seg_o.image_rows = ni;
++                const plain = try bp.emitReplay(ta, &cfg, tc.w, seg_o, enc, cap, 0, .encoder);
++                const cs = try bp.ownCallsKeep(ta, plain, fp.K4.tag, if (shared) &keep else null);
++                try verifyCallsBound(&runner, cs, &p, &wp);
++                if (tc.ov == 0) try scratch.validate(cs);
++            }
++            // Also verify 2K tail/VL chunks with < 128 rows (e.g. 110, 127) fit the forward's 2K plan.
++            for ([_][2]i64{ .{ 2048, 2048 - 110 }, .{ 2048, 110 }, .{ 110, 0 }, .{ 127, 63 } }) |pair| {
++                var tmp = std.heap.ArenaAllocator.init(testing.allocator);
++                defer tmp.deinit();
++                const ta = tmp.allocator();
++                var seg_o = base;
++                seg_o.image_keep = pair[1] > 0;
++                seg_o.image_rows = pair[1];
++                const cs = try bp.emitReplay(ta, &cfg, tc.w, seg_o, enc, pair[0], 0, .encoder);
++                try verifyCallsBound(&runner, cs, &p, &wp);
++            }
++        }
++    }
++}
++
+ test {
+     _ = @import("index_scratch_test.zig");
+     _ = @import("request_admission_test.zig");
+-- 
+2.56.0
+

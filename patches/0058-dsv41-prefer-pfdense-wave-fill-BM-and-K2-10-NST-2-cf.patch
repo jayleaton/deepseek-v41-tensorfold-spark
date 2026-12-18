@@ -1,0 +1,103 @@
+From b520e020fd582674292f13309363199f78236dca Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:37:04 +0700
+Subject: [PATCH 58/67] dsv41: prefer pfdense wave-fill BM and K2=10 NST=2 (cfg
+ 5)
+
+Update pfd.heuristic to keep the largest BM that fills at least one
+wave of sms (avoiding 2-4x redundant EXL3 weight decode) and select
+cfg 5 (NST=2, 37.9 KiB SMEM) over cfg 0 (NST=3, 48.6 KiB SMEM) at
+K2=10 so two CTAs/SM fit inside the 101,376 B opt-in SMEM budget on
+both sm_120 and sm_121.
+
+Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+0019-pfdense-k10-wave-fill-and-nst2.patch @ b8e638da979d (Apache-2.0).
+---
+ .../families/deepseek_v41/kernels_shapes.zig  | 22 +++++--------------
+ .../deepseek_v41/serve_knobs_test.zig         |  8 ++++---
+ .../families/deepseek_v41/sm_plan_test.zig    | 19 +++++++++-------
+ 3 files changed, 22 insertions(+), 27 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index 8fa8010618..622aecd214 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -502,23 +502,13 @@ pub const pfd = struct {
+         if (a.group < 1 or a.group > 1024) return error.Shape;
+     }
+ 
+-    /// pfdense.heuristic (no sweep table): the largest row tile whose last wave is not mostly empty.
++    /// pfdense.heuristic: largest BM filling >= 1 wave of sms; at K2=10 pick NST=2 (cfg 5, 37.9 KiB) for 2 CTAs/SM.
+     pub fn heuristic(k: usize, n: usize, k2: u32, m: usize, sms: usize) [2]usize {
+         const nb = n / 128;
+-        var best: ?usize = null;
+-        var best_eff: f64 = -1.0;
+-        for ([_]usize{ 0, 3, 6 }) |cfg| {
+-            if (k % (16 * cfgs[cfg][3]) != 0) continue;
+-            const bm = cfgs[cfg][0];
+-            const blocks: usize = if (2 * (smem(cfg, k2) + 1024) <= 102400) 2 else 1;
+-            const ctas = ((m + bm - 1) / bm) * nb;
+-            const slots = sms * blocks;
+-            const eff = @as(f64, @floatFromInt(ctas)) / @as(f64, @floatFromInt(((ctas + slots - 1) / slots) * slots));
+-            if (eff > best_eff + 0.10) {
+-                best = cfg;
+-                best_eff = eff;
+-            }
+-        }
+-        return .{ best orelse 0, 8 };
++        const c128: usize = if (k2 == 10) 5 else 0;
++        if (k % (16 * cfgs[c128][3]) == 0 and ((m + 127) / 128) * nb >= sms) return .{ c128, 8 };
++        if (k % (16 * cfgs[4][3]) == 0 and ((m + 63) / 64) * nb >= sms) return .{ 4, 8 };
++        if (k % (16 * cfgs[6][3]) == 0) return .{ 6, 8 };
++        return .{ c128, 8 };
+     }
+ };
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_test.zig b/zig/src/families/deepseek_v41/serve_knobs_test.zig
+index 323927348a..feab5eef1c 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_test.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_test.zig
+@@ -57,9 +57,11 @@ test "pfdense.pick: the override, the table (its small config at few rows), the
+     try testing.expectEqual([2]u32{ 1, 4 }, p.pick(4096, 1024, 10, 2048));
+     try testing.expectEqual([2]u32{ 3, 4 }, p.pick(4096, 1024, 10, 512));
+     try testing.expectEqual([2]u32{ 7, 8 }, p.pick(1024, 7168, 8, 2048));
+-    // not in the table: pfdense.heuristic on 48 SMs (BM 128 at 512 CTAs; BM 64 when 128's last wave is a third empty)
+-    try testing.expectEqual([2]u32{ 0, 8 }, p.pick(4096, 4096, 10, 2048));
+-    try testing.expectEqual([2]u32{ 3, 8 }, (knob_types.PfDense{}).pick(4096, 1024, 10, 2048));
++    // not in the table: pfdense.heuristic on 48 SMs (BM 128 cfg 5 at K2=10 whenever >= 1 wave; BM 64/32 below)
++    try testing.expectEqual([2]u32{ 5, 8 }, p.pick(4096, 4096, 10, 2048));
++    try testing.expectEqual([2]u32{ 5, 8 }, (knob_types.PfDense{}).pick(4096, 1024, 10, 2048));
++    try testing.expectEqual([2]u32{ 4, 8 }, (knob_types.PfDense{}).pick(4096, 1024, 10, 512));
++    try testing.expectEqual([2]u32{ 6, 8 }, (knob_types.PfDense{}).pick(4096, 512, 10, 256));
+     const o: knob_types.PfDense = .{ .entries = entries, .override = .{ 5, 2 } };
+     try testing.expectEqual([2]u32{ 5, 2 }, o.pick(4096, 1024, 10, 2048));
+     try testing.expectError(error.BadTable, knob_types.PfDense.parseTable(arena.allocator(), "{\"4096\": {\"cfg\": 1}}"));
+diff --git a/zig/src/families/deepseek_v41/sm_plan_test.zig b/zig/src/families/deepseek_v41/sm_plan_test.zig
+index b8fa2994ca..8b12544b6e 100644
+--- a/zig/src/families/deepseek_v41/sm_plan_test.zig
++++ b/zig/src/families/deepseek_v41/sm_plan_test.zig
+@@ -227,14 +227,17 @@ test "PfDense.pickFor: 48-SM matches pick(), 188-SM re-prices wave efficiency an
+     const bp = @import("block_prefill.zig");
+     const p: PfDense = .{};
+     try t.expectEqual(p.pick(4096, 1024, 10, 2048), p.pickFor(4096, 1024, 10, 2048, 48));
+-    try t.expectEqual([2]u32{ 0, 8 }, p.pickFor(4096, 1024, 10, 4096, 48));
+-    try t.expectEqual([2]u32{ 6, 8 }, p.pickFor(4096, 1024, 10, 4096, 188));
+-    try t.expectEqual([2]u32{ 0, 8 }, p.pickFor(4096, 5120, 10, 4096, 48));
+-    try t.expectEqual([2]u32{ 3, 8 }, p.pickFor(4096, 5120, 10, 4096, 188));
+-    try t.expectEqual([2]u32{ 3, 8 }, p.pickFor(5120, 1280, 10, 4096, 48));
+-    try t.expectEqual([2]u32{ 0, 8 }, p.pickFor(5120, 1280, 10, 4096, 188));
+-    try t.expectEqual([2]u32{ 0, 8 }, p.pickFor(1280, 4096, 10, 2048, 48));
+-    try t.expectEqual([2]u32{ 3, 8 }, p.pickFor(1280, 4096, 10, 2048, 188));
++    // Largest BM filling >= 1 wave of sms; K2=10 selects cfg 5 (NST=2) over cfg 0 for BM=128.
++    try t.expectEqual([2]u32{ 5, 8 }, p.pickFor(4096, 1024, 10, 2048, 48));
++    try t.expectEqual([2]u32{ 4, 8 }, p.pickFor(4096, 1024, 10, 2048, 188));
++    try t.expectEqual([2]u32{ 5, 8 }, p.pickFor(4096, 1024, 10, 1024, 48));
++    try t.expectEqual([2]u32{ 6, 8 }, p.pickFor(4096, 1024, 10, 1024, 188));
++    try t.expectEqual([2]u32{ 5, 8 }, p.pickFor(5120, 1280, 10, 2048, 48));
++    try t.expectEqual([2]u32{ 4, 8 }, p.pickFor(5120, 1280, 10, 2048, 188));
++    try t.expectEqual([2]u32{ 5, 8 }, p.pickFor(1280, 4096, 10, 512, 48));
++    try t.expectEqual([2]u32{ 4, 8 }, p.pickFor(1280, 4096, 10, 512, 188));
++    try t.expectEqual([2]u32{ 5, 8 }, p.pickFor(4096, 5120, 10, 4096, 188));
++    try t.expectEqual([2]u32{ 0, 8 }, p.pickFor(4096, 5120, 8, 2048, 188));
+ 
+     var arena = std.heap.ArenaAllocator.init(t.allocator);
+     defer arena.deinit();

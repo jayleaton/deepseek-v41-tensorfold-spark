@@ -1,0 +1,93 @@
+From 9106d5183cf7ed61a54439bfa43038fff4a945c7 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 23:50:44 +0700
+Subject: [PATCH 78/82] cuda(exl3_block): group plain x3ld grid CTAs by expert
+
+Permute the plain x3ld launch grid from (nexp, N/(16*nt), mats*SK*mt) to (N/(16*nt), mats*SK*mt, nexp), matching x3ld_epi.
+
+Each (mat, split, u, mtile, nt0) CTA reduces its own warp-ordered accumulators (0..3) and writes strictly disjoint float4 tiles to Z with no atomics or cross-CTA synchronization, so the permutation is bit-exact across all SM counts while keeping CTAs for the same expert contiguous (and clustering u >= cnt early-exit CTAs at the tail of the grid).
+
+Also verify x3ldGrid in exl3_block_exl3.zig with distinct axis lengths.
+---
+ zig/kernels/cuda/exl3_block/x3ld.cu | 12 ++++++------
+ zig/src/cuda/exl3_block_exl3.zig    | 13 +++++++++++--
+ 2 files changed, 17 insertions(+), 8 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/x3ld.cu b/zig/kernels/cuda/exl3_block/x3ld.cu
+index e0eb7bc7af..4449254cba 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld.cu
+@@ -185,7 +185,7 @@ __device__ __forceinline__ void ld_tiles(const uint32_t* __restrict__ T, int NTI
+     __syncwarp();                                                // the staging area becomes red[warp] again
+ }
+ 
+-// Program (u, n block, (mat * SK + split) * MT + member tile): zero-spill PD=2 on K2<=8, PD=1 on K2>8.
++// Program (n block, (mat * SK + split) * MT + member tile, u): zero-spill PD=2 on K2<=8, PD=1 on K2>8.
+ template <int CB, int NT, int PD, int LO, int HI, int PROBE>
+ __device__ __forceinline__ void ld_body(
+     const half* __restrict__ X0, const half* __restrict__ X1, const int64_t* __restrict__ TP0,
+@@ -193,11 +193,11 @@ __device__ __forceinline__ void ld_body(
+     const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
+     float* __restrict__ Z, int K, int N, int P, int SK, int maxm, int slots) {
+     static_assert(PD >= 1 && PD <= 4, "PD 1-4");
+-    const int u = blockIdx.x;
++    const int u = blockIdx.z;
+     const int MT = (maxm + 15) / 16;
+-    const int mtile = blockIdx.z % MT;
+-    const int split = (blockIdx.z / MT) % SK;
+-    const int mat = blockIdx.z / MT / SK;
++    const int mtile = blockIdx.y % MT;
++    const int split = (blockIdx.y / MT) % SK;
++    const int mat = blockIdx.y / MT / SK;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+ 
+     // round trip 1: none of these depends on another (uids / members are sized by the grid: always in bounds)
+@@ -219,7 +219,7 @@ __device__ __forceinline__ void ld_body(
+     const int KT = K >> 4, NTILES = N >> 4;
+     const int per_split = KT / SK, per_warp = per_split / W;
+     const int kt0 = split * per_split + warp * per_warp;
+-    const int nt0 = blockIdx.y * NT;
++    const int nt0 = blockIdx.x * NT;
+     uint32_t* stage = reinterpret_cast<uint32_t*>(&red[warp][0][0]);
+ 
+     float acc[NT][2][4];
+diff --git a/zig/src/cuda/exl3_block_exl3.zig b/zig/src/cuda/exl3_block_exl3.zig
+index 2b742b9d20..4c542386cf 100644
+--- a/zig/src/cuda/exl3_block_exl3.zig
++++ b/zig/src/cuda/exl3_block_exl3.zig
+@@ -324,6 +324,12 @@ pub fn x3ldEpiCheck(g: Grouped, kind: EpiKind, pd: u32) Error!struct { pd: usize
+     return .{ .pd = pi, .range = c.range };
+ }
+ 
++/// Expert-grouped launch grid matching `ld_body` (all CTAs for expert `u` share `blockIdx.z`).
++pub fn x3ldGrid(g: Grouped, nt: u32) [3]usize {
++    const mt = (g.maxm + 15) / 16;
++    return .{ g.N / (16 * nt), g.mats * g.SK * mt, g.nexp };
++}
++
+ pub const Ops = struct {
+     f: *const Functions,
+     s: cuda.Stream,
+@@ -332,10 +338,9 @@ pub const Ops = struct {
+     /// x3ld (expert_loads.grouped): Z of every (mat, split, live member row, column), upstream's bits.
+     pub fn x3ld(o: Ops, g: Grouped, nt: u32, pd: u32, probe: u32, pdl: bool) !void {
+         const c = try x3ldCheck(g, nt, pd, probe);
+-        const mt = (g.maxm + 15) / 16;
+         var a: cuda.Args = .{};
+         g.add(&a);
+-        try go(o.f.ld[if (probe == 3) 1 else 0][c.cfg][c.range].?, o.s, .{ g.nexp, g.N / (16 * nt), g.mats * g.SK * mt }, 128, 0, pdl, &a);
++        try go(o.f.ld[if (probe == 3) 1 else 0][c.cfg][c.range].?, o.s, x3ldGrid(g, nt), 128, 0, pdl, &a);
+     }
+ 
+     /// TF_DSV41_X3LD_EPI: x3ld (nt 8) with the gateup_epilogue (`gu`) or down_combine (`dn` / `dnb`) in its tail.
+@@ -501,6 +506,10 @@ test "x3ld checks mirror the binding's" {
+     bad = g;
+     bad.K = 16 * 4 * 3; // three k steps a warp: not a multiple of pd 2
+     try std.testing.expectError(error.Shape, x3ldCheck(bad, 8, 2, 0));
++    var g2 = g;
++    g2.SK = 4;
++    try std.testing.expectEqual([3]usize{ 8, 32, 64 }, x3ldGrid(g2, 8));
++    try std.testing.expectEqual([3]usize{ 16, 8, 64 }, x3ldGrid(g, 4));
+ }
+ 
+ test "x3gm v2 shapes and tuning" {

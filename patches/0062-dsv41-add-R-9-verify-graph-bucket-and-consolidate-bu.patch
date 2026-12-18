@@ -1,0 +1,182 @@
+From 0a1ae103b685c042b9379baa2acaba7899c19274 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:41:54 +0700
+Subject: [PATCH 62/67] dsv41: add R=9 verify graph bucket and consolidate
+ bucket tables
+
+Add 9 to rowtab.buckets (preserving 96 and 128; omitting unrequested
+bucket 10 from Mia 0013) and graphs.row_buckets to cut padding on
+9-row mixed verify windows (e.g. jobs=2). Consolidate draft/depth.zig
+and draft/joint.zig onto rowtab.buckets, update TF_DSV41_ROWS_CAP in
+environment_dsv41_rules.zig and docs/profiles.md, and update bucket
+tests (including env_startup_test.zig). Omit calib_gpu.zig and
+serve_engine.zig hunks that belong to unported sampled-matrix/calib-id
+patches.
+
+Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+0063-dsv41-0063-exact-physical-R-9-verify-graph-bucket-an.patch
+(plus env_startup_test R=9 update from 0068) @ b8e638da979d
+(Apache-2.0).
+---
+ docs/profiles.md                                    | 2 +-
+ zig/src/families/deepseek_v41/draft/depth.zig       | 5 +++--
+ zig/src/families/deepseek_v41/draft/joint.zig       | 6 +++---
+ zig/src/families/deepseek_v41/env_startup_test.zig  | 4 ++--
+ zig/src/families/deepseek_v41/env_validate_test.zig | 4 ++--
+ zig/src/families/deepseek_v41/graphs.zig            | 2 +-
+ zig/src/families/deepseek_v41/rowtab.zig            | 5 +++--
+ zig/src/platform/environment_dsv41_rules.zig        | 2 +-
+ zig/src/platform/environment_test.zig               | 2 +-
+ 9 files changed, 17 insertions(+), 15 deletions(-)
+
+diff --git a/docs/profiles.md b/docs/profiles.md
+index 90b27fae88..8f707fc2a4 100644
+--- a/docs/profiles.md
++++ b/docs/profiles.md
+@@ -248,7 +248,7 @@ The served-knob accessor also treats empty and whitespace-only values as absent,
+ such as `PF_TBO`, `PREFILL` and `PROMPT_TAIL`, keep their defaults. The table's intentional refusals include
+ generation streams 0, an extra layer-range tail, and image modes other than `native` or `0`.
+ 
+-`ROWS_CAP` accepts the existing reader buckets: 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96 and 128 (a slot's window stays at most 64 rows; 96 and 128 widen the shared forward).
++`ROWS_CAP` accepts the existing reader buckets: 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 32, 48, 64, 96 and 128 (a slot's window stays at most 64 rows; 96 and 128 widen the shared forward).
+ The table row, the batch reader and the planner use that list, and a host test keeps it equal to the batch's buckets.
+ Every floor reader shares its row's space trim and named refusal. The hard floor has one reader in the KV budget,
+ used by the pool, graph room, scheduler and prefill path; its unset value remains 4 GiB.
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index a233502972..27d6acc992 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -277,8 +277,9 @@ pub const Depth = struct {
+         var baseline_rows: u64 = 0;
+         for (ks) |k| baseline_rows += 1 + k;
+         const bucket: u64 = blk: {
+-            // These are rowtab.BUCKETS. Never enlarge the existing graph or turn one forward into two.
+-            for ([_]u64{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128 }) |r| {
++            // Consolidated with rowtab.buckets: never enlarge the existing graph or turn one forward into two.
++            for (@import("../rowtab.zig").buckets) |rb| {
++                const r: u64 = rb;
+                 if (r >= baseline_rows and r <= d.forward_rows) break :blk r;
+             }
+             return;
+diff --git a/zig/src/families/deepseek_v41/draft/joint.zig b/zig/src/families/deepseek_v41/draft/joint.zig
+index a26c77b766..924a954300 100644
+--- a/zig/src/families/deepseek_v41/draft/joint.zig
++++ b/zig/src/families/deepseek_v41/draft/joint.zig
+@@ -98,7 +98,7 @@ pub fn allocate(gpa: Allocator, slots: []const Slot, shared: u64, costs: Costs,
+ }
+ 
+ fn bucketRows(r: u64) u64 {
+-    for ([_]u64{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 }) |b| {
++    for (@import("../rowtab.zig").buckets) |b| {
+         if (b >= r) return b;
+     }
+     return r;
+@@ -314,8 +314,8 @@ test "all-DSpark allocation equals an exact rational oracle across floors, caps
+             for (f.least[0]..4) |a| for (f.least[1]..4) |b| for (f.least[2]..4) |c| {
+                 const rows = 3 + a + b + c;
+                 if (rows > cap) continue;
+-                // Rows <= 8 have their own bucket; 9..12 share 12, independent of bucketRows().
+-                const bucket = if (rows <= 8) rows else 12;
++                // Rows <= 9 have their own bucket; 10..12 share 12, independent of bucketRows().
++                const bucket = if (rows <= 9) rows else 12;
+                 const total = tokens[0][a] + tokens[1][b] + tokens[2][c];
+                 const ms = (2 - blend_twice) * prices[rows - 1] + blend_twice * prices[bucket - 1] + 8;
+                 if (total * best_ms > best_tokens * ms) {
+diff --git a/zig/src/families/deepseek_v41/env_startup_test.zig b/zig/src/families/deepseek_v41/env_startup_test.zig
+index 85be8b0325..089cdaecc3 100644
+--- a/zig/src/families/deepseek_v41/env_startup_test.zig
++++ b/zig/src/families/deepseek_v41/env_startup_test.zig
+@@ -288,14 +288,14 @@ test "DeepSeek strict env: actual rows-cap reader accepts all existing buckets"
+     defer _ = env.unsetenv(name);
+     _ = env.unsetenv(name);
+     try t.expectEqual(@as(u32, 16), try batch.capFromEnv());
+-    for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128 }) |rows| {
++    for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 32, 48, 64, 96, 128 }) |rows| {
+         var buf: [16]u8 = undefined;
+         const raw = try std.fmt.bufPrint(&buf, "{d}", .{rows});
+         buf[raw.len] = 0;
+         _ = env.setenv(name, buf[0..raw.len :0], 1);
+         try t.expectEqual(rows, try batch.capFromEnv());
+     }
+-    for ([_][:0]const u8{ "0", "9", "63", "65", "127", "129", "bad" }) |raw| {
++    for ([_][:0]const u8{ "0", "10", "11", "63", "65", "127", "129", "bad" }) |raw| {
+         _ = env.setenv(name, raw, 1);
+         try t.expectError(error.InvalidEnvironment, batch.capFromEnv());
+     }
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index f34717699e..541faef977 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -176,8 +176,8 @@ test "DeepSeek strict env: every numeric refusal is named, not defaulted or clam
+ test "DeepSeek strict env: layer ranges, row buckets, image, index split and rot fold modes refuse ignored tails" {
+     for ([_][]const u8{ "0-0", "0-24", "1-2" }) |raw| try check("TF_DSV41_LAYERS", raw, true);
+     for ([_][]const u8{ "0", "0-1-tail", "0--1", "2-1", "a-b" }) |raw| try check("TF_DSV41_LAYERS", raw, false);
+-    for ([_][]const u8{ "1", "2", "3", "4", "5", "6", "7", "8", "12", "16", "24", "32", "48", "64", "96", "128" }) |raw| try check("TF_DSV41_ROWS_CAP", raw, true);
+-    for ([_][]const u8{ "0", "9", "11", "17", "25", "49", "65", "97", "129", "256", "bad" }) |raw| try check("TF_DSV41_ROWS_CAP", raw, false);
++    for ([_][]const u8{ "1", "2", "3", "4", "5", "6", "7", "8", "9", "12", "16", "24", "32", "48", "64", "96", "128" }) |raw| try check("TF_DSV41_ROWS_CAP", raw, true);
++    for ([_][]const u8{ "0", "10", "11", "17", "25", "49", "65", "97", "129", "256", "bad" }) |raw| try check("TF_DSV41_ROWS_CAP", raw, false);
+     for ([_][]const u8{ "native", " native ", "0" }) |raw| try check("TF_DSV41_IMAGES", raw, true);
+     for ([_][]const u8{ "nativee", "1" }) |raw| try check("TF_DSV41_IMAGES", raw, false);
+     for ([_][]const u8{ "0", "off", "auto", "AUTO", " 1 ", "on" }) |raw| try check("TF_DSV41_IDX_SPLIT", raw, true);
+diff --git a/zig/src/families/deepseek_v41/graphs.zig b/zig/src/families/deepseek_v41/graphs.zig
+index d8ff91b442..f185fed946 100644
+--- a/zig/src/families/deepseek_v41/graphs.zig
++++ b/zig/src/families/deepseek_v41/graphs.zig
+@@ -8,7 +8,7 @@ const calls = @import("block_calls.zig");
+ pub const gc = cuda.graph_cache;
+ 
+ /// the graphed row counts (a window's rows are exact; this caps them)
+-pub const row_buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 };
++pub const row_buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 32, 48, 64 };
+ /// context buckets 0-15 are `size` tokens each; past them each ends `grow` x further
+ pub const linear = 16;
+ 
+diff --git a/zig/src/families/deepseek_v41/rowtab.zig b/zig/src/families/deepseek_v41/rowtab.zig
+index afacf18c77..79ca58afbb 100644
+--- a/zig/src/families/deepseek_v41/rowtab.zig
++++ b/zig/src/families/deepseek_v41/rowtab.zig
+@@ -2,7 +2,7 @@
+ 
+ const std = @import("std");
+ 
+-pub const buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128 };
++pub const buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 32, 48, 64, 96, 128 };
+ /// rows one forward holds at most: the largest bucket (TF_DSV41_ROWS_CAP 128, several slots' windows)
+ pub const rows_max = buckets[buckets.len - 1];
+ /// rows a slot's window holds at most (Hybrid Spark's and the copy drafter's 64-row windows), below rows_max
+@@ -148,7 +148,8 @@ const testing = std.testing;
+ test "rowtab: buckets and the largest bucket a cap allows" {
+     try testing.expectEqual(@as(?u32, 1), bucketRows(1, 64));
+     try testing.expectEqual(@as(?u32, 8), bucketRows(8, 64));
+-    try testing.expectEqual(@as(?u32, 12), bucketRows(9, 64));
++    try testing.expectEqual(@as(?u32, 9), bucketRows(9, 64));
++    try testing.expectEqual(@as(?u32, 12), bucketRows(10, 64));
+     try testing.expectEqual(@as(?u32, 16), bucketRows(13, 64));
+     try testing.expectEqual(@as(?u32, 64), bucketRows(49, 64));
+     try testing.expectEqual(@as(?u32, null), bucketRows(65, 64));
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index eafb5cd32a..7364328164 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -109,7 +109,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PREFILL_ADAPT_UP_GIB", .scope = .dsv41, .kind = .real, .trim = " ", .forms = "a finite GiB amount of at least 0" },
+     .{ .name = "TF_DSV41_IMAGES", .scope = .dsv41, .kind = .word, .trim = " ", .words = &.{ "0", "native" }, .forms = "native or 0" },
+     .{ .name = "TF_DSV41_LAYERS", .scope = .dsv41, .kind = .range, .forms = "lo-hi: two whole layer numbers from 0 to 4294967295 with lo <= hi" },
+-    .{ .name = "TF_DSV41_ROWS_CAP", .scope = .dsv41, .kind = .u32, .only = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128 }, .forms = "1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96 or 128" },
++    .{ .name = "TF_DSV41_ROWS_CAP", .scope = .dsv41, .kind = .u32, .only = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 32, 48, 64, 96, 128 }, .forms = "1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 32, 48, 64, 96 or 128" },
+     .{ .name = "TF_DSV41_ROUND_PROF", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 logs DeepSeek-V4.1 Metal decode rounds' host and GPU milliseconds by rows)" },
+     .{ .name = "TF_DSV41_SMALL", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 reads a DeepSeek-V4.1 Metal checkpoint's config at its own small shapes)" },
+     .{ .name = "TF_DSV41_ASSETS", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding DeepSeek-V4.1's Engram token map" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 92e3e2314f..d4bda6d2cd 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -329,7 +329,7 @@ test "environment: ranges, word lists and whole-number bounds refuse ignored tai
+     for ([_][]const u8{ "Native", "1", "nativee" }) |raw| try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_IMAGES", raw));
+     for ([_][2][]const u8{ .{ "TF_DSV41_ENGRAM_READERS", "32" }, .{ "TF_DSV41_SLOTS", "32" }, .{ "TF_DSV41_ROWS_CAP", "12" }, .{ "TF_DSV41_CONTEXT", "9223372036854775807" } }) |c|
+         try t.expect(try e.parse(c[0], c[1]) != null);
+-    for ([_][2][]const u8{ .{ "TF_DSV41_ENGRAM_READERS", "33" }, .{ "TF_DSV41_SLOTS", "0" }, .{ "TF_DSV41_SLOTS", "33" }, .{ "TF_DSV41_ROWS_CAP", "9" }, .{ "TF_DSV41_CONTEXT", "9223372036854775808" }, .{ "TF_DSV41_PREFILL_ADAPT_MIN", "15" } }) |c|
++    for ([_][2][]const u8{ .{ "TF_DSV41_ENGRAM_READERS", "33" }, .{ "TF_DSV41_SLOTS", "0" }, .{ "TF_DSV41_SLOTS", "33" }, .{ "TF_DSV41_ROWS_CAP", "11" }, .{ "TF_DSV41_CONTEXT", "9223372036854775808" }, .{ "TF_DSV41_PREFILL_ADAPT_MIN", "15" } }) |c|
+         try t.expectError(error.InvalidEnvironment, e.parse(c[0], c[1]));
+ }
+ 

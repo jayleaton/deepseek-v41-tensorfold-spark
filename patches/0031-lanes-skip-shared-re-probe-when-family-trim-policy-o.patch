@@ -1,0 +1,58 @@
+From ddfe869cbda7306b6b194945e6814f1efe553a92 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 09:56:48 +0700
+Subject: [PATCH] lanes: skip shared re-probe when family trim policy owns rows
+
+Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks patch 0075
+(PR #163, Apache-2.0, commit 3722dee75dcee04cb28b16482593cdc8503a3c2c).
+Adds a host regression test verifying e.trim != null never strands
+in-flight re-probes or triggers SharedFeedbackLost.
+---
+ zig/src/core/lanes/shared_reprobe.zig      |  2 ++
+ zig/src/core/lanes/shared_reprobe_test.zig | 23 ++++++++++++++++++++++
+ 2 files changed, 25 insertions(+)
+
+diff --git a/zig/src/core/lanes/shared_reprobe.zig b/zig/src/core/lanes/shared_reprobe.zig
+index 20509a9110..4c245c6e0a 100644
+--- a/zig/src/core/lanes/shared_reprobe.zig
++++ b/zig/src/core/lanes/shared_reprobe.zig
+@@ -65,6 +65,8 @@ pub fn apply(e: *Engine, plans: []const win.Plan, heads: []const usize, budgets:
+     if (plans.len < 2 or !e.cfg.shared_heads or (e.cfg.plain_streams > 0 and plans.len >= e.cfg.plain_streams)) return;
+     // granted depths price their own zero-grant probe (depth.zig grantDepth, hold_price.zig payHolds)
+     if (e.cfg.granted_depth) return;
++    // a family trim policy bypasses win.allocate's shared_reprobe.keep(), stranding t.rows until SharedFeedbackLost
++    if (e.trim != null) return;
+     // a paired plain price re-trials drafting once its drafted point goes stale (shared_price.zig)
+     if (e.rule.sharedPriceAt(plans.len, ctx.ofPlans(plans), win.anySampled(plans)) != null) return;
+     // one re-probe in flight: its rows wait for a verify; a stream that left drafting drops them
+diff --git a/zig/src/core/lanes/shared_reprobe_test.zig b/zig/src/core/lanes/shared_reprobe_test.zig
+index 883311634d..e3714c287e 100644
+--- a/zig/src/core/lanes/shared_reprobe_test.zig
++++ b/zig/src/core/lanes/shared_reprobe_test.zig
+@@ -287,3 +287,26 @@ test "shared re-probe: a fresh proposal below the confidence floor refreshes evi
+         try t.expect(tr.idle == 0 and tr.rows == null and tr.held == 1 and tr.verified == verified);
+     }
+ }
++
++test "shared re-probe: skipped when a family trim policy owns row allocation" {
++    const NoTrim = struct {
++        fn choose(_: *anyopaque, windows: []const lanes.trim.Window, _: bool, _: std.mem.Allocator, out: []lanes.trim.Choice) !void {
++            for (windows, out) |_, *c| c.* = .{ .count = 0 };
++        }
++        fn commit(_: *anyopaque, _: lanes.trim.Commit) !void {}
++        const vtable: lanes.trim.Trim.VTable = .{ .choose = choose, .commit = commit };
++    };
++    var s: Setup = .{};
++    defer s.deinit();
++    try s.init(4);
++    var dummy: u8 = 0;
++    s.e.trim = .{ .ptr = &dummy, .vtable = &NoTrim.vtable };
++    // Run far past cap + cap * peers without calling shared_reprobe.keep(); must not raise SharedFeedbackLost.
++    try s.steps(400);
++    for (0..2) |i| {
++        const tr = s.track(i);
++        try t.expectEqual(@as(u64, 0), tr.requested);
++        try t.expectEqual(@as(?u32, null), tr.rows);
++        try t.expectEqual(@as(u64, 0), tr.idle);
++    }
++}

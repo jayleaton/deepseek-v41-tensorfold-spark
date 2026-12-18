@@ -1,0 +1,88 @@
+From 03d915b3fc3369a75b377e741f35d5e26457c104 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 13:08:11 +0700
+Subject: [PATCH 24/27] deepseek: advertise reply logprobs on the CUDA engine
+ when scored_prompt is wired
+
+---
+ .../families/deepseek_v41/serve_engine.zig    | 43 +++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 59d04fd2d7..c37bdb50be 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -4,6 +4,7 @@ const std = @import("std");
+ const quiet = @import("builtin").is_test; // a test's stderr is the build runner's channel
+ const api = @import("engine_api");
+ const lanes = @import("lanes");
++const iface = @import("draft/iface.zig");
+ const model = @import("cuda_model.zig");
+ const ln = @import("draft/lanes.zig");
+ const drive = @import("draft/drive.zig");
+@@ -164,6 +165,7 @@ pub const Served = struct {
+         s.x.attach(&s.core);
+         const window: u32 = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit));
+         s.host = api.LaneHost.init(gpa, io, &s.core, hostInfo(.{ .benchmark_ranks = m.session.nccl.size, .benchmark_group = m.benchmark_group, .draft_kv = if (m.pass != null) .{ .bytes = @as(u64, @intCast(@import("dspark_emit.zig").ringRows(m.f.cfg))) * m.f.cfg.mtp_layers * (576 + 8), .dtype = .fp8_bf16 } else null, .lanes = m.slots, .context_window = window, .prefill_step = m.gt.prefill_rows, .structures = m.grammar != null, .sessions = m.sessions != null }));
++        publishLogprobs(&s.host.info_, tgt);
+         s.host.info_.draft_sources = draftSources(m.pass != null, s.cfg.max_copy > 0);
+         // the lanes run on LaneHost's thread: the model's CUDA context must be current there
+         s.host.on_thread = .{ .ctx = m, .run = bindContext };
+@@ -454,6 +456,11 @@ fn hostInfo(o: HostInfo) api.Info {
+     };
+ }
+ 
++/// The target's reply-logprobs capability onto the engine's host info.
++fn publishLogprobs(info: *api.Info, tgt: iface.Target) void {
++    info.logprobs = tgt.vtable.scored_prompt != null;
++}
++
+ fn draftSources(dspark: bool, copies: bool) api.DraftSources {
+     return .{ .copies = copies, .drafter = if (dspark) .{ .kind = "DSpark" } else null };
+ }
+@@ -471,6 +478,42 @@ test "host info: DeepSeek CUDA advertises prompt_cache iff sessions are open wit
+     try t.expect(!closed_info.warm_turns and !closed_info.capability(.warm_turns));
+ }
+ 
++test "host info: DeepSeek CUDA advertises logprobs iff the target scores prompts" {
++    const t = std.testing;
++    const Fixture = struct {
++        fn scored(_: *anyopaque, _: u32, _: []const u32, _: ?lanes.Sampling, _: u64, _: u8, _: *lanes.logprob.Row, _: bool) anyerror!u32 {
++            return 0;
++        }
++        fn prefill(_: *anyopaque, _: u32, _: []const u32, _: ?lanes.Sampling, _: u64) anyerror!u32 {
++            return 0;
++        }
++        fn window(_: *anyopaque, _: []const iface.Segment, _: [][]u32) anyerror!void {}
++        fn keep(_: *anyopaque, _: u32, _: []const u32) anyerror!void {}
++        fn taps(_: *anyopaque, _: u32) iface.Taps {
++            return .{ .address = 0, .rows = 0, .stride = 0 };
++        }
++        fn release(_: *anyopaque, _: u32) void {}
++    };
++    const base: iface.Target.VTable = .{
++        .prefill = Fixture.prefill,
++        .window = Fixture.window,
++        .keep = Fixture.keep,
++        .taps = Fixture.taps,
++        .release = Fixture.release,
++    };
++    var ptr: u8 = 0;
++    var info: api.Info = .{};
++    publishLogprobs(&info, .{ .ptr = &ptr, .vtable = &base });
++    try t.expect(!info.logprobs and !info.capability(.logprobs));
++    var scored_table = base;
++    scored_table.scored_prompt = Fixture.scored;
++    publishLogprobs(&info, .{ .ptr = &ptr, .vtable = &scored_table });
++    try t.expect(info.logprobs and info.capability(.logprobs));
++    var target: @import("target.zig").GpuTarget = undefined;
++    publishLogprobs(&info, target.target());
++    try t.expect(info.logprobs and info.capability(.logprobs));
++}
++
+ test "draft sources: DeepSeek names the loaded DSpark pass and never calls NoDraft an MTP head" {
+     const t = std.testing;
+     const active = draftSources(true, true);
+-- 
+2.56.0
+

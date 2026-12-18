@@ -1,0 +1,59 @@
+From ec7f1fadc07e46a56518f3f7ee6a4380e0fa6f9c Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:25:52 +0700
+Subject: [PATCH 102/106] dsv41: enable x3ld PD=2 double-buffered loads at R=1
+ on sms >= 128
+
+x3ldPd previously required rows >= 2, leaving R = 1 decode on PD = 1 even on 188-SM GPUs where gate/up launches only 432 active CTAs (~2.3 CTAs/SM, ~9.2 warps/SM) and needs deeper weight-load prefetching to hide GDDR7 latency.
+
+Add x3ldPdFor(sms, r1, rows, k, sk) returning 2 for R = 1 when sms >= 128, r1 is enabled, and k is divisible by 16 * sk * 4 * 2 (preserving K2 > 8 -> PD = 1 clamping inside x3ld.cu). ld_kernel<2, 8, 2, 2, 12, 0> already exists in the catalog with the same register count (167), static SMEM (32,832 B), and 3-CTA/SM occupancy as PD = 1, and preserves exact K-step accumulation order (bit-exact). Legacy x3ldPd and all sms < 128 plans (including 48-SM GPUs) are unchanged.
+---
+ zig/src/families/deepseek_v41/block_moe.zig | 24 ++++++++++++++++++---
+ 1 file changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index b068ef3e38..edc8d9e75e 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -134,7 +134,13 @@ pub fn postOnly(e: *E, out: ?calls.Arg) !void {
+ 
+ /// x3ld ring depth: 2 for 2..16-row r1 decode when each warp has an even count of 16-col K steps, else 1.
+ pub fn x3ldPd(r1: bool, rows: i64, k: i64, sk: i64) i64 {
+-    return if (r1 and rows >= 2 and rows <= 16 and @mod(k, 16 * sk * 4 * 2) == 0) 2 else 1;
++    return x3ldPdFor(48, r1, rows, k, sk);
++}
++
++/// SM-aware x3ld ring depth: includes R=1 on sms >= 128 (same regs/SMEM, bit-exact); sms < 128 matches x3ldPd.
++pub fn x3ldPdFor(sms: i64, r1: bool, rows: i64, k: i64, sk: i64) i64 {
++    const min_rows: i64 = if (sms >= 128) 1 else 2;
++    return if (r1 and rows >= min_rows and rows <= 16 and @mod(k, 16 * sk * 4 * 2) == 0) 2 else 1;
+ }
+ 
+ pub fn guSkEnv() !u32 {
+@@ -270,8 +276,8 @@ pub fn moe(e: *E, L: u32) !void {
+     const k2_d = try e.buf("{s}.k2_d", .{pre}, .i32, &.{Et});
+     const svh_d = try e.buf("{s}.svh_d", .{pre}, .f16, &.{ Et, D });
+     const y = if (!e.o.r1 or !fold or e.o.x3ld_epi) try e.buf("{s}.y", .{sc}, .f32, &.{ rows * slots, D }) else try e.empty(.f32);
+-    const pd_gu = x3ldPd(e.o.r1, n, D, sk_gu);
+-    const pd_dn = x3ldPd(e.o.r1, n, I, sk_dn);
++    const pd_gu = x3ldPdFor(e.o.sms, e.o.r1, n, D, sk_gu);
++    const pd_dn = x3ldPdFor(e.o.sms, e.o.r1, n, I, sk_dn);
+     // after a prune, kit_weights' fp16 rounding (a pointwise op the forward runs) gives new weights
+     const cw = if (!fold) try e.buf("L.wts16", .{}, .f32, &.{ n, slots }) else wts;
+     const out = try e.buf("L.moe", .{}, if (e.o.r1) .bf16 else .f32, &.{ n, D });
+@@ -364,3 +370,15 @@ pub fn finish(e: *E) !void {
+     // the EXL3 kit rounds logits to bf16; the release keeps the reference's FP32 logits (D§5.5)
+     if (e.o.format != .release_fp8) try e.glue("kit_logits", &.{logits});
+ }
++
++test "x3ldPdFor enables PD=2 at R=1 only on sms >= 128 when K splits evenly" {
++    const t = std.testing;
++    try t.expectEqual(@as(i64, 1), x3ldPd(true, 1, 5120, 4));
++    try t.expectEqual(@as(i64, 1), x3ldPdFor(48, true, 1, 5120, 4));
++    try t.expectEqual(@as(i64, 1), x3ldPdFor(127, true, 1, 5120, 4));
++    try t.expectEqual(@as(i64, 2), x3ldPdFor(128, true, 1, 5120, 4));
++    try t.expectEqual(@as(i64, 2), x3ldPdFor(188, true, 1, 1152, 3));
++    try t.expectEqual(@as(i64, 1), x3ldPdFor(188, true, 1, 1152, 2)); // odd per_warp=9
++    try t.expectEqual(@as(i64, 1), x3ldPdFor(188, false, 1, 5120, 4));
++    try t.expectEqual(@as(i64, 1), x3ldPdFor(188, true, 17, 5120, 4));
++}

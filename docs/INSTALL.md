@@ -13,11 +13,15 @@ as a substitute for actual pack admission and width-class coverage on both ranks
 
 ## Build-host prerequisites
 
-Use an isolated ARM64 Linux build environment with Git, Bash, curl, xz, Docker/NVIDIA
-build tools and writable model, asset and state directories. The native compiler is
-Zig **0.17.0**, pinned by the engine's `.zig-version` and the native Dockerfile; the
+Use an isolated Linux build environment (`aarch64` or `x86_64`) with Git, Bash, curl, xz, Docker/NVIDIA
+build tools (or a local CUDA toolkit plus `cmake`, `make`, `python3`, and `nasm` on `x86_64` for
+rootless bare-metal builds without Docker) and writable model, asset and state directories. The native
+compiler is Zig **0.17.0**, pinned by the engine's `.zig-version` and the native Dockerfile; the
 Docker build installs its own compiler, not a host `zig` executable.
-Install that exact ARM64 Zig compiler for the host token-map step as well. Set
+Install that exact Zig compiler for your host architecture (`aarch64-linux` or `x86_64-linux`) for the
+host token-map step as well. Note that `zig build dsv41-serve` also compiles shared CUDA fatbins for
+other model families in Zig's build cache (expected upstream behavior; only `tensorfold-dsv41` and
+`tf-dsv41` are installed). Set
 `EDITOR` to your editor executable (for example `export EDITOR=vi`) before using
 the README's copy-and-edit command.
 
@@ -43,8 +47,10 @@ python -m pip freeze > /absolute/generator-requirements.txt
 ```
 
 Set both `TRITON_PTXAS_PATH` and `TRITON_PTXAS_BLACKWELL_PATH` to the absolute
-`ptxas` path from that compiler package (or the matching CUDA toolkit), and verify
-`"$TRITON_PTXAS_PATH" --version` reports **13.3.73**. Follow
+`ptxas` path from that compiler package (note that `triton==3.7.1` bundles an older
+`ptxas 12.8.93`, while `nvidia-cuda-nvcc==13.3.73` provides `ptxas 13.3.73` at
+`nvidia/cu13/bin/ptxas` inside the venv's `site-packages`, or use a matching CUDA toolkit),
+and verify `"$TRITON_PTXAS_PATH" --version` reports **13.3.73**. Follow
 [asset generation](ZIG-SERVE.md#generate-runtime-assets) for the reference source,
 native token-map tool and output directories. Download the selected model before
 packing Engram weights; `$MODEL/config.json` below must already exist.
@@ -88,9 +94,39 @@ verified against the pinned repository; no full source download or production pa
 was performed for this migration. For another release, pin its own source/index
 and inspect its output rather than reusing this index or its shard numbers.
 
-Each rank keeps its half of the hash heads on local NVMe (about 47 GiB per layer,
-94 GiB per node). The packer writes `engram-l{1,14}-r{rank}of2.bin` from raw source
-bytes. `--check` verifies headers and sampled rows; it is not an exhaustive hash of
+Each rank keeps `24 / world` of the 24 hash heads on local NVMe (`~188.8 GiB` total across all
+ranks: `94.415 GiB` for layer 1 and `94.418 GiB` for layer 14 — **not** duplicated `world` times;
+e.g. `~94.4 GiB`/rank at `TP=2`, `~47.2 GiB`/rank at `TP=4`, `~23.6 GiB`/rank at `TP=8`). The packer
+writes `engram-l{1,14}-r{rank}of{world}.bin` from raw source bytes. Pass `--world X` (default `2`,
+any divisor of 24: `1, 2, 3, 4, 6, 8, 12, 24`) and `--all-ranks` (or `--rank <r>`).
+
+### Tight-disk sequential packing (single-host `TP=X`)
+
+On a single host, all ranks share `ENGRAM_DIR` (distinct `-r{rank}of{world}.bin` filenames). With
+the 2.25 bpw EXL3 pack (`154.58 GiB`) plus packed Engram (`~188.8 GiB`), steady-state storage is
+**`~343.4 GiB`** (excluding optional prepared weights). Downloading one raw Engram shard at a time
+(`~94.4 GiB` each), packing all ranks for that layer, and passing `--remove-source` keeps peak
+temporary overhead to **1 raw shard (`~94.4 GiB`)** instead of both (`~188.8 GiB`) — peak Engram
+usage is `~283.3 GiB` while packing layer 14 (layer 1 packed + layer 14 raw + layer 14 packed).
+A single `320 GiB` free volume cannot hold both `MODEL_DIR` and `ENGRAM_DIR` together (`~343.4 GiB`
+steady-state, `~437.8 GiB` peak if combined); place them on separate volumes (or keep only
+`ENGRAM_DIR`'s `~283.3 GiB` peak on that volume):
+
+```bash
+WORLD=2
+for LAYER in 1 14; do
+    for shard in $(python3 scripts/pack_engram.py --src "$SRC" --list --layer "$LAYER"); do
+        hf download "$SOURCE_REPO" "$shard" --revision "$SOURCE_REV" --local-dir "$SRC"
+    done
+    python3 scripts/pack_engram.py --src "$SRC" --config "$MODEL/config.json" \
+        --out "$ENGRAM_DIR" --world "$WORLD" --all-ranks --layer "$LAYER"
+    python3 scripts/pack_engram.py --src "$SRC" --config "$MODEL/config.json" \
+        --check "$ENGRAM_DIR" --world "$WORLD" --all-ranks --layer "$LAYER"
+    # Or add --remove-source to the pack command above to delete the raw shard immediately after packing.
+done
+```
+
+`--check` verifies headers and sampled rows; it is not an exhaustive hash of
 all source bytes. Synthetic tests cover both ranks and corruption detection. The
 historical measured runs used the MiaAI-Lab kit's equivalent format; they do not
 qualify a newly generated full checkpoint. Copy the rank-1 output to the worker's

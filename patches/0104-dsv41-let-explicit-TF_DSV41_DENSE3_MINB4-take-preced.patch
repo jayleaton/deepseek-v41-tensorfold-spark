@@ -1,0 +1,98 @@
+From 0171660668686baaa9872e69d92d2de0fe858f25 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:27:10 +0700
+Subject: [PATCH 104/106] dsv41: let explicit TF_DSV41_DENSE3_MINB4 take
+ precedence over LIN2_CLUSTER at M<=8
+
+In exl3_block_dense.lanesLinearRaw, TF_DSV41_LIN2_CLUSTER=1 intercepts every SK in {2, 4, 8} launch and returns early, silently shadowing the explicit opt-in TF_DSV41_DENSE3_MINB4=1 (lanes_m8) on all 131 non-rot_fold dense3 decode calls per window.
+
+Skip the LIN2_CLUSTER early return when use_m8 is true (wk == 4, 1 <= M <= 8, lanes_m8 != null). Default behavior (TF_DSV41_DENSE3_MINB4=0) is verbatim unchanged, and M = 9..32 and WK = 8 continue using LIN2_CLUSTER when enabled. When both flags are set, M <= 8 WK = 4 launches now use the 4-CTA/SM zero-spill lanes_linear_m8_kernel (752 CTAs/wave on 188 SMs vs 564), unlocking full single-wave occupancy for engram.wkv/head and for TF_DSV41_DENSE_MIN_TILES=4 (wq_b/wo_b at 640 CTAs <= 752). Bit-exact; add mock-driver precedence test in exl3_block_lin2.zig.
+---
+ zig/src/cuda/exl3_block_dense.zig | 10 +++----
+ zig/src/cuda/exl3_block_lin2.zig  | 49 +++++++++++++++++++++++++++++++
+ 2 files changed, 54 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/cuda/exl3_block_dense.zig b/zig/src/cuda/exl3_block_dense.zig
+index 60f7236817..22934e7453 100644
+--- a/zig/src/cuda/exl3_block_dense.zig
++++ b/zig/src/cuda/exl3_block_dense.zig
+@@ -420,12 +420,11 @@ pub const Ops = struct {
+         }
+         const cfg = ci orelse return error.Unsupported;
+         var f = o.f.lanes[ki][cfg];
+-        if (wk == 4 and M >= 1 and M <= dense_m8.max_rows) if (o.f.lanes_m8) |m8| {
+-            f = m8.lanes[ki];
+-        };
++        const use_m8 = wk == 4 and M >= 1 and M <= dense_m8.max_rows and o.f.lanes_m8 != null;
++        if (use_m8) f = o.f.lanes_m8.?.lanes[ki];
+         const width_ok = if (o.f.lin2) |l2| (if (wk == 8) l2.mode.wk8 else l2.mode.wk4) else false;
+-        // TF_DSV41_LIN2_CLUSTER: a column block's split programs in one cluster, partials reduced in shared memory
+-        if (o.f.lin2) |l2| if (l2.mode.cluster) if (clusterSplits(tab, M)) |sk| {
++        // TF_DSV41_LIN2_CLUSTER: reduce splits in cluster shared memory; yield to explicit MINB4 at M <= 8, WK = 4.
++        if (!use_m8) if (o.f.lin2) |l2| if (l2.mode.cluster) if (clusterSplits(tab, M)) |sk| {
+             const two = twoTile(M);
+             if (!two or (l2.mode.lanes and width_ok)) {
+                 const j: usize = (if (two) @as(usize, 2) else 0) + @intFromBool(wk == 8);
+@@ -591,4 +590,5 @@ test "TF_DSV41_LIN2_CLUSTER: the reader, and the launches the cluster variant ta
+         tab.s[1].p0 = 4 * good;
+         try t.expectEqual(@as(?u32, @intCast(good)), clusterSplits(tab, 8));
+     }
++    t.refAllDecls(lin2);
+ }
+diff --git a/zig/src/cuda/exl3_block_lin2.zig b/zig/src/cuda/exl3_block_lin2.zig
+index 755ee82746..ec92d61a42 100644
+--- a/zig/src/cuda/exl3_block_lin2.zig
++++ b/zig/src/cuda/exl3_block_lin2.zig
+@@ -83,3 +83,52 @@ pub const Lin2 = struct {
+         return l;
+     }
+ };
++
++test "lanesLinearRaw: explicit lanes_m8 takes precedence over LIN2_CLUSTER at M <= 8, WK = 4" {
++    const t = std.testing;
++    const Mock = struct {
++        const Params = ?[*]?*anyopaque;
++        var tag: usize = 0;
++        var ex: bool = false;
++        fn launch(f: cuda.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: cuda.abi.Stream, _: Params, _: Params) callconv(.c) cuda.abi.Result {
++            tag = @intFromPtr(f.?);
++            ex = false;
++            return 0;
++        }
++        fn launchEx(_: *const cuda.abi.LaunchConfig, f: cuda.abi.Function, _: Params, _: Params) callconv(.c) cuda.abi.Result {
++            tag = @intFromPtr(f.?);
++            ex = true;
++            return 0;
++        }
++    };
++    var drv: cuda.Driver = undefined;
++    drv.api.cuLaunchKernel = Mock.launch;
++    drv.api.cuLaunchKernelEx = Mock.launchEx;
++    var fns: dense.Functions = undefined;
++    fns.rot = null;
++    fns.lanes_m8 = null;
++    for (&fns.lanes, 0..) |*row, ki| for (row, 0..) |*slot, ci| {
++        slot.* = .{ .d = &drv, .handle = @ptrFromInt(100 + ki * 10 + ci) };
++    };
++    var l2: Lin2 = .{ .module = undefined, .mode = .{ .lanes = true, .cluster = true }, .lanes = undefined, .linear = undefined };
++    for (&l2.lanesc, 0..) |*row, ki| for (row, 0..) |*slot, ci| {
++        slot.* = .{ .d = &drv, .handle = @ptrFromInt(300 + ki * 10 + ci) };
++    };
++    fns.lin2 = l2;
++    var tab = std.mem.zeroes(LinTable);
++    tab.n = 1;
++    tab.s[0] = .{ .xh = 0, .T = 0, .stride_k = 0, .stride_nb = 0, .svh = 0, .y = 0, .Z = 0, .counters = 0, .K = 4096, .N = 512, .SK = 4, .wk = 4, .p0 = 0, .ld = 512 };
++    const ops: dense.Ops = .{ .f = &fns, .s = .{ .d = &drv, .handle = null } };
++    try ops.lanesLinearRaw(tab, .bf16, 4, 16, 10, 4, 3, false);
++    try t.expect(Mock.ex and Mock.tag == 330);
++    var m8: dense.M8 = undefined;
++    for (&m8.lanes, 0..) |*slot, ki| slot.* = .{ .d = &drv, .handle = @ptrFromInt(500 + ki) };
++    fns.lanes_m8 = m8;
++    try ops.lanesLinearRaw(tab, .bf16, 4, 16, 10, 4, 3, false);
++    try t.expect(!Mock.ex and Mock.tag == 503);
++    try ops.lanesLinearRaw(tab, .bf16, 9, 16, 10, 4, 3, false);
++    try t.expect(Mock.ex and Mock.tag == 330);
++    tab.s[0].wk = 8;
++    try ops.lanesLinearRaw(tab, .bf16, 4, 16, 10, 8, 1, false);
++    try t.expect(Mock.ex and Mock.tag == 331);
++}

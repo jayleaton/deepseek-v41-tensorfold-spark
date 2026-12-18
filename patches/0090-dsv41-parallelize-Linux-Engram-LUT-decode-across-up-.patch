@@ -1,0 +1,222 @@
+From 85ac630ea4fc8cbf9154bdefcdcce466765040b1 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 04:59:27 +0700
+Subject: [PATCH 90/91] dsv41: parallelize Linux Engram LUT decode across up to
+ 8 threads
+
+Port engram_rows_darwin.zig's bounded 8-thread decodeAll pattern (decode_share = 1024, decode_threads = 8) to engram_rows_linux.zig for both the deduplicated path (TF_DSV41_ENGRAM_DEDUP=1, disjoint representative positions in rep) and the non-dedup path (disjoint sequential output rows).
+
+Batches with dim == 0, len == 0, or len < 2 * decode_share (including all small decode windows R=1..32 and len <= decode_share) run strictly inline with zero thread spawns. Worker spawns use a 1 MiB stack to leave room for process TLS and 64 KiB-page Linux PTHREAD_STACK_MIN, matching engram_io.zig and engram_gate.zig; any failed spawn falls back inline on the caller thread before joining live workers. In the dedup path, the duplicate scatter loop runs strictly after all decode workers are joined. Output is bit-for-bit identical BF16 with zero new environment flags.
+
+Add unit tests in engram_dedup_test.zig verifying byte-for-byte parity against serial LUT decode for both paths across boundary sizes (0, 1, 32, 1023..1025, 2047..2049, 4133, 8205) and dims (0, 32, 256), sentinel preservation on non-representative dedup slots, zero-spawn inline execution, and partial/total spawn-failure fallback.
+---
+ .../deepseek_v41/engram_dedup_test.zig        | 103 ++++++++++++++++++
+ .../deepseek_v41/engram_rows_linux.zig        |  72 ++++++++++--
+ 2 files changed, 166 insertions(+), 9 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/engram_dedup_test.zig b/zig/src/families/deepseek_v41/engram_dedup_test.zig
+index 95c3431561..51f1cd7048 100644
+--- a/zig/src/families/deepseek_v41/engram_dedup_test.zig
++++ b/zig/src/families/deepseek_v41/engram_dedup_test.zig
+@@ -198,3 +198,106 @@ test "engram dedup: bulk read-through, 65536 and default 4194304 cache caps all
+         }
+     }
+ }
++
++test "engram_rows_linux: parallel decodeAll and decodeAllDedup match serial bit-for-bit and fall back inline" {
++    const rl = @import("engram_rows_linux.zig");
++    const a = t.allocator;
++    const lut = try a.create([65536]u16);
++    defer a.destroy(lut);
++    er.fillTable(lut);
++    const max_u: usize = 8 * rl.decode_share + 13;
++    const raw = try a.alloc(u8, max_u * er.row_bytes);
++    defer a.free(raw);
++    for (0..max_u) |k| for (0..er.row_bytes) |j| {
++        raw[k * er.row_bytes + j] = @truncate((k *% 131 +% j *% 17 +% (k >> 3)) & 0xff);
++    };
++    const ordU64 = struct {
++        fn cmp(x: u64, y: u64) std.math.Order {
++            return std.math.order(x, y);
++        }
++    }.cmp;
++    var rng = std.Random.DefaultPrng.init(0x9109);
++    const rand = rng.random();
++    const counts = [_]usize{ 0, 1, 32, rl.decode_share - 1, rl.decode_share, rl.decode_share + 1, 2 * rl.decode_share - 1, 2 * rl.decode_share, 2 * rl.decode_share + 1, 4 * rl.decode_share + 37, max_u };
++    for ([_]usize{ 0, 32, 256 }) |dim| for (counts) |n| {
++        const recs = try a.alloc([*]const u8, n);
++        defer a.free(recs);
++        const u = try a.alloc(u64, n);
++        defer a.free(u);
++        for (0..n) |k| {
++            u[k] = @intCast(k * 7 + 5);
++            recs[k] = raw[k * er.row_bytes ..].ptr;
++        }
++        const total = n + (n / 3);
++        const perm = try a.alloc(u32, total);
++        defer a.free(perm);
++        for (perm, 0..) |*p, i| p.* = @intCast(i);
++        rand.shuffle(u32, perm);
++        const want_d = try a.alloc(u16, total * dim);
++        defer a.free(want_d);
++        const got_d = try a.alloc(u16, total * dim);
++        defer a.free(got_d);
++        @memset(want_d, 0xbeef);
++        @memset(got_d, 0xbeef);
++        for (recs, perm[0..n]) |rec, rp| for (0..dim) |j| {
++            want_d[@as(usize, rp) * dim + j] = lut[@as(usize, rec[er.values + j / 32]) << 8 | rec[j]];
++        };
++        rl.decodeAllDedup(lut, recs, perm[0..n], dim, got_d);
++        try t.expectEqualSlices(u16, want_d, got_d);
++        const idx = try a.alloc(i64, n);
++        defer a.free(idx);
++        for (idx) |*x| x.* = @intCast(u[rand.uintLessThan(usize, n)]);
++        const want_p = try a.alloc(u16, n * dim);
++        defer a.free(want_p);
++        const got_p = try a.alloc(u16, n * dim);
++        defer a.free(got_p);
++        @memset(want_p, 0xaaaa);
++        @memset(got_p, 0x5555);
++        for (idx, 0..) |i, p| {
++            const rec = recs[std.sort.binarySearch(u64, u, @as(u64, @intCast(i)), ordU64).?];
++            for (0..dim) |j| want_p[p * dim + j] = lut[@as(usize, rec[er.values + j / 32]) << 8 | rec[j]];
++        }
++        rl.decodeAll(lut, idx, u, recs, dim, got_p);
++        try t.expectEqualSlices(u16, want_p, got_p);
++    };
++    const SpawnMode = enum { all, half, none };
++    const Probe = struct {
++        hits: []std.atomic.Value(u32),
++        calls: *std.atomic.Value(usize),
++        ok: *std.atomic.Value(usize),
++        mode: SpawnMode,
++        fn work(p: @This(), p0: usize, p1: usize) void {
++            for (p.hits[p0..p1]) |*h| _ = h.fetchAdd(1, .monotonic);
++        }
++        fn spawn(comptime w: anytype, p: @This(), p0: usize, p1: usize) ?std.Thread {
++            const k = p.calls.fetchAdd(1, .monotonic);
++            if (p.mode == .none or (p.mode == .half and (k % 2 == 0))) return null;
++            const th = rl.spawnDecode(w, p, p0, p1);
++            if (th != null) _ = p.ok.fetchAdd(1, .monotonic);
++            return th;
++        }
++    };
++    const hits = try a.alloc(std.atomic.Value(u32), max_u);
++    defer a.free(hits);
++    for ([_]usize{ 0, 1, 32, rl.decode_share, rl.decode_share + 1, 2 * rl.decode_share - 1, max_u }) |n| {
++        const dim: usize = if (n == max_u) 0 else 256;
++        for (hits[0..n]) |*h| h.* = .init(0);
++        var calls = std.atomic.Value(usize).init(0);
++        var ok = std.atomic.Value(usize).init(0);
++        rl.runDecode(n, dim, Probe.work, Probe{ .hits = hits, .calls = &calls, .ok = &ok, .mode = .all }, Probe.spawn);
++        try t.expectEqual(@as(usize, 0), calls.load(.monotonic));
++        const exp: u32 = if (dim == 0) 0 else 1;
++        for (hits[0..n]) |h| try t.expectEqual(exp, h.load(.monotonic));
++    }
++    for ([_]SpawnMode{ .all, .half, .none }) |mode| for ([_]usize{ 2 * rl.decode_share, 4 * rl.decode_share + 37, max_u }) |n| {
++        for (hits[0..n]) |*h| h.* = .init(0);
++        var calls = std.atomic.Value(usize).init(0);
++        var ok = std.atomic.Value(usize).init(0);
++        rl.runDecode(n, 256, Probe.work, Probe{ .hits = hits, .calls = &calls, .ok = &ok, .mode = mode }, Probe.spawn);
++        const want_calls = @min(rl.decode_threads, n / rl.decode_share) - 1;
++        try t.expectEqual(want_calls, calls.load(.monotonic));
++        if (mode == .none) try t.expectEqual(@as(usize, 0), ok.load(.monotonic));
++        if (mode == .half and want_calls >= 2) try t.expect(ok.load(.monotonic) < want_calls);
++        for (hits[0..n]) |h| try t.expectEqual(@as(u32, 1), h.load(.monotonic));
++    };
++}
+diff --git a/zig/src/families/deepseek_v41/engram_rows_linux.zig b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+index 0e92c5854d..82ff8af2cc 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -445,10 +445,7 @@ pub const Rows = struct {
+         if (has_dedup) {
+             if (indexed) {
+                 if (u.len > 0) {
+-                    for (r.recs.items, r.rep.items) |rec, rep_pos| {
+-                        const o = out[@as(usize, rep_pos) * dim ..][0..dim];
+-                        for (o, 0..) |*v, j| v.* = r.lut[@as(usize, rec[values + j / 32]) << 8 | rec[j]];
+-                    }
++                    decodeAllDedup(r.lut, r.recs.items, r.rep.items, dim, out);
+                     r.stats.decoded += u.len;
+                     if (u.len < idx.len) {
+                         var cur = r.ord.items[0] >> 32;
+@@ -469,16 +466,73 @@ pub const Rows = struct {
+                 return;
+             }
+         }
+-        for (idx, 0..) |i, p| {
+-            const rec = r.recs.items[std.sort.binarySearch(u64, u, @as(u64, @intCast(i)), orderU64).?];
+-            const o = out[p * dim ..][0..dim];
+-            for (o, 0..) |*v, j| v.* = r.lut[@as(usize, rec[values + j / 32]) << 8 | rec[j]];
+-        }
++        decodeAll(r.lut, idx, u, r.recs.items, dim, out);
+         r.stats.decoded += idx.len;
+         r.settle(li);
+     }
+ };
+ 
++pub const decode_share = 1024;
++pub const decode_threads = 8;
++
++inline fn decodeRecord(lut: *const [65536]u16, rec: [*]const u8, out_row: []u16) void {
++    for (out_row, 0..) |*v, j| v.* = lut[@as(usize, rec[values + j / 32]) << 8 | rec[j]];
++}
++
++pub fn spawnDecode(comptime work: anytype, ctx: anytype, p0: usize, p1: usize) ?std.Thread {
++    // 1 MiB leaves room for process TLS and 64 KiB-page PTHREAD_STACK_MIN; null falls back inline.
++    return std.Thread.spawn(.{ .stack_size = 1 << 20 }, work, .{ ctx, p0, p1 }) catch null;
++}
++
++pub fn runDecode(len: usize, dim: usize, comptime work: anytype, ctx: anytype, comptime spawn: anytype) void {
++    if (dim == 0 or len == 0) return;
++    const n = @min(decode_threads, len / decode_share);
++    if (n < 2) return work(ctx, 0, len);
++    var threads: [decode_threads]?std.Thread = @splat(null);
++    const per = (len + n - 1) / n;
++    for (1..n) |k| threads[k] = spawn(work, ctx, @min(len, k * per), @min(len, (k + 1) * per));
++    work(ctx, 0, per);
++    for (1..n) |k| if (threads[k] == null) work(ctx, @min(len, k * per), @min(len, (k + 1) * per));
++    for (1..n) |k| if (threads[k]) |t| t.join();
++}
++
++/// Decodes unique records into pairwise-disjoint `rep` positions on up to `decode_threads` threads.
++pub fn decodeAllDedup(lut: *const [65536]u16, recs: []const [*]const u8, rep: []const u32, dim: usize, out: []u16) void {
++    std.debug.assert(recs.len == rep.len);
++    const Ctx = struct {
++        lut: *const [65536]u16,
++        recs: []const [*]const u8,
++        rep: []const u32,
++        dim: usize,
++        out: []u16,
++        fn run(c: @This(), p0: usize, p1: usize) void {
++            for (c.recs[p0..p1], c.rep[p0..p1]) |rec, rep_pos| {
++                decodeRecord(c.lut, rec, c.out[@as(usize, rep_pos) * c.dim ..][0..c.dim]);
++            }
++        }
++    };
++    runDecode(recs.len, dim, Ctx.run, Ctx{ .lut = lut, .recs = recs, .rep = rep, .dim = dim, .out = out }, spawnDecode);
++}
++
++/// Decodes every position's record into its disjoint output row on up to `decode_threads` threads.
++pub fn decodeAll(lut: *const [65536]u16, idx: []const i64, u: []const u64, recs: []const [*]const u8, dim: usize, out: []u16) void {
++    const Ctx = struct {
++        lut: *const [65536]u16,
++        idx: []const i64,
++        u: []const u64,
++        recs: []const [*]const u8,
++        dim: usize,
++        out: []u16,
++        fn run(c: @This(), p0: usize, p1: usize) void {
++            for (c.idx[p0..p1], p0..) |i, p| {
++                const rec = c.recs[std.sort.binarySearch(u64, c.u, @as(u64, @intCast(i)), orderU64).?];
++                decodeRecord(c.lut, rec, c.out[p * c.dim ..][0..c.dim]);
++            }
++        }
++    };
++    runDecode(idx.len, dim, Ctx.run, Ctx{ .lut = lut, .idx = idx, .u = u, .recs = recs, .dim = dim, .out = out }, spawnDecode);
++}
++
+ fn orderU64(a: u64, b: u64) std.math.Order {
+     return std.math.order(a, b);
+ }

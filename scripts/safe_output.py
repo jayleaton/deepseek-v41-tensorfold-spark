@@ -189,7 +189,10 @@ def auth_file_keys(path):
 
 def _cli_secrets(argv):
     values = known_secrets()
-    auth_files = [os.environ.get("NATIVE_AUTH_FILE", "")]
+    auth_files = [
+        os.environ.get("NATIVE_AUTH_FILE", ""),
+        os.environ.get("TF_RANK_SECRET_FILE", ""),
+    ]
     config = os.environ.get("CONFIG") or str(
         Path(__file__).resolve().parents[1] / "config/prod-zig.env"
     )
@@ -226,7 +229,7 @@ def _cli_secrets(argv):
                     name, equals, value = token.partition("=")
                     if equals and secret_name(name):
                         values.append(value)
-                    elif equals and name == "NATIVE_AUTH_FILE":
+                    elif equals and name in ("NATIVE_AUTH_FILE", "TF_RANK_SECRET_FILE"):
                         auth_files.append(value)
         except (OSError, ValueError):
             pass  # Configuration errors are handled inside the sanitized boundary.

@@ -1,0 +1,73 @@
+From bab00d123a9108e3599a675ab144fbcfa8d80083 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 17:28:18 +0700
+Subject: [PATCH 127/127] cuda: reuse common/cp_async.cuh ld_nc wrappers in
+ mhc_pf and roce_bulk
+
+Replace the three inline ld.global.nc.L1::no_allocate asm blocks in
+mhc_pf_fused.cuh (ld_fn) and roce_bulk_fp8.cuh (ld_nc4) with
+tf_common::ld_nc_evict and tf_common::ld_nc from common/cp_async.cuh.
+
+Drops cuda_common_check.py from 79 local copies / 15 violations to 76 / 12
+with zero whitespace-ignoring PTX diff on compute_121a for both mhc_pf.cu
+and roce_bulk.cu (and compute_80 for roce_bulk.cu), identical ptxas -v
+registers/barriers/0-spill metrics on sm_121a and sm_120a, and 0/0/0 spills
+on sm_80.
+---
+ zig/kernels/cuda/deepseek_v41/mhc_pf_fused.cuh | 10 ++--------
+ zig/kernels/cuda/roce_bulk.cu                  |  1 +
+ zig/kernels/cuda/roce_bulk_fp8.cuh             |  6 +-----
+ 3 files changed, 4 insertions(+), 13 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/mhc_pf_fused.cuh b/zig/kernels/cuda/deepseek_v41/mhc_pf_fused.cuh
+index 63de0f7101..b9b0ca22d4 100644
+--- a/zig/kernels/cuda/deepseek_v41/mhc_pf_fused.cuh
++++ b/zig/kernels/cuda/deepseek_v41/mhc_pf_fused.cuh
+@@ -45,16 +45,10 @@ __device__ __forceinline__ uint64_t ld_fn_pol() {
+ 
+ __device__ __forceinline__ uint4 ld_fn(const void* p, uint64_t pol) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+-    uint4 r;
+-    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+-        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p), "l"(pol));
+-    return r;
++    return tf_common::ld_nc_evict(reinterpret_cast<const uint4*>(p), pol);
+ #else
+     (void)pol;
+-    uint4 r;
+-    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+-        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+-    return r;
++    return tf_common::ld_nc(reinterpret_cast<const uint4*>(p));
+ #endif
+ }
+ 
+diff --git a/zig/kernels/cuda/roce_bulk.cu b/zig/kernels/cuda/roce_bulk.cu
+index 70abddbd2b..b5cfb73b66 100644
+--- a/zig/kernels/cuda/roce_bulk.cu
++++ b/zig/kernels/cuda/roce_bulk.cu
+@@ -3,6 +3,7 @@
+ #include <cuda_bf16.h>
+ #include <cuda_fp8.h>
+ #include <stdint.h>
++#include "common/cp_async.cuh"
+ 
+ namespace tf_roce_bulk {
+ 
+diff --git a/zig/kernels/cuda/roce_bulk_fp8.cuh b/zig/kernels/cuda/roce_bulk_fp8.cuh
+index d5b0779028..bca5523d8c 100644
+--- a/zig/kernels/cuda/roce_bulk_fp8.cuh
++++ b/zig/kernels/cuda/roce_bulk_fp8.cuh
+@@ -24,11 +24,7 @@ constexpr float kInvE4m3Max = 1.0f / 448.0f;
+ 
+ __device__ __forceinline__ uint4 ld_nc4(const uint4* p) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+-    uint4 r;
+-    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+-        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+-        : "l"(p));
+-    return r;
++    return tf_common::ld_nc(p);
+ #else
+     return __ldg(p);
+ #endif

@@ -1,0 +1,521 @@
+From 7145725268eab95fcb42c730be25c4d4d9b06dc3 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 02:45:55 +0700
+Subject: [PATCH 89/90] dsv41: opt-in M<=8 4-CTA/SM dense3 WK=4 kernels
+ (TF_DSV41_DENSE3_MINB4)
+
+Add specialized single-pass M <= 8 dense3 WK=4 kernels (dsv41_dense3::lanes_linear_m8_kernel<{4,6,8,10,12}, 2, 4, 4>) with __launch_bounds__(128, 4) (4 CTAs/SM, 128-reg cap, max 16,384 B dynamic SMEM) gated behind default-OFF TF_DSV41_DENSE3_MINB4=1.
+
+Existing lanes_linear_kernel<K2, 2, 4, 4> (which serves general M <= 128) spills 12-184 B because float acc[8][2][4] (64 regs), double-buffered cur[GW]/nxt[GW] (16-48 regs), a[4]/an[4], and loop/epilogue pointers exceed 128 regs/thread. For M <= 8 decode rows, dense3_m8.cuh preserves the exact lanes_linear_kernel accumulation order and bits while cutting live registers:
+- Use mma16816_lo with float acc[8][2][2] (32 persistent floats, discarding unused rows 8..15) and load only rows 0..7 (a[2]/an[2], dropping x1 and half of activation loads).
+- Drop nxt[GW] (-8..-24 regs) by refilling each dead uint4 chunk of cur[GW] in place right after pair_frags advances past its last word (keeping full 1-group prefetch distance with zero extra SMEM).
+- Drop the outer m0 loop and two-pass epilogue, and reload epilogue LinSeg metadata via compile-time-unrolled pick_seg after the K loop so LinTable stays in constant memory and epilogue pointers leave live K-loop registers.
+
+Resolve the 5 symbols lazily in Kernels.load only when TF_DSV41_DENSE3_MINB4=1 (older fatbins keep loading when off), dispatch in exl3_block_dense.lanesLinearRaw only for WK=4 and 1 <= M <= 8 (leaving lanesRotLinear / TF_DSV41_ROT_FOLD, TF_DSV41_LIN2_CLUSTER, and TF_DSV41_LIN2 untouched), and keep default behavior and <= 48-SM configs verbatim (100% bit-exact both off and on). Leave block.zig and kernels_ops.zig untouched and keep dense3.cu (489 lines) and exl3_block_dense.zig (594 lines) <= 600 lines.
+
+Register all 5 symbols in catalog.zig, catalog_geometry.zig, and dsv41_pending_1.zig (compiled usage pending GPU ptxas -v), add TF_DSV41_DENSE3_MINB4 to environment_dsv41_rules.zig, docs/environment.md, docs/environment-names.md, and env_validate_test.zig (switches 115 -> 116), and add unit tests for the refill partition and mock-driver dispatch.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/kernels/cuda/common/qmm_frag.cuh          |  11 ++
+ zig/kernels/cuda/exl3_block/dense3.cu         |   7 +
+ zig/kernels/cuda/exl3_block/dense3_m8.cuh     | 161 ++++++++++++++++++
+ zig/src/core/contract/dsv41_pending_1.zig     |   5 +
+ zig/src/cuda/exl3_block_dense.zig             |  11 ++
+ zig/src/cuda/exl3_block_dense_m8.zig          |  23 +++
+ zig/src/families/deepseek_v41/catalog.zig     |   1 +
+ .../deepseek_v41/catalog_geometry.zig         |   3 +
+ .../deepseek_v41/env_validate_test.zig        |   4 +-
+ zig/src/families/deepseek_v41/kernels.zig     |   2 +
+ .../families/deepseek_v41/sm_plan_test.zig    |  70 ++++++++
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 14 files changed, 300 insertions(+), 1 deletion(-)
+ create mode 100644 zig/kernels/cuda/exl3_block/dense3_m8.cuh
+ create mode 100644 zig/src/cuda/exl3_block_dense_m8.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index b65b5fd230..ef33626b5b 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -395,6 +395,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_DECODE_TP_PREFILL` | tool | other |
+ | `TF_DSV41_DECODE_TP_PROF_ROWS` | tool, test | other |
+ | `TF_DSV41_DECODE_TP_TOPP` | tool | other |
++| `TF_DSV41_DENSE3_MINB4` | tool, test | other |
+ | `TF_DSV41_DENSE_MIN_TILES` | tool, test | other |
+ | `TF_DSV41_DENSE_NON_POW2_SK` | tool, test | other |
+ | `TF_DSV41_DEPTH` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index c9bf7df99e..76a772eca1 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -684,6 +684,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_X3LD_GU_SK` | a whole K-split count from 0 to 32 (0 or unset: default 4; non-fused x3ld gate/up only) |
+ | `TF_DSV41_DENSE_NON_POW2_SK` | 0 or 1 (1 allows non-power-of-two dense split-K when sms > 48; default 0) |
+ | `TF_DSV41_DENSE_MIN_TILES` | a whole count 0..64 (0 or unset: default 8; applied when sms > 48) |
++| `TF_DSV41_DENSE3_MINB4` | 0 or 1 (1 uses 4-CTA/SM M<=8 dense3 WK=4 kernels; default 0) |
+ | `TF_DSV41_PF_DENSE` | off or 0 or no or false or fused (case-insensitive) |
+ | `TF_DSV41_PF_DENSE_FP8` | 0 or 1 |
+ | `TF_DSV41_GM_FP8` | 0 or 1 |
+diff --git a/zig/kernels/cuda/common/qmm_frag.cuh b/zig/kernels/cuda/common/qmm_frag.cuh
+index f372c2cef2..d95aa30b78 100644
+--- a/zig/kernels/cuda/common/qmm_frag.cuh
++++ b/zig/kernels/cuda/common/qmm_frag.cuh
+@@ -160,6 +160,17 @@ __device__ __forceinline__ void mma_f16_v(float (&d)[4], const uint32_t (&a)[4],
+                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+ }
+ 
++__device__ __forceinline__ void mma_f16_lo_v(float (&d)[2], const uint32_t (&a)[2], const uint32_t (&b)[2]) {
++    float s0, s1;
++    const float z = 0.0f;
++    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
++                 "{%0,%1,%10,%10};\n"
++                 : "+f"(d[0]), "+f"(d[1]), "=f"(s0), "=f"(s1)
++                 : "r"(a[0]), "r"(a[0]), "r"(a[1]), "r"(a[1]), "r"(b[0]), "r"(b[1]), "f"(z));
++    (void)s0;
++    (void)s1;
++}
++
+ __device__ __forceinline__ uint32_t pairm(uint32_t w, int s, uint32_t mask) {
+     const uint32_t t = ((w >> s) & mask) | 0x43004300u;
+     uint32_t r;
+diff --git a/zig/kernels/cuda/exl3_block/dense3.cu b/zig/kernels/cuda/exl3_block/dense3.cu
+index 7d9247d78d..cede465e86 100644
+--- a/zig/kernels/cuda/exl3_block/dense3.cu
++++ b/zig/kernels/cuda/exl3_block/dense3.cu
+@@ -334,6 +334,7 @@ __global__ void __launch_bounds__(32) lanes_unpack_kernel(const uint32_t* __rest
+ }  // namespace dsv41_dense3
+ 
+ #include "dense3_rot.cuh"
++#include "dense3_m8.cuh"
+ 
+ #ifndef DSV41_DENSE3_NO_TORCH
+ 
+@@ -480,3 +481,9 @@ template __global__ void dsv41_dense3::lanes_rot_kernel<12, 2, 4, 3>(const dsv41
+     const dsv41_dense3::RotOut);
+ template __global__ void dsv41_dense3::lanes_rot_kernel<12, 2, 8, 1>(const dsv41_x3seg::LinTable, int, int,
+     const dsv41_dense3::RotOut);
++// TF_DSV41_DENSE3_MINB4's instances (exl3_block_dense_m8.zig): M <= 8 WK=4 at 4 CTAs/SM.
++template __global__ void dsv41_dense3::lanes_linear_m8_kernel<4, 2, 4, 4>(const dsv41_x3seg::LinTable, int, int);
++template __global__ void dsv41_dense3::lanes_linear_m8_kernel<6, 2, 4, 4>(const dsv41_x3seg::LinTable, int, int);
++template __global__ void dsv41_dense3::lanes_linear_m8_kernel<8, 2, 4, 4>(const dsv41_x3seg::LinTable, int, int);
++template __global__ void dsv41_dense3::lanes_linear_m8_kernel<10, 2, 4, 4>(const dsv41_x3seg::LinTable, int, int);
++template __global__ void dsv41_dense3::lanes_linear_m8_kernel<12, 2, 4, 4>(const dsv41_x3seg::LinTable, int, int);
+diff --git a/zig/kernels/cuda/exl3_block/dense3_m8.cuh b/zig/kernels/cuda/exl3_block/dense3_m8.cuh
+new file mode 100644
+index 0000000000..6bda4b3789
+--- /dev/null
++++ b/zig/kernels/cuda/exl3_block/dense3_m8.cuh
+@@ -0,0 +1,161 @@
++// TF_DSV41_DENSE3_MINB4 (dense3.cu includes this): M <= 8 WK=4 lanes_linear_kernel tuned for 4 CTAs/SM (<= 128 regs).
++#pragma once
++
++namespace dsv41_dense3 {
++
++template <int GW>
++__device__ __forceinline__ void load_chunk(const uint32_t* lane_base, int c, uint32_t (&R)[GW]) {
++    const uint4 u = tf_common::ld_nc_evict_first(reinterpret_cast<const uint4*>(lane_base + c * 128));
++    R[4 * c] = u.x; R[4 * c + 1] = u.y; R[4 * c + 2] = u.z; R[4 * c + 3] = u.w;
++}
++
++__device__ __forceinline__ void load_a_lo(const half* x0, uint32_t (&a)[2]) {
++    a[0] = tf_common::ld_nc_evict_last32(x0);
++    a[1] = tf_common::ld_nc_evict_last32(x0 + 8);
++}
++
++// Rows 0..7 only (d[0..1]); rows 8..15 are discarded so acc halves from 64 to 32 persistent floats per thread.
++__device__ __forceinline__ void mma16816_lo(float (&d)[2], const uint32_t (&a)[2], const uint32_t (&b)[2]) {
++    qmm_frag::mma_f16_lo_v(d, a, b);
++}
++
++// Compile-time unrolled lookup keeps LinTable in constant memory without a dynamic-index local stack frame.
++__device__ __forceinline__ LinSeg pick_seg(const LinTable& tab, int bid) {
++    LinSeg s = tab.s[0];
++#pragma unroll
++    for (int i = 1; i < MAXSEG; ++i)
++        if (i < tab.n && bid >= tab.s[i].p0) s = tab.s[i];
++    return s;
++}
++
++// Single-pass M <= 8 linear with in-place cur[GW] chunk refill (no nxt[GW]) and exact lanes_linear_kernel bits.
++template <int K2, int CB, int WK, int MINB>
++__global__ void __launch_bounds__(WK * 32, MINB) lanes_linear_m8_kernel(const LinTable tab, int y_dtype, int M) {
++    constexpr int G = group_steps(K2), GW = gwords<K2>(), NC = GW / 4;
++    static_assert(GW % 4 == 0, "whole 16-byte weight chunks");
++    extern __shared__ __align__(16) float red[];              // WK * M * 128 floats (M <= 8)
++    __shared__ int last;
++
++    const int bid = (int)blockIdx.x;
++    const LinSeg s0 = pick_seg(tab, bid);
++    const int nb0 = (bid - s0.p0) % (s0.N >> 7), split0 = (bid - s0.p0) / (s0.N >> 7);
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int g = lane >> 2, t = lane & 3;
++    const int per_warp = (s0.K >> 4) / s0.SK / s0.wk;
++    const int kt0 = split0 * (per_warp * s0.wk) + warp * per_warp;
++    const int groups = (warp < s0.wk) ? (per_warp / G) : 0;
++    const uint32_t* base = s0.T + nb0 * s0.stride_nb + (size_t)kt0 * s0.stride_k + 4 * lane;
++    const size_t gstride = (size_t)G * s0.stride_k;
++    const half* x0 = s0.xh + (size_t)(g < M ? g : M - 1) * s0.K + (size_t)kt0 * 16 + 2 * t;
++
++    float acc[8][2][2];
++#pragma unroll
++    for (int i = 0; i < 8; ++i)
++#pragma unroll
++        for (int h = 0; h < 2; ++h) { acc[i][h][0] = 0.f; acc[i][h][1] = 0.f; }
++
++    uint32_t cur[GW];
++    if (groups > 0) load_group(base, cur);
++    pdl_wait();                                               // weights above, xh / Z / counters below
++    uint32_t a[2], an[2];
++    if (groups > 0) load_a_lo(x0, a);
++    const uint32_t* nbase = base + gstride;
++    const half* nx = x0 + 16;
++#pragma unroll 1
++    for (int gi = 0; gi < groups; ++gi) {
++        const bool has_next = gi + 1 < groups;
++#pragma unroll
++        for (int st = 0; st < G; ++st) {
++            if (st + 1 < G || has_next) load_a_lo(nx, an);
++            nx += 16;
++#pragma unroll
++            for (int j = 0; j < 8; j += 2) {
++                uint32_t b[2][2][2];
++                pair_frags<K2, CB>(cur, st, j, lane, b);
++                const int w_prev = ((st * 8 + j) * 4 * K2) >> 5;
++                const int w_next = ((st * 8 + j + 2) * 4 * K2) >> 5;
++                if (has_next) {
++#pragma unroll
++                    for (int c = 0; c < NC; ++c)
++                        if (4 * (c + 1) > w_prev && 4 * (c + 1) <= w_next) load_chunk(nbase, c, cur);
++                }
++                mma16816_lo(acc[j][0], a, b[0][0]);
++                mma16816_lo(acc[j][1], a, b[0][1]);
++                mma16816_lo(acc[j + 1][0], a, b[1][0]);
++                mma16816_lo(acc[j + 1][1], a, b[1][1]);
++            }
++            a[0] = an[0];
++            a[1] = an[1];
++        }
++        nbase += gstride;
++    }
++
++    pdl_trigger();                                            // single pass (M <= 8): all weights are read
++
++    // Re-read epilogue pointers from constant memory so they stay out of live registers across the K loop.
++    const LinSeg s = pick_seg(tab, bid);
++    const half* __restrict__ svh = s.svh;
++    void* __restrict__ y = s.y;
++    float* __restrict__ Z = s.Z;
++    int* __restrict__ counters = s.counters;
++    const int N = s.N, SK = s.SK, wk = s.wk, ld = s.ld;
++    const int q = bid - s.p0, NB = N >> 7, nb = q % NB, split = q / NB, col0 = nb * 128;
++
++    __syncthreads();
++    if (warp < wk && g < M) {
++#pragma unroll
++        for (int i = 0; i < 8; ++i)
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                const int col = i * 16 + h * 8 + 2 * t;
++                *reinterpret_cast<float2*>(red + (warp * M + g) * 128 + col) =
++                    make_float2(acc[i][h][0], acc[i][h][1]);
++            }
++    }
++    __syncthreads();
++
++    if (SK == 1) {
++        for (int r = warp; r < M; r += WK) {
++            float v[4];
++            const float4 u = *reinterpret_cast<const float4*>(red + r * 128 + 4 * lane);
++            v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
++            for (int w = 1; w < wk; ++w) {
++                const float4 qv = *reinterpret_cast<const float4*>(red + (w * M + r) * 128 + 4 * lane);
++                v[0] += qv.x; v[1] += qv.y; v[2] += qv.z; v[3] += qv.w;
++            }
++            dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
++            dsv41_x3seg::store4(y, y_dtype, (size_t)r * ld + col0 + 4 * lane, v);
++        }
++        return;
++    }
++    for (int idx = threadIdx.x; idx < M * 32; idx += WK * 32) {
++        const int r = idx >> 5, c = 4 * (idx & 31);
++        float4 sm = *reinterpret_cast<const float4*>(red + r * 128 + c);
++        for (int w = 1; w < wk; ++w) {
++            const float4 qv = *reinterpret_cast<const float4*>(red + (w * M + r) * 128 + c);
++            sm.x += qv.x; sm.y += qv.y; sm.z += qv.z; sm.w += qv.w;
++        }
++        *reinterpret_cast<float4*>(Z + ((size_t)split * M + r) * N + col0 + c) = sm;
++    }
++    __threadfence();
++    __syncthreads();
++    if (threadIdx.x == 0) last = atomicAdd(counters + nb, 1) == SK - 1;
++    __syncthreads();
++    if (last) {
++        __threadfence();
++        for (int r = warp; r < M; r += WK) {
++            const size_t at = (size_t)r * N + col0 + 4 * lane;
++            float4 sm = __ldcg(reinterpret_cast<const float4*>(Z + at));
++            for (int qq = 1; qq < SK; ++qq) {
++                const float4 u = __ldcg(reinterpret_cast<const float4*>(Z + (size_t)qq * M * N + at));
++                sm.x += u.x; sm.y += u.y; sm.z += u.z; sm.w += u.w;
++            }
++            float v[4] = {sm.x, sm.y, sm.z, sm.w};
++            dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
++            dsv41_x3seg::store4(y, y_dtype, (size_t)r * ld + col0 + 4 * lane, v);
++        }
++        if (threadIdx.x == 0) counters[nb] = 0;
++    }
++}
++
++}  // namespace dsv41_dense3
+diff --git a/zig/src/core/contract/dsv41_pending_1.zig b/zig/src/core/contract/dsv41_pending_1.zig
+index 7f5a48f53f..8ba17f5c64 100644
+--- a/zig/src/core/contract/dsv41_pending_1.zig
++++ b/zig/src/core/contract/dsv41_pending_1.zig
+@@ -330,6 +330,11 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense319lanes_unpack_kernelILi12ELi2EEEvPKjP6__halfill", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense319lanes_unpack_kernelILi12ELi2EEEvPKjP6__halfill", .threads = 32, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 32 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense315to_lanes_kernelEPKjPjxii", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense315to_lanes_kernelEPKjPjxii", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 36, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense316to_strips_kernelEPKjPjxii", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense316to_strips_kernelEPKjPjxii", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 30, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense322lanes_linear_m8_kernelILi4ELi2ELi4ELi4EEEvN11dsv41_x3seg8LinTableEii", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense322lanes_linear_m8_kernelILi4ELi2ELi4ELi4EEEvN11dsv41_x3seg8LinTableEii", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense322lanes_linear_m8_kernelILi6ELi2ELi4ELi4EEEvN11dsv41_x3seg8LinTableEii", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense322lanes_linear_m8_kernelILi6ELi2ELi4ELi4EEEvN11dsv41_x3seg8LinTableEii", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense322lanes_linear_m8_kernelILi8ELi2ELi4ELi4EEEvN11dsv41_x3seg8LinTableEii", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense322lanes_linear_m8_kernelILi8ELi2ELi4ELi4EEEvN11dsv41_x3seg8LinTableEii", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense322lanes_linear_m8_kernelILi10ELi2ELi4ELi4EEEvN11dsv41_x3seg8LinTableEii", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense322lanes_linear_m8_kernelILi10ELi2ELi4ELi4EEEvN11dsv41_x3seg8LinTableEii", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense322lanes_linear_m8_kernelILi12ELi2ELi4ELi4EEEvN11dsv41_x3seg8LinTableEii", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense322lanes_linear_m8_kernelILi12ELi2ELi4ELi4EEEvN11dsv41_x3seg8LinTableEii", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_lin2 _ZN10dsv41_lin213lanes2_kernelILi4ELi2ELi4ELi2EEEvN11dsv41_x3seg8LinTableEii", .image = "dsv41_lin2", .symbol = "_ZN10dsv41_lin213lanes2_kernelILi4ELi2ELi4ELi2EEEvN11dsv41_x3seg8LinTableEii", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 244, .static = 16, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_lin2 _ZN10dsv41_lin213lanes2_kernelILi4ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEii", .image = "dsv41_lin2", .symbol = "_ZN10dsv41_lin213lanes2_kernelILi4ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEii", .threads = 256, .dynamic = 32768, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 246, .static = 16, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_lin2 _ZN10dsv41_lin213lanes2_kernelILi6ELi2ELi4ELi2EEEvN11dsv41_x3seg8LinTableEii", .image = "dsv41_lin2", .symbol = "_ZN10dsv41_lin213lanes2_kernelILi6ELi2ELi4ELi2EEEvN11dsv41_x3seg8LinTableEii", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 246, .static = 16, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/cuda/exl3_block_dense.zig b/zig/src/cuda/exl3_block_dense.zig
+index 96dc084a90..60f7236817 100644
+--- a/zig/src/cuda/exl3_block_dense.zig
++++ b/zig/src/cuda/exl3_block_dense.zig
+@@ -4,6 +4,7 @@ const std = @import("std");
+ const cuda = @import("root.zig");
+ const lin2 = @import("exl3_block_lin2.zig");
+ const plan_mod = @import("exl3_block_dense_plan.zig");
++const dense_m8 = @import("exl3_block_dense_m8.zig");
+ const rot = @import("exl3_block_rot.zig");
+ 
+ pub const DType = enum(c_int) { f16 = 0, bf16 = 1, f32 = 2 };
+@@ -146,6 +147,7 @@ pub const LinTable = extern struct { s: [max_seg]LinSeg, n: c_int };
+ comptime {
+     std.debug.assert(@sizeOf(RotSeg) == 64 and @offsetOf(RotSeg, "nw") == 40 and @sizeOf(RotTable) == 520);
+     std.debug.assert(@sizeOf(LinSeg) == 88 and @sizeOf(LinTable) == 712);
++    std.debug.assert(std.mem.eql(u32, &dense3_k2s, &dense_m8.k2s));
+ }
+ 
+ /// One segment's buffers for a linear launch: matrix words, svh, output `y` (row stride `ld` elements).
+@@ -232,6 +234,9 @@ pub const lin2Mode = lin2.lin2Mode;
+ pub const lin2ModeWk = lin2.lin2ModeWk;
+ pub const twoTile = lin2.twoTile;
+ pub const Lin2 = lin2.Lin2;
++pub const M8 = dense_m8.M8;
++pub const m8_threads = dense_m8.threads;
++pub const m8_max_smem = dense_m8.max_smem;
+ pub const Rot = rot.Rot;
+ pub const RotOut = rot.RotOut;
+ pub const rot_cfgs = rot.rot_cfgs;
+@@ -257,11 +262,14 @@ pub const Functions = struct {
+     lin2: ?Lin2 = null,
+     /// TF_DSV41_ROT_FOLD: dense3's rotated-output variants, set by Kernels.load when the knob asks for them
+     rot: ?Rot = null,
++    /// TF_DSV41_DENSE3_MINB4: M <= 8 WK=4 4-CTA/SM variants, set by Kernels.load when the knob asks for them
++    lanes_m8: ?M8 = null,
+ 
+     pub fn resolveBase(linear: cuda.Module) !Functions {
+         var f: Functions = undefined;
+         f.lin2 = null;
+         f.rot = null;
++        f.lanes_m8 = null;
+         f.rot_in = try linear.function("_ZN14tf_exl3_linear13rot_in_kernelEPKviPK6__halfPS2_i");
+         inline for (linear_k2s, 0..) |k2, i| {
+             inline for (.{ 2, 4, 8 }, 0..) |wk, j| f.linear[i][j] = try linear.function(linearSymbol(k2, wk));
+@@ -412,6 +420,9 @@ pub const Ops = struct {
+         }
+         const cfg = ci orelse return error.Unsupported;
+         var f = o.f.lanes[ki][cfg];
++        if (wk == 4 and M >= 1 and M <= dense_m8.max_rows) if (o.f.lanes_m8) |m8| {
++            f = m8.lanes[ki];
++        };
+         const width_ok = if (o.f.lin2) |l2| (if (wk == 8) l2.mode.wk8 else l2.mode.wk4) else false;
+         // TF_DSV41_LIN2_CLUSTER: a column block's split programs in one cluster, partials reduced in shared memory
+         if (o.f.lin2) |l2| if (l2.mode.cluster) if (clusterSplits(tab, M)) |sk| {
+diff --git a/zig/src/cuda/exl3_block_dense_m8.zig b/zig/src/cuda/exl3_block_dense_m8.zig
+new file mode 100644
+index 0000000000..fc992c4156
+--- /dev/null
++++ b/zig/src/cuda/exl3_block_dense_m8.zig
+@@ -0,0 +1,23 @@
++//! TF_DSV41_DENSE3_MINB4 (dense3_m8.cuh): M <= 8 dense3 WK=4 kernels compiled for 4 CTAs/SM.
++const std = @import("std");
++const cuda = @import("root.zig");
++
++pub const k2s = [_]u32{ 4, 6, 8, 10, 12 };
++pub const threads: u32 = 4 * 32;
++pub const max_rows: usize = 8;
++pub const max_smem: u32 = 4 * max_rows * 128 * 4;
++
++pub fn symbol(comptime k2: u32) [:0]const u8 {
++    return std.fmt.comptimePrint("_ZN12dsv41_dense322lanes_linear_m8_kernelILi{d}ELi2ELi4ELi4EEEvN11dsv41_x3seg8LinTableEii", .{k2});
++}
++
++/// Resolved only when TF_DSV41_DENSE3_MINB4=1 so older dense3 fatbins keep loading by default.
++pub const M8 = struct {
++    lanes: [k2s.len]cuda.Function,
++
++    pub fn resolve(dense3: cuda.Module) !M8 {
++        var out: M8 = undefined;
++        inline for (k2s, 0..) |k2, i| out.lanes[i] = try dense3.function(symbol(k2));
++        return out;
++    }
++};
+diff --git a/zig/src/families/deepseek_v41/catalog.zig b/zig/src/families/deepseek_v41/catalog.zig
+index 6fabb38ddc..b7c0c41b65 100644
+--- a/zig/src/families/deepseek_v41/catalog.zig
++++ b/zig/src/families/deepseek_v41/catalog.zig
+@@ -102,6 +102,7 @@ pub fn collectWithLimit(optin: u32) !void {
+     for (&m, 0..) |*mod, i| mod.* = .{ .d = &driver, .handle = @ptrFromInt(i + 1) };
+     @import("catalog_geometry.zig").experts(try dk.exl3.Functions.resolve(m[0], m[1], m[2], m[3], m[19], m[24], m[26], m[28], optin));
+     @import("catalog_geometry.zig").dense(try dk.dense.Functions.resolve(m[4], m[5], m[6]));
++    @import("catalog_geometry.zig").denseM8(try dk.dense.M8.resolve(m[6]));
+     @import("catalog_geometry.zig").rot(try dk.dense.Rot.resolve(m[6]));
+     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true }));
+     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true, .pf = false }));
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 7bc6916d30..443cfde58b 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -115,6 +115,9 @@ pub fn dense(f: dk.dense.Functions) void {
+     note(f.to_lanes, 256, 0, 1);
+     note(f.to_strips, 256, 0, 1);
+ }
++pub fn denseM8(f: dk.dense.M8) void {
++    for (f.lanes) |fun| note(fun, dk.dense.m8_threads, dk.dense.m8_max_smem, 1);
++}
+ pub fn rot(f: dk.dense.Rot) void {
+     for (f.lanes) |row| for (row, 0..) |fun, i| {
+         const wk = dk.dense.rot_cfgs[i][0];
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 2e78649694..b723311ed5 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 115, 62, 34, 55 }, counts);
++    try t.expectEqual([4]usize{ 116, 62, 34, 55 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -171,6 +171,8 @@ test "DeepSeek strict env: every numeric refusal is named, not defaulted or clam
+     for ([_][]const u8{ "33", "-1", "auto" }) |raw| try check("TF_DSV41_X3LD_GU_SK", raw, false);
+     for ([_][]const u8{ "0", " 1 " }) |raw| try check("TF_DSV41_DENSE_NON_POW2_SK", raw, true);
+     for ([_][]const u8{ "2", "true", "on" }) |raw| try check("TF_DSV41_DENSE_NON_POW2_SK", raw, false);
++    for ([_][]const u8{ "0", " 1 " }) |raw| try check("TF_DSV41_DENSE3_MINB4", raw, true);
++    for ([_][]const u8{ "2", "true", "on" }) |raw| try check("TF_DSV41_DENSE3_MINB4", raw, false);
+     for ([_][]const u8{ "0", " 4 ", "8", "64" }) |raw| try check("TF_DSV41_DENSE_MIN_TILES", raw, true);
+     for ([_][]const u8{ "65", "-1", "auto" }) |raw| try check("TF_DSV41_DENSE_MIN_TILES", raw, false);
+     for ([_][]const u8{ "TF_DSV41_ATTN_SPLIT_ROWS", "TF_DSV41_ATTN_SPLIT_SWA_ROWS" }) |name| {
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index dc9582e0c7..e9e48f9ba4 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -151,6 +151,8 @@ pub const Kernels = struct {
+         const fold = try dense.rotFoldMask(env("TF_DSV41_ROT_FOLD"));
+         if (fold & 1 != 0) k.dense.rot = try dense.Rot.resolve(k.mods[6]); // bit 0: dense3's rotated-output linears
+         if (fold & 2 != 0) k.ops.attn_rot = try attn_rot.Rot.resolve(k.mods[7], optin); // bit 1: the folded merge
++        if (try @import("sys").environment.value(bool, "TF_DSV41_DENSE3_MINB4", env("TF_DSV41_DENSE3_MINB4"), false))
++            k.dense.lanes_m8 = try dense.M8.resolve(k.mods[6]);
+         // TF_DSV41_PF_DENSE_FP8: the e4m3 instances resolved only when set (an older image still loads)
+         if (try pfd_fp8.knob(env(pfd_fp8.name))) k.ops.pfd_fp8 = try pfd_fp8.Set.resolve(.{ m[12], m[13], m[14], m[15] }, optin);
+         // TF_DSV41_GM_FP8[_V2]: E4M3 routed-MoE instances resolved only when set (an older image still loads)
+diff --git a/zig/src/families/deepseek_v41/sm_plan_test.zig b/zig/src/families/deepseek_v41/sm_plan_test.zig
+index 726031ad6f..6372646c38 100644
+--- a/zig/src/families/deepseek_v41/sm_plan_test.zig
++++ b/zig/src/families/deepseek_v41/sm_plan_test.zig
+@@ -514,3 +514,73 @@ test "block_moe: x3ld uids, members, and epi ticket clamp nexp to min(P, Et) whi
+         try t.expectEqual(@as(usize, 2), seen);
+     };
+ }
++
++test "dense3 M<=8: in-place cur chunk refill partitions every width and dispatch selects m8 only for WK=4, M<=8" {
++    const cuda = @import("cuda");
++    for (dense.dense3_k2s) |k2| {
++        const gw: usize = 2 * k2;
++        const nc: usize = gw / 4;
++        var seen: [6]usize = @splat(0);
++        var refill_step: [6]usize = @splat(0);
++        for (0..2) |st| for (0..4) |jj| {
++            const j = jj * 2;
++            const step = st * 4 + jj;
++            const w_prev = ((st * 8 + j) * 4 * k2) >> 5;
++            const w_next = ((st * 8 + j + 2) * 4 * k2) >> 5;
++            for (0..nc) |c| {
++                const end_w = 4 * (c + 1);
++                if (end_w > w_prev and end_w <= w_next) {
++                    seen[c] += 1;
++                    refill_step[c] = step;
++                }
++            }
++        };
++        for (0..nc) |c| {
++            try t.expectEqual(@as(usize, 1), seen[c]);
++            for (refill_step[c] + 1..8) |later| {
++                const st = later / 4;
++                const j = (later % 4) * 2;
++                const wi = ((st * 8 + j) * 4 * k2) >> 5;
++                try t.expect(wi >= 4 * (c + 1));
++            }
++        }
++    }
++    const Rec = struct { tag: usize, bx: u32, smem: u32 };
++    const Mock = struct {
++        var last: Rec = undefined;
++        fn launch(f: cuda.abi.Function, _: c_uint, _: c_uint, _: c_uint, bx: c_uint, _: c_uint, _: c_uint, smem: c_uint, _: cuda.abi.Stream, _: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) cuda.abi.Result {
++            last = .{ .tag = @intFromPtr(f.?), .bx = bx, .smem = smem };
++            return 0;
++        }
++    };
++    var drv: cuda.Driver = undefined;
++    drv.api.cuLaunchKernel = Mock.launch;
++    var fns: dense.Functions = undefined;
++    fns.lin2 = null;
++    fns.rot = null;
++    fns.lanes_m8 = null;
++    for (&fns.lanes, 0..) |*row, ki| for (row, 0..) |*slot, ci| {
++        slot.* = .{ .d = &drv, .handle = @ptrFromInt(100 + ki * 10 + ci) };
++    };
++    var m8: dense.M8 = undefined;
++    for (&m8.lanes, 0..) |*slot, ki| slot.* = .{ .d = &drv, .handle = @ptrFromInt(500 + ki) };
++    var tab = std.mem.zeroes(dense.LinTable);
++    tab.n = 1;
++    tab.s[0] = .{ .xh = 0, .T = 0, .stride_k = 0, .stride_nb = 0, .svh = 0, .y = 0, .Z = 0, .counters = 0, .K = 4096, .N = 512, .SK = 4, .wk = 4, .p0 = 0, .ld = 512 };
++    const ops: dense.Ops = .{ .f = &fns, .s = .{ .d = &drv, .handle = null } };
++    try ops.lanesLinearRaw(tab, .bf16, 4, 16, 10, 4, 3, false);
++    try t.expectEqual(@as(usize, 130), Mock.last.tag);
++    fns.lanes_m8 = m8;
++    try ops.lanesLinearRaw(tab, .bf16, 1, 16, 10, 4, 3, false);
++    try t.expectEqual(@as(usize, 503), Mock.last.tag);
++    try t.expectEqual(@as(u32, 128), Mock.last.bx);
++    try t.expectEqual(@as(u32, 4 * 1 * 128 * 4), Mock.last.smem);
++    try ops.lanesLinearRaw(tab, .bf16, 8, 16, 10, 4, 3, false);
++    try t.expectEqual(@as(usize, 503), Mock.last.tag);
++    try t.expectEqual(@as(u32, 4 * 8 * 128 * 4), Mock.last.smem);
++    try ops.lanesLinearRaw(tab, .bf16, 9, 16, 10, 4, 3, false);
++    try t.expectEqual(@as(usize, 130), Mock.last.tag);
++    tab.s[0].wk = 8;
++    try ops.lanesLinearRaw(tab, .bf16, 4, 16, 10, 8, 1, false);
++    try t.expectEqual(@as(usize, 132), Mock.last.tag);
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index e5004f5688..f6bb400727 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -81,6 +81,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PF_WS_SHARE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_KEEP_WS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DENSE_NON_POW2_SK", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (1 allows non-power-of-two dense split-K when sms > 48; default 0)" },
++    .{ .name = "TF_DSV41_DENSE3_MINB4", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (1 uses 4-CTA/SM M<=8 dense3 WK=4 kernels; default 0)" },
+     .{ .name = "TF_DSV41_SESSION_SKIP_COVERED", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_DELTA", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_SLOTS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },

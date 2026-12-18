@@ -1,0 +1,720 @@
+From 33e65dd20df119ab47b3790ed9887299ffaa6391 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:42:42 +0700
+Subject: [PATCH 66/67] deepseek: opt-in fused ALL4 mHC boundary and deferred
+ proj_coef (TF_DSV41_MHC_PROJ_DEFER)
+
+Port MiaAI-Lab patch 0059 and the backbone-only/min-rows gating of patch
+0067 (Apache-2.0); omit 0067's Markov tail scaling which depends on the
+unported full-vocab Markov chain (0047).
+
+- mhc_cuda.cu / mhc_tail.cuh: shrink Smem for !MIX && TAIL, use a narrow
+  single-chain phase B for !MIX, trim coef_item reduction to t < 25 (since
+  coefs_of reads mx[0..24] only), and add proj_coef_kernel computing the
+  25 FMA chains over BF16 xout + fn16 with a bounded-spin parallel tail on
+  the disjoint self-cleaning counter w.mhc.proj_cnt.
+- block_mhc_defer.zig / block.zig / block_fused.zig: keep block_moe.zig
+  untouched by rewriting deferred boundary (run mode=0 + coef) pairs into
+  ALL4 run (mode=3, defer=0, dyn_smem=0) + proj_coef when enabled (default
+  off), with asymmetric placement (1..5 all, 11..15 backbone-only),
+  df_is_proj fallback to legacy coef_late, and TF_DSV41_MHC_PROJ_MIN_ROWS /
+  TF_DSV41_MHC_PROJ_SPIN controls.
+- kernels_ops.zig / kernels.zig / kernels_replay_ops.zig / dsv41_pending_2:
+  resolve proj_coef_kernel optionally (fail fast at load if requested on an
+  older fatbin), validate BF16 xout/fn and 1 <= R <= MAXR, and record the
+  pending CUDA contract entry (usage pending GPU ptxas measurement).
+---
+ docs/environment-names.md                     |   3 +
+ docs/environment.md                           |   3 +
+ zig/kernels/cuda/deepseek_v41/mhc_cuda.cu     |  43 ++++--
+ zig/kernels/cuda/deepseek_v41/mhc_tail.cuh    |  83 ++++++++++-
+ zig/src/core/contract/dsv41_pending_2.zig     |   1 +
+ zig/src/families/deepseek_v41/block.zig       |  18 ++-
+ zig/src/families/deepseek_v41/block_fused.zig |   3 +
+ .../families/deepseek_v41/block_mhc_defer.zig | 138 ++++++++++++++++++
+ zig/src/families/deepseek_v41/branches.zig    |  21 ++-
+ .../families/deepseek_v41/branches_test.zig   |  45 ++++++
+ .../deepseek_v41/catalog_geometry.zig         |   1 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ zig/src/families/deepseek_v41/kernels.zig     |   1 +
+ zig/src/families/deepseek_v41/kernels_ops.zig |   4 +-
+ .../families/deepseek_v41/kernels_replay.zig  |   1 +
+ .../deepseek_v41/kernels_replay_ops.zig       |  33 +++++
+ .../families/deepseek_v41/kernels_shapes.zig  |   5 +
+ zig/src/platform/environment_dsv41_rules.zig  |   3 +
+ 18 files changed, 386 insertions(+), 22 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/block_mhc_defer.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 8985353825..971b1a8442 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -507,6 +507,9 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_MHC_DEFER_AT` | tool, test | other |
+ | `TF_DSV41_MHC_DEFER_AT_ROWS` | tool, test | other |
+ | `TF_DSV41_MHC_PFDEC` | tool, test | other |
++| `TF_DSV41_MHC_PROJ_DEFER` | tool, test | other |
++| `TF_DSV41_MHC_PROJ_MIN_ROWS` | tool, test | other |
++| `TF_DSV41_MHC_PROJ_SPIN` | tool, test | other |
+ | `TF_DSV41_MHC_SITE_ROWS` | tool, test | other |
+ | `TF_DSV41_MHC_TAIL` | tool, test | other |
+ | `TF_DSV41_MOE_BF16` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index f77ee653d4..0390c05ef5 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -694,6 +694,9 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PROMPT_TAIL` | verify or prefill |
+ | `TF_DSV41_MHC_DEFER_AT` | 0 or off or exchange (case-insensitive) |
+ | `TF_DSV41_MHC_DEFER_AT_ROWS` | a whole count 0..64 (default 0) |
++| `TF_DSV41_MHC_PROJ_DEFER` | 0, 1..5 (all), or 11..15 (backbone-only) |
++| `TF_DSV41_MHC_PROJ_MIN_ROWS` | a whole count 0..64 (default 0) |
++| `TF_DSV41_MHC_PROJ_SPIN` | a whole count 0..100000 (default 2048) |
+ | `TF_DSV41_ATTN_SPLIT` | a whole count 0..18446744073709551615 (default 0) |
+ | `TF_DSV41_ATTN_SPLIT_ROWS` | a whole row count from 0 to 128 (default 2) |
+ | `TF_DSV41_ATTN_SPLIT_SWA_ROWS` | a whole row count from 0 to 128 (default 2) |
+diff --git a/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu b/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu
+index 8af752382f..4673af8e3a 100644
+--- a/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu
+@@ -108,9 +108,11 @@ __device__ __forceinline__ void post1(const Args& a, int r, int i, const float (
+     }
+ }
+ 
+-template <bool FN32> struct Smem {
+-    static constexpr int MAIN = 2 * MAXR * PB * 2 + (FN32 ? NMIX * PF * 4 : NMIX * PB * 2);
+-    static constexpr int BYTES = MAIN > 2 * STAGE4 * 16 ? MAIN : 2 * STAGE4 * 16;
++template <bool FN32, bool MIX = true, bool TAIL = false> struct Smem {
++    static constexpr int MAIN = (!MIX && TAIL)
++        ? (MAXR * PB * 2)
++        : (2 * MAXR * PB * 2 + (FN32 ? NMIX * PF * 4 : NMIX * PB * 2));
++    static constexpr int BYTES = (!MIX && TAIL) ? MAIN : (MAIN > 2 * STAGE4 * 16 ? MAIN : 2 * STAGE4 * 16);
+ };
+ 
+ // phase B: NS chains a thread at once (chain c = t + s NT -> row c / K, kind c % K; kind 25 = the collapsed row)
+@@ -288,12 +290,12 @@ __global__ void __launch_bounds__(NT) coef_kernel(const Args a) {
+ template <bool POST, int COLL, bool MIX, bool ALL4, bool FN32, bool TAIL = false>
+ __global__ void __launch_bounds__(NT, 4) boundary_kernel(const Args a) {
+     extern __shared__ float4 dyn[];                          // R x ROWB: the finish's row sums
+-    __shared__ __align__(16) unsigned char sm[Smem<FN32>::BYTES];
++    __shared__ __align__(16) unsigned char sm[Smem<FN32, MIX, TAIL>::BYTES];
+     __shared__ int last;
+     const int b = blockIdx.x, j = ALL4 ? 0 : blockIdx.y, t = threadIdx.x, R = a.R;
+     const bool lead = j == 0;
+     uint16_t* xs = reinterpret_cast<uint16_t*>(sm);          // stream j's new values: the chains' input
+-    uint16_t* cs = xs + MAXR * PB;                           // the collapsed row (lead)
++    uint16_t* cs = (!MIX && TAIL) ? xs : (xs + MAXR * PB);   // the collapsed row (lead)
+     void* fns = cs + MAXR * PB;                              // this CTA's fn columns
+     constexpr int FV = FN32 ? 6 : 3;                         // 16-byte fn vectors a thread
+     uint4 fr[FV];
+@@ -385,14 +387,29 @@ __global__ void __launch_bounds__(NT, 4) boundary_kernel(const Args a) {
+     }
+     __syncthreads();
+     // ---- phase B: the FMA chains ----
+-    const int K = (MIX ? 25 : 0) + (lead ? 1 : 0);
+-    const int nch = R * K;
+-    switch ((nch + NT - 1) / NT) {
+-    case 1: chains<1, FN32, MIX>(a, xs, cs, fns, K, nch, b, j, t); break;
+-    case 2: chains<2, FN32, MIX>(a, xs, cs, fns, K, nch, b, j, t); break;
+-    case 3: chains<3, FN32, MIX>(a, xs, cs, fns, K, nch, b, j, t); break;
+-    case 4: chains<4, FN32, MIX>(a, xs, cs, fns, K, nch, b, j, t); break;
+-    default: break;
++    if constexpr (!MIX) {
++        if (lead && t < R) {
++            const uint16_t* src = cs + t * PB;
++            float acc = 0.0f;
++#pragma unroll
++            for (int k8 = 0; k8 < G8; ++k8) {
++                float v[8];
++                widen8(*reinterpret_cast<const uint4*>(src + k8 * 8), v);
++#pragma unroll
++                for (int i = 0; i < 8; ++i) acc = __fmaf_rn(v[i], v[i], acc);
++            }
++            a.part[((t * 4 + j) * NB + b) * PW + 25] = acc;
++        }
++    } else {
++        const int K = 25 + (lead ? 1 : 0);
++        const int nch = R * K;
++        switch ((nch + NT - 1) / NT) {
++        case 1: chains<1, FN32, true>(a, xs, cs, fns, K, nch, b, j, t); break;
++        case 2: chains<2, FN32, true>(a, xs, cs, fns, K, nch, b, j, t); break;
++        case 3: chains<3, FN32, true>(a, xs, cs, fns, K, nch, b, j, t); break;
++        case 4: chains<4, FN32, true>(a, xs, cs, fns, K, nch, b, j, t); break;
++        default: break;
++        }
+     }
+     // ---- the ticket: the last CTA runs the finish ----
+     __threadfence();
+diff --git a/zig/kernels/cuda/deepseek_v41/mhc_tail.cuh b/zig/kernels/cuda/deepseek_v41/mhc_tail.cuh
+index dd0a2ae049..609969cee4 100644
+--- a/zig/kernels/cuda/deepseek_v41/mhc_tail.cuh
++++ b/zig/kernels/cuda/deepseek_v41/mhc_tail.cuh
+@@ -21,13 +21,12 @@ __device__ void coef_item(const Args& a, int r, float4* st, float* mx, int t) {
+     cp_commit();
+     cp_wait<0>();
+     __syncthreads();
+-    if (t < 26) {
++    if (t < 25) {
+         const float* sf = reinterpret_cast<const float*>(st);
+-        const int n = t == 25 ? NB : NE;
+         float acc = 0.0f;
+ #pragma unroll 8
+-        for (int e = 0; e < n; ++e) acc = __fadd_rn(acc, sf[e * (NQ * 4) + t]);
+-        mx[t] = t == 25 ? rn_of(acc, a.eps) : acc;
++        for (int e = 0; e < NE; ++e) acc = __fadd_rn(acc, sf[e * (NQ * 4) + t]);
++        mx[t] = acc;
+     }
+     __syncthreads();
+     if (t < 32) coefs_of(a, mx, r, t < 16, t & 15);
+@@ -89,3 +88,79 @@ __device__ void tail(const Args& a, float* rowv, float4* st, int t) {
+         atomicExch(a.cnt + 2, 0);
+     }
+ }
++
++// Fused deferred mHC projection (kinds 0..24 from BF16 xout + fn16) + bounded-tail parallel coef_item.
++__global__ void __launch_bounds__(NT, 4) proj_coef_kernel(const Args a) {
++    static constexpr int PROJ_BYTES = MAXR * PB * 2 + NMIX * PB * 2;
++    static constexpr int COEF_BYTES = NE * NQ * 16;
++    static constexpr int SM_BYTES = PROJ_BYTES > COEF_BYTES ? PROJ_BYTES : COEF_BYTES;
++    __shared__ __align__(16) unsigned char sm[SM_BYTES];
++    __shared__ float mx[32];
++    __shared__ int live, item;
++
++    const int b = blockIdx.x, j = blockIdx.y, t = threadIdx.x, R = a.R;
++    uint16_t* xs = reinterpret_cast<uint16_t*>(sm);
++    uint16_t* fns = xs + MAXR * PB;
++
++    // Prefetch 3 x 16B vectors of fn16 per thread (exact coalesced layout of boundary_kernel<FN32=false>).
++    uint4 fr[3];
++#pragma unroll
++    for (int i = 0; i < 3; ++i) {
++        const int v = t + i * NT, m = v / 16, q = v % 16;
++        fr[i] = ld_stream(static_cast<const char*>(a.fn) +
++                          (static_cast<long long>(m) * 4 * D + j * D + b * CB) * 2 + q * 16);
++    }
++    for (int w = t; w < R * G8; w += NT) {
++        const int r = w / G8, q = w % G8, col = b * CB + q * 8;
++        const uint16_t* xr = a.x + static_cast<long long>(r) * a.xs + j * D + col;
++        *reinterpret_cast<uint4*>(xs + r * PB + q * 8) = ld_plain(xr);
++    }
++#pragma unroll
++    for (int i = 0; i < 3; ++i) {
++        const int v = t + i * NT, m = v / 16, q = v % 16;
++        reinterpret_cast<uint4*>(fns)[m * (PB / 8) + q] = fr[i];
++    }
++    __syncthreads();
++
++    // Phase B: exact 25 FMA chains/row (kinds 0..23 = fn16 dot, kind 24 = stream square sum).
++    const int nch = R * 25;
++    switch ((nch + NT - 1) / NT) {
++    case 1: chains<1, false, true>(a, xs, xs, fns, 25, nch, b, j, t); break;
++    case 2: chains<2, false, true>(a, xs, xs, fns, 25, nch, b, j, t); break;
++    case 3: chains<3, false, true>(a, xs, xs, fns, 25, nch, b, j, t); break;
++    case 4: chains<4, false, true>(a, xs, xs, fns, 25, nch, b, j, t); break;
++    default: break;
++    }
++
++    __threadfence();
++    __syncthreads();
++
++    // Only the last R arriving CTAs spin (bounded by a.spin); ticket == total always drains all R items.
++    const int total = static_cast<int>(gridDim.x * gridDim.y);
++    if (t == 0) {
++        int n = atomicAdd(a.cnt, 1) + 1;
++        if (n < total && n > total - R && a.spin > 0) {
++            const long long t0 = clock64();
++            while ((n = ld_acquire(a.cnt)) < total && clock64() - t0 < a.spin) __nanosleep(32);
++        }
++        live = n >= total;
++    }
++    __syncthreads();
++    if (live) {
++        __threadfence();
++        float4* st = reinterpret_cast<float4*>(sm);
++        for (;;) {
++            if (t == 0) item = atomicAdd(a.cnt + 1, 1);
++            __syncthreads();
++            const int it = item;
++            if (it >= R) break;
++            coef_item(a, it, st, mx, t);
++            __syncthreads();
++        }
++    }
++    if (t == 0 && atomicAdd(a.cnt + 2, 1) == total - 1) {
++        atomicExch(a.cnt, 0);
++        atomicExch(a.cnt + 1, 0);
++        atomicExch(a.cnt + 2, 0);
++    }
++}
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index 7d1ac11885..4cdbe90870 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -146,6 +146,7 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_mhc _ZN9dsv41_mhc15boundary_kernelILb0ELi2ELb1ELb0ELb1ELb1EEEvNS_4ArgsE", .image = "dsv41_mhc", .symbol = "_ZN9dsv41_mhc15boundary_kernelILb0ELi2ELb1ELb0ELb1ELb1EEEvNS_4ArgsE", .threads = 128, .dynamic = 2048, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 91, .static = 21552, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc _ZN9dsv41_mhc15boundary_kernelILb1ELi2ELb0ELb1ELb0ELb1EEEvNS_4ArgsE", .image = "dsv41_mhc", .symbol = "_ZN9dsv41_mhc15boundary_kernelILb1ELi2ELb0ELb1ELb0ELb1EEEvNS_4ArgsE", .threads = 128, .dynamic = 2048, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 96, .static = 20656, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc _ZN9dsv41_mhc11coef_kernelENS_4ArgsE", .image = "dsv41_mhc", .symbol = "_ZN9dsv41_mhc11coef_kernelENS_4ArgsE", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 22, .static = 18048, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_mhc _ZN9dsv41_mhc16proj_coef_kernelENS_4ArgsE", .image = "dsv41_mhc", .symbol = "_ZN9dsv41_mhc16proj_coef_kernelENS_4ArgsE", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf11site_kernelILb1ELi2ELb0ELb0EEEvNS_4ArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf11site_kernelILb1ELi2ELb0ELb0EEEvNS_4ArgsE", .threads = 128, .dynamic = 47872, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 141, .static = 0, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf11site_kernelILb1ELi2ELb0ELb1EEEvNS_4ArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf11site_kernelILb1ELi2ELb0ELb1EEEvNS_4ArgsE", .threads = 128, .dynamic = 47872, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 144, .static = 0, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc_pf _ZN12dsv41_mhc_pf11site_kernelILb1ELi2ELb1ELb0EEEvNS_4ArgsE", .image = "dsv41_mhc_pf", .symbol = "_ZN12dsv41_mhc_pf11site_kernelILb1ELi2ELb1ELb0EEEvNS_4ArgsE", .threads = 128, .dynamic = 72448, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 141, .static = 0, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index bd5b996204..a8e43c53dc 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -64,6 +64,10 @@ pub const Options = struct {
+     mhc_defer_hold: bool = false,
+     /// TF_DSV41_COEF_LATE (with MHC_DEFER): a deferred coef launch moves to just before its sublayer's exchange
+     coef_late: bool = false,
++    /// TF_DSV41_MHC_PROJ_DEFER: ALL4 boundary + fused deferred proj_coef (0=off, 1..5=all, 11..15=backbone-only)
++    mhc_proj_defer: u8 = 0,
++    mhc_proj_min_rows: i64 = 0,
++    mhc_proj_spin: i64 = 2048,
+     mhc_defer_hold_rows: i64 = 0,
+     /// TF_DSV41_MHC_PFDEC (0 = off): mixing sites of windows of at least this many rows on mhc_pf (block_wide.zig)
+     mhc_pf_rows: i64 = 0,
+@@ -197,8 +201,12 @@ pub const Emitter = struct {
+     df_side: bool = false,
+     df_join: bool = false,
+     df_pending: bool = false,
+-    /// TF_DSV41_COEF_LATE: the index of a deferred coefficient launch not joined yet (moved to the next exchange)
++    /// TF_DSV41_COEF_LATE / proj_coef: deferred coefficient launch not joined yet and its placement state
+     df_at: ?usize = null,
++    df_is_proj: bool = false,
++    df_which_attn: bool = false,
++    df_wob_at: ?usize = null,
++    df_mark_wob: bool = false,
+     /// a multi-segment prefill: the current segment's first row in the run's per-row roles; 0 elsewhere
+     row0: i64 = 0,
+     /// TF_DSV41_PF_TBO (block_prefill.emitTbo): the call indexes where each layer's attention part and MoE part start
+@@ -258,7 +266,13 @@ pub const Emitter = struct {
+         x.defer_join = e.df_join;
+         e.df_side = false;
+         e.df_join = false;
+-        if (e.o.coef_late and e.marks == null) try e.lateCoef(&x);
++        const mhc_defer = @import("block_mhc_defer.zig");
++        try mhc_defer.rewrite(e, &x);
++        if (e.marks == null) {
++            if ((x.defer_side and std.mem.eql(u8, x.name, "tf_dsv41_mhc_cuda_v1.proj_coef")) or e.df_is_proj) {
++                try mhc_defer.place(e, &x);
++            } else if (e.o.coef_late) try e.lateCoef(&x);
++        }
+         try e.out.append(e.a, x);
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/block_fused.zig b/zig/src/families/deepseek_v41/block_fused.zig
+index f80302af06..b049484b58 100644
+--- a/zig/src/families/deepseek_v41/block_fused.zig
++++ b/zig/src/families/deepseek_v41/block_fused.zig
+@@ -45,7 +45,10 @@ pub fn fusedRot(e: *Emitter, tag: []const u8, ps: []const Proj, norm: ?Norm, rot
+     } else try e.ext("tf_dsv41_x3seg_v3.rot_in", &.{ .{ .list = xs }, .{ .list = suh }, xh, try e.ints(offs), .{ .b = false } });
+     const z: Arg = if (lay.z_total > 0) try e.buf("L.{s}.z", .{tag}, .f32, &.{@intCast(lay.z_total)}) else .none;
+     const counters = try e.buf("L.{s}.cnt", .{tag}, .i32, &.{@intCast(lay.c_total)});
++    const mark_wob = std.mem.eql(u8, tag, "wo_b");
+     for (lay.launches[0..lay.n_launches]) |l| {
++        e.df_mark_wob = mark_wob;
++        defer e.df_mark_wob = false;
+         const T = try e.a.alloc(Arg, l.count);
+         const svh = try e.a.alloc(Arg, l.count);
+         const ys = try e.a.alloc(Arg, l.count);
+diff --git a/zig/src/families/deepseek_v41/block_mhc_defer.zig b/zig/src/families/deepseek_v41/block_mhc_defer.zig
+new file mode 100644
+index 0000000000..0126870847
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/block_mhc_defer.zig
+@@ -0,0 +1,138 @@
++//! Opt-in ALL4 mHC boundary + single fused deferred proj_coef with asymmetric placement (TF_DSV41_MHC_PROJ_DEFER).
++
++const std = @import("std");
++const block = @import("block.zig");
++const calls = @import("block_calls.zig");
++const wide = @import("block_wide.zig");
++
++const Emitter = block.Emitter;
++const Arg = calls.Arg;
++
++fn bufName(arg: Arg) ?[]const u8 {
++    return switch (arg) {
++        .t => |t| switch (t.role) {
++            .buf => |name| name,
++            else => null,
++        },
++        else => null,
++    };
++}
++
++fn parseFnRole(name: []const u8) ?struct { layer: u32, which: []const u8 } {
++    if (!std.mem.startsWith(u8, name, "s.L") or !std.mem.endsWith(u8, name, ".fn16")) return null;
++    const body = name[3 .. name.len - 5];
++    const dot = std.mem.indexOfScalar(u8, body, '.') orelse return null;
++    const layer = std.fmt.parseInt(u32, body[0..dot], 10) catch return null;
++    return .{ .layer = layer, .which = body[dot + 1 ..] };
++}
++
++/// Rewrites an emitted deferred boundary (run mode=0 + coef) into ALL4 run (mode=3) + fused proj_coef.
++pub fn rewrite(e: *Emitter, x: *calls.Call) !void {
++    const proj_mode = e.o.mhc_proj_defer % 10;
++    if (proj_mode == 0 or !x.defer_side or !e.o.r1 or !e.o.mhc_defer or e.o.mhc_defer_hold) return;
++    if (!std.mem.eql(u8, x.name, "tf_dsv41_mhc_cuda_v1.coef") or e.out.items.len == 0) return;
++    const prev = &e.out.items[e.out.items.len - 1];
++    if (!std.mem.eql(u8, prev.name, "tf_dsv41_mhc_cuda_v1.run") or prev.args.len != 26) return;
++    if (prev.args[19].arg != .i or prev.args[19].arg.i != 0) return;
++    if (prev.args[25].arg != .i or prev.args[25].arg.i != 1) return;
++    if (prev.args[18].arg != .i) return;
++    const n = prev.args[18].arg.i;
++    if (n < 1 or n > wide.cuda_rows or n < e.o.mhc_proj_min_rows) return;
++    const x_name = bufName(prev.args[0].arg) orelse return;
++    const xout_name = bufName(prev.args[1].arg) orelse return;
++    if (std.mem.eql(u8, x_name, xout_name)) return;
++    const fn_name = bufName(prev.args[6].arg) orelse return;
++    const site = parseFnRole(fn_name) orelse return;
++    if (e.o.mhc_proj_defer >= 10 and site.layer >= e.cfg.layers) return;
++
++    const b0 = try e.empty(.bf16);
++    const f0 = try e.empty(.f32);
++    const proj_args = try e.a.alloc(calls.Named, 15);
++    const src = [_]Arg{
++        prev.args[1].arg,
++        prev.args[6].arg,
++        prev.args[7].arg,
++        prev.args[8].arg,
++        prev.args[9].arg,
++        prev.args[14].arg,
++        prev.args[15].arg,
++        prev.args[16].arg,
++        try e.buf("w.mhc.proj_cnt", .{}, .i32, &.{4}),
++        prev.args[18].arg,
++        prev.args[20].arg,
++        prev.args[21].arg,
++        prev.args[22].arg,
++        prev.args[23].arg,
++        .{ .i = e.o.mhc_proj_spin },
++    };
++    for (src, proj_args) |a, *dst| dst.* = .{ .arg = a };
++
++    const updated = try e.a.dupe(calls.Named, prev.args);
++    updated[6].arg = b0;
++    updated[7].arg = f0;
++    updated[8].arg = f0;
++    updated[14].arg = f0;
++    updated[15].arg = f0;
++    updated[16].arg = f0;
++    updated[19].arg = .{ .i = 3 };
++    updated[25].arg = .{ .i = 0 };
++    prev.args = updated;
++
++    x.name = "tf_dsv41_mhc_cuda_v1.proj_coef";
++    x.args = proj_args;
++    e.df_which_attn = std.mem.eql(u8, site.which, "hc_attn");
++}
++
++/// Asymmetric placement for deferred proj_coef: 1=imm/imm, 2=attn/exch, 3=wob/exch, 4=exch/exch, 5=attn/down.
++pub fn place(e: *Emitter, x: *const calls.Call) !void {
++    if (x.defer_side and std.mem.eql(u8, x.name, "tf_dsv41_mhc_cuda_v1.proj_coef")) {
++        e.df_at = e.out.items.len;
++        e.df_is_proj = true;
++        e.df_wob_at = null;
++        return;
++    }
++    const at = e.df_at orelse {
++        e.df_is_proj = false;
++        return;
++    };
++    const mode = e.o.mhc_proj_defer % 10;
++    if (e.df_mark_wob and e.df_wob_at == null) e.df_wob_at = e.out.items.len;
++    if (x.defer_join) {
++        if (mode == 4 and e.df_which_attn) {
++            if (e.df_wob_at) |wob_idx| {
++                if (wob_idx > at) {
++                    const c = e.out.orderedRemove(at);
++                    std.debug.assert(c.defer_side and !c.side and !c.fork and !c.join and !c.defer_join and c.begin == .none);
++                    try e.out.insert(e.a, wob_idx - 1, c);
++                }
++            }
++        }
++        e.df_at = null;
++        e.df_is_proj = false;
++        e.df_wob_at = null;
++        return;
++    }
++    if (mode <= 1) {
++        e.df_at = null;
++        e.df_is_proj = false;
++        return;
++    }
++    if (x.side) return;
++    const match: bool = if (e.df_which_attn) switch (mode) {
++        2, 5 => std.mem.eql(u8, x.name, "tf_dsv41_attn_cuda_v1.attn"),
++        3 => e.df_mark_wob,
++        4 => x.glue and std.mem.startsWith(u8, x.name, "glue.exchange"),
++        else => false,
++    } else switch (mode) {
++        2, 3, 4 => x.glue and std.mem.startsWith(u8, x.name, "glue.exchange"),
++        5 => std.mem.eql(u8, x.name, "tf_dsv41_x3ld_epi_v1.down"),
++        else => false,
++    };
++    if (!match) return;
++    e.df_at = null;
++    e.df_is_proj = false;
++    e.df_wob_at = null;
++    const c = e.out.orderedRemove(at);
++    std.debug.assert(c.defer_side and !c.side and !c.fork and !c.join and !c.defer_join and c.begin == .none);
++    try e.out.append(e.a, c);
++}
+diff --git a/zig/src/families/deepseek_v41/branches.zig b/zig/src/families/deepseek_v41/branches.zig
+index c6a9b0508c..656da5419d 100644
+--- a/zig/src/families/deepseek_v41/branches.zig
++++ b/zig/src/families/deepseek_v41/branches.zig
+@@ -71,6 +71,21 @@ pub fn coefLate() !bool {
+     return @import("sys").environment.read(bool, "TF_DSV41_COEF_LATE", false);
+ }
+ 
++/// TF_DSV41_MHC_PROJ_DEFER: 0=off, 1..5=all, 11..15=backbone-only (%10: 1=imm, 2=attn, 3=wob, 4=exch, 5=down).
++pub fn mhcProjDefer() !u8 {
++    return @import("sys").environment.read(u8, "TF_DSV41_MHC_PROJ_DEFER", 0);
++}
++
++/// TF_DSV41_MHC_PROJ_MIN_ROWS: minimum window rows to activate deferred proj_coef (default 0).
++pub fn mhcProjMinRows() !i64 {
++    return @import("sys").environment.read(i64, "TF_DSV41_MHC_PROJ_MIN_ROWS", 0);
++}
++
++/// TF_DSV41_MHC_PROJ_SPIN: bounded spin cycles for deferred proj_coef_kernel tail (default 2048).
++pub fn mhcProjSpin() !i64 {
++    return @import("sys").environment.read(i64, "TF_DSV41_MHC_PROJ_SPIN", 2048);
++}
++
+ /// TF_DSV41_MHC_DEFER_AT_ROWS: hold only in programs of at most this many rows (1-64); unset / 0: every program.
+ pub fn deferAtRows(v: ?[]const u8) !i64 {
+     return @import("sys").environment.value(i64, "TF_DSV41_MHC_DEFER_AT_ROWS", v, 0);
+@@ -108,6 +123,9 @@ pub fn install(gpa: std.mem.Allocator, f: *fwd.Forward, rank: u32) !?*Branches {
+         f.opts.mhc_defer = true;
+         f.opts.mhc_defer_hold = try deferAt(get("TF_DSV41_MHC_DEFER_AT"));
+         f.opts.coef_late = (try coefLate());
++        f.opts.mhc_proj_defer = try mhcProjDefer();
++        f.opts.mhc_proj_min_rows = try mhcProjMinRows();
++        f.opts.mhc_proj_spin = try mhcProjSpin();
+         f.opts.mhc_defer_hold_rows = try deferAtRows(get("TF_DSV41_MHC_DEFER_AT_ROWS"));
+         r.dfr = &b.deferred.?;
+     }
+@@ -115,7 +133,8 @@ pub fn install(gpa: std.mem.Allocator, f: *fwd.Forward, rank: u32) !?*Branches {
+         if (s.on and s.prio == .main) if (!quiet) log.warn("branches: TF_DSV41_BRANCHES_PRIO=main raises the main stream, the model's own here: run as equal", .{});
+         if (s.on) log.info("branches: the indexer / compressor on a side stream (priority {s}), windows <= {d} rows", .{ if (s.prio == .side) "highest" else "default", s.rows });
+         if (dfr) log.info("mhc defer: R1's coefficient launches on their own stream, issued {s}, joined by the next mHC call", .{if (!f.opts.mhc_defer_hold) "after their site" else if (f.opts.mhc_defer_hold_rows > 0) "at the next exchange in windows of at most TF_DSV41_MHC_DEFER_AT_ROWS rows" else "at the next exchange (TF_DSV41_MHC_DEFER_AT)"});
+-        if (dfr and (try coefLate())) log.info("coef late: each deferred coefficient launch issued just before its sublayer's exchange", .{});
++        if (dfr and f.opts.mhc_proj_defer > 0) log.info("mhc proj defer: ALL4 boundary + fused deferred proj_coef mode={d} min_rows={d} spin={d}", .{ f.opts.mhc_proj_defer, f.opts.mhc_proj_min_rows, f.opts.mhc_proj_spin });
++        if (dfr and f.opts.mhc_proj_defer == 0 and (try coefLate())) log.info("coef late: each deferred coefficient launch issued just before its sublayer's exchange", .{});
+     }
+     return b;
+ }
+diff --git a/zig/src/families/deepseek_v41/branches_test.zig b/zig/src/families/deepseek_v41/branches_test.zig
+index 5cf92fe886..bb1cef9935 100644
+--- a/zig/src/families/deepseek_v41/branches_test.zig
++++ b/zig/src/families/deepseek_v41/branches_test.zig
+@@ -110,3 +110,48 @@ test "TF_DSV41_MHC_DEFER on CED encoder replay: ced_stash joins deferred coefs b
+         try testing.expect(saw_stash);
+     }
+ }
++
++test "TF_DSV41_MHC_PROJ_DEFER modes 1..5 and 11..15: zero shared deferred roles and min-rows gating" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w: block.Widths = .{};
++    try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    const cfg: Config = .{};
++    var backbone: [40]u32 = undefined;
++    for (&backbone, 0..) |*l, i| l.* = @intCast(i);
++    for ([_]u8{ 1, 2, 3, 4, 5, 11, 12, 13, 14, 15 }) |mode| {
++        const ob: block.Options = .{ .limit = 8192, .r1 = true, .expert_topp = 0.85, .branches = true, .mhc_defer = true, .coef_late = true, .mhc_proj_defer = mode, .branch_rows = 24, .rot_fold = 3 };
++        for ([_]i64{ 1, 8, 12, 16 }) |n| {
++            const on = try block.emit(a, &cfg, &w, ob, &backbone, n, 4000, true);
++            var proj_n: usize = 0;
++            for (on) |y| {
++                if (y.defer_side) {
++                    try testing.expect(!y.side and !y.fork and !y.join and !y.defer_join);
++                    if (std.mem.eql(u8, y.name, "tf_dsv41_mhc_cuda_v1.proj_coef")) {
++                        proj_n += 1;
++                        try testing.expectEqual(@as(usize, 15), y.args.len);
++                    }
++                }
++            }
++            try testing.expectEqual(@as(usize, 77), proj_n);
++            try testing.expectEqual(@as(usize, 0), (try br.sharedDeferred(a, on)).len);
++        }
++        const ds = try @import("dspark_emit.zig").emitPassSlots(a, &cfg, &w, ob, 4, 2, 4);
++        var ds_proj_n: usize = 0;
++        for (ds) |y| if (y.defer_side and std.mem.eql(u8, y.name, "tf_dsv41_mhc_cuda_v1.proj_coef")) {
++            ds_proj_n += 1;
++        };
++        if (mode >= 10) try testing.expectEqual(@as(usize, 0), ds_proj_n) else try testing.expect(ds_proj_n > 0);
++        try testing.expectEqual(@as(usize, 0), (try br.sharedDeferred(a, ds)).len);
++    }
++    const ob_min: block.Options = .{ .limit = 8192, .r1 = true, .expert_topp = 0.85, .branches = true, .mhc_defer = true, .coef_late = true, .mhc_proj_defer = 14, .mhc_proj_min_rows = 4, .branch_rows = 24 };
++    const small = try block.emit(a, &cfg, &w, ob_min, &backbone, 2, 4000, true);
++    var proj_small: usize = 0;
++    for (small) |y| if (y.defer_side and std.mem.eql(u8, y.name, "tf_dsv41_mhc_cuda_v1.proj_coef")) {
++        proj_small += 1;
++    };
++    try testing.expectEqual(@as(usize, 0), proj_small);
++    try testing.expectEqual(@as(usize, 0), (try br.sharedDeferred(a, small)).len);
++}
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index a102105a6b..ce45ee3544 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -20,6 +20,7 @@ pub fn operators(f: dk.ops.Functions) void {
+     note(f.topk_b_stream, o.topk.NT, 0, o.topk.MAXCL);
+     for (f.mhc) |row| for (row) |fun| note(fun, o.mhc.NT, o.mhc.MAXR * o.mhc.ROWB, 1);
+     note(f.mhc_coef, o.mhc.NT, 0, 1);
++    if (f.mhc_proj_coef) |fun| note(fun, o.mhc.NT, 0, 1);
+     for (f.mhc_pf, 0..) |fun, i| note(fun, o.mhc_pf.NT, o.mhc_pf.smem(o.mhc_pf.instances[i].fn32), 1);
+     for (f.gemv) |row| for (row, 0..) |fun, i| note(fun, o.rg.wide[i][0] * 32, 0, 1);
+     for (f.narrow) |row| for (row, 0..) |fun, i| note(fun, o.rg.narrow[i] * 32, 0, 1);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index a166728960..d754e57722 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 108, 58, 34, 54 }, counts);
++    try t.expectEqual([4]usize{ 108, 60, 34, 55 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 4acde33f82..e533965597 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -130,6 +130,7 @@ pub const Kernels = struct {
+         k.sms = @intCast(try ctx.attribute(.multiprocessor_count));
+         k.gm_v3 = try exl3.gmV3();
+         k.attn_swa_direct = try @import("sys").environment.value(bool, "TF_DSV41_ATTN_SWA_DIRECT", env("TF_DSV41_ATTN_SWA_DIRECT"), false);
++        if (try @import("sys").environment.value(u8, "TF_DSV41_MHC_PROJ_DEFER", env("TF_DSV41_MHC_PROJ_DEFER"), 0) != 0 and k.ops.mhc_proj_coef == null) return error.MhcProjCoefNotLoaded;
+         try k.loadLin2(d, blk: {
+             var lm = try dense.lin2ModeWk(env("TF_DSV41_LIN2"), env("TF_DSV41_LIN2_PF"), env("TF_DSV41_LIN2_WK"));
+             lm.cluster = try dense.lin2Cluster(env("TF_DSV41_LIN2_CLUSTER"));
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 1989944bbf..80de535bad 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -32,6 +32,7 @@ pub const Functions = struct {
+     topk_b_stream: cuda.Function,
+     mhc: [2][mhc.instances.len]cuda.Function, // [tail][instance]
+     mhc_coef: cuda.Function,
++    mhc_proj_coef: ?cuda.Function = null,
+     mhc_pf: [mhc_pf.instances.len]cuda.Function,
+     gemv: [rg.rts.len][rg.wide.len]cuda.Function,
+     rg_tc: @import("kernels_rg_tc.zig").Set, // TF_DSV41_RG_TC: router_tc.cuh's route and ix_wp
+@@ -95,6 +96,7 @@ pub const Functions = struct {
+             f.mhc[ti][i] = try m_mhc.function(mhc.symbol(i, tail));
+         };
+         f.mhc_coef = try m_mhc.function(mhc.coef_symbol);
++        f.mhc_proj_coef = m_mhc.function(mhc.proj_coef_symbol) catch null;
+         f.rg_tc = try @import("kernels_rg_tc.zig").Set.resolve(m_rg);
+         inline for (0..mhc_pf.instances.len) |i| {
+             f.mhc_pf[i] = try m_mhc_pf.function(mhc_pf.symbol(i));
+@@ -341,7 +343,7 @@ pub const Ops = struct {
+         if (b.spin < 0) b.@"defer" = 0; // as the binding: defer only with the tail
+         var args: cuda.Args = .{};
+         args.add(b);
+-        try o.go(o.f.mhc[@intFromBool(b.spin >= 0)][i], .{ mhc.NB, if (mhc.instances[i].all4) 1 else 4, 1 }, mhc.NT, @intCast(@as(u32, @intCast(a.R)) * mhc.ROWB), null, &args);
++        try o.go(o.f.mhc[@intFromBool(b.spin >= 0)][i], .{ mhc.NB, if (mhc.instances[i].all4) 1 else 4, 1 }, mhc.NT, mhc.dynSmem(mode, a.R, b.spin), null, &args);
+     }
+ 
+     /// dsv41_mhc_coef_cuda (R1): the next site's coefficients of a deferred boundary, a CTA a row.
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index bb043d64b3..23ec770585 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -200,6 +200,7 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
+     if (is(ext, "tf_dsv41_topk_b_v1") and is(func, "topk")) return topkCall(k.others(s), args, kwargs, true);
+     if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "run")) return mhcRun(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "coef")) return mhcCoef(k.others(s), args, kwargs);
++    if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "proj_coef")) return replay_ops.mhcProjCoef(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_mhc_pf_v1") and is(func, "run")) return mhcPfRun(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_router_gemv_v2") and is(func, "route")) return route(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_router_gemv_v2") and is(func, "ix_wp")) return replay_ops.ixWp(k.others(s), args, kwargs);
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index 31b3591bba..4c9a390328 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -1,5 +1,6 @@
+ //! Replays the other kernels' extension calls: attention, top-k, mHC, router, prefill dense GEMM and L2 prefetch.
+ 
++const cuda = @import("cuda");
+ const ops = @import("kernels_ops.zig");
+ const attn_rot = @import("kernels_attn_rot.zig");
+ const replay = @import("kernels_replay.zig");
+@@ -210,6 +211,38 @@ pub fn mhcCoef(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+     return true;
+ }
+ 
++// tf_dsv41_mhc_cuda_v1.proj_coef: fused deferred mHC projection (kinds 0..24) + coef_item
++pub fn mhcProjCoef(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
++    const fun = o.f.mhc_proj_coef orelse return error.MhcProjCoefNotLoaded;
++    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xout", "fn", "base", "scale", "part", "opre", "opost", "ocomb", "cnt", "R", "eps", "hc_eps", "post_alpha", "iters", "spin" } };
++    const x = try c.tensor(0);
++    const f = try c.tensor(1);
++    if (x.dtype != .bf16 or f.dtype != .bf16) return error.WrongArgument;
++    const a: ops.mhc.Args = .{
++        .x = tp(x),
++        .xs = x.stride[0],
++        .@"fn" = tp(f),
++        .base = try c.ptr(2),
++        .scale = try c.ptr(3),
++        .part = try c.ptr(4),
++        .opre = try c.ptr(5),
++        .opost = try c.ptr(6),
++        .ocomb = try c.ptr(7),
++        .cnt = try c.ptr(8),
++        .R = @intCast(try c.int(9)),
++        .eps = @floatCast(try c.float(10)),
++        .hc_eps = @floatCast(try c.float(11)),
++        .post_alpha = @floatCast(try c.float(12)),
++        .iters = @intCast(try c.int(13)),
++        .spin = try c.int(14),
++    };
++    if (a.R < 1 or a.R > ops.mhc.MAXR) return error.Shape;
++    var ka: cuda.Args = .{};
++    ka.add(a);
++    try o.go(fun, .{ ops.mhc.NB, 4, 1 }, ops.mhc.NT, 0, null, &ka);
++    return true;
++}
++
+ // tf_dsv41_mhc_pf_v1.run (mhc_pf.cpp / dsv41_mhc_pf_run_cuda)
+ pub fn mhcPfRun(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+     const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "xout", "g", "post", "comb", "pre", "fn", "part", "c", "tap", "R", "mode" } };
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index 80f1b32fb5..bd2e679b86 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -227,6 +227,11 @@ pub const mhc = struct {
+     }
+ 
+     pub const coef_symbol = "_ZN9dsv41_mhc11coef_kernelENS_4ArgsE";
++    pub const proj_coef_symbol = "_ZN9dsv41_mhc16proj_coef_kernelENS_4ArgsE";
++
++    pub fn dynSmem(mode: u32, r: c_int, spin: i64) u32 {
++        return if (mode == 3 and spin >= 0) 0 else @intCast(@as(u32, @intCast(r)) * ROWB);
++    }
+ 
+     /// (POST, COLL, MIX, ALL4, FN32) of dispatch's cases, by mode * 2 + fn32 (mode 3 ignores fn32).
+     pub const instances = [_]struct { post: bool, coll: u32, mix: bool, all4: bool, fn32: bool }{
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index cc02d4a268..e4c0a26188 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -20,6 +20,9 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PF_DENSE_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GM_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ATTN_SWA_DIRECT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_MHC_PROJ_DEFER", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15 }, .forms = "0, 1..5 (all), or 11..15 (backbone-only)" },
++    .{ .name = "TF_DSV41_MHC_PROJ_MIN_ROWS", .scope = .dsv41, .kind = .u32, .max = 64, .forms = "a whole count 0..64 (default 0)" },
++    .{ .name = "TF_DSV41_MHC_PROJ_SPIN", .scope = .dsv41, .kind = .u32, .max = 100000, .forms = "a whole count 0..100000 (default 2048)" },
+     .{ .name = "TF_DSV41_OWN_PREFILL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFTS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GRAPHS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

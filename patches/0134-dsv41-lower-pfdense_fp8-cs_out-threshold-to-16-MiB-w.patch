@@ -1,0 +1,135 @@
+From 4542d40cefa1e96039f995f605eaa70db8beda91 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:43:44 +0700
+Subject: [PATCH 134/138] dsv41: lower pfdense_fp8 cs_out threshold to 16 MiB
+ when L2 <= 24 MiB
+
+Query CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE (defaulting to 0 if unavailable) in Kernels.load, thread l2_bytes through ops.Ops, and compute the streaming-store (st.cs) flag on the host via pfd_fp8.fp8CsOut.
+
+When 0 < l2_bytes <= 24 MiB (e.g. sm_121 GB10), outputs >= 16 MiB use st.cs (covering wo_b, ix_wq_b, and sh.w1/w3 at 8064 rows); larger L2s (96-128 MiB on sm_120) and unknown (0) keep the 128 MiB threshold. Passes int cs_out as the third parameter of DSV41_PFD_FP8_ENT without changing dsv41_pfd::Args.
+---
+ zig/kernels/cuda/exl3_block/pfdense_fp8.cuh   |  8 +++----
+ zig/src/families/deepseek_v41/kernels.zig     |  4 +++-
+ zig/src/families/deepseek_v41/kernels_ops.zig |  1 +
+ .../families/deepseek_v41/kernels_pfd_fp8.zig | 21 +++++++++++++++++++
+ 4 files changed, 29 insertions(+), 5 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh b/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
+index e28b704a26..37695dfc9b 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
+@@ -237,7 +237,7 @@ __device__ __forceinline__ void rot_quant2_body(const void* __restrict__ x, int
+ // out [M, N] = (x8 [M, K] * xsc) through the trellis (a.xh: x8); pfd_kernel's raster, ring and decode pipeline.
+ template <int K2, bool LANES, int BM_ = fp8::BM, int WM_ = fp8::WM, int WN_ = fp8::WN, int NST_ = fp8::NST,
+           bool ACC16 = false>
+-__device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict__ xsc) {
++__device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict__ xsc, int cs_out_flag) {
+     using L = fp8::Lay<K2, BM_, WM_, WN_, NST_>;
+     constexpr int BM = L::BM, MT = L::MT, NT = L::NT, NST = L::NST, K_STEP = fp8::K_STEP;
+     constexpr int CPR = fp8::CPR, THREADS = L::THREADS, TW = L::TW;
+@@ -483,7 +483,7 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+         }
+     }
+     const bool vec4 = (a.o_stride & 3) == 0;
+-    const bool cs_out = (size_t)M * (size_t)a.N * (a.out_type == OUT_F32 ? 4u : 2u) >= (128u << 20);
++    const bool cs_out = cs_out_flag != 0;
+ #pragma unroll
+     for (int mt = 0; mt < MT; ++mt) {
+         if (mt > 0) bar_sync();   // the previous round's readers are done with the plane
+@@ -547,8 +547,8 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+ // the FP8 GEMM of width K2 (strips / stored and lanes): extern "C" twins of kernels_shapes.zig pfd.fp8Symbol
+ #define DSV41_PFD_FP8_ENT(NM_, THR_, MINB_, K2_, LN_, BM_, WM_, WN_, NST_, A16_)                                    \
+     extern "C" __global__ void __launch_bounds__(THR_, MINB_) NM_(const dsv41_pfd::Args a,                          \
+-                                                                  const float* __restrict__ xsc) {                  \
+-        dsv41_pfd::fp8_body<K2_, LN_, BM_, WM_, WN_, NST_, A16_>(a, xsc);                                           \
++                                                                  const float* __restrict__ xsc, int cs_out) {      \
++        dsv41_pfd::fp8_body<K2_, LN_, BM_, WM_, WN_, NST_, A16_>(a, xsc, cs_out);                                   \
+     }
+ #define DSV41_PFD_FP8(K2_)                                                                                          \
+     DSV41_PFD_FP8_ENT(tf_dsv41_pfd_fp8_k##K2_, 256, 2, K2_, false, 128, 4, 2, 2, false)                             \
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 66d0b7a429..4d1dad2f9a 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -99,6 +99,7 @@ pub const Kernels = struct {
+     dense: dense.Functions,
+     ops: ops.Functions,
+     sms: usize,
++    l2_bytes: usize = 0,
+     rel: ?Release = null,
+     /// TF_DSV41_GM_V3, read once here: prefill's x3gm v2 launches (gateup2 / down2) on gm3's default variants
+     gm_v3: bool = false,
+@@ -136,6 +137,7 @@ pub const Kernels = struct {
+         const m = k.mods;
+         k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
+         k.sms = @intCast(try ctx.attribute(.multiprocessor_count));
++        k.l2_bytes = @intCast(@max(ctx.attribute(.l2_cache_size) catch 0, 0));
+         k.gm_v3 = try exl3.gmV3();
+         k.attn_swa_direct = try @import("sys").environment.value(bool, "TF_DSV41_ATTN_SWA_DIRECT", env("TF_DSV41_ATTN_SWA_DIRECT"), false);
+         if (try @import("sys").environment.value(u8, "TF_DSV41_MHC_PROJ_DEFER", env("TF_DSV41_MHC_PROJ_DEFER"), 0) != 0 and k.ops.mhc_proj_coef == null) return error.MhcProjCoefNotLoaded;
+@@ -223,7 +225,7 @@ pub const Kernels = struct {
+ 
+     /// Attention, top-k, mHC, router, pfdense, Engram gate and L2 launches on one stream.
+     pub fn others(k: *const Kernels, s: cuda.Stream) ops.Ops {
+-        return .{ .f = &k.ops, .s = s, .sms = k.sms, .router_sk = k.router_sk };
++        return .{ .f = &k.ops, .s = s, .sms = k.sms, .l2_bytes = k.l2_bytes, .router_sk = k.router_sk };
+     }
+ 
+     pub fn kvStore(k: *const Kernels, s: cuda.Stream) kv_glue.Ops {
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 69b37aab8b..fba57423ed 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -306,6 +306,7 @@ pub const Ops = struct {
+     f: *const Functions,
+     s: cuda.Stream,
+     sms: usize = 48,
++    l2_bytes: usize = 0,
+     router_sk: bool = false,
+ 
+     pub fn go(o: Ops, f: cuda.Function, grid: [3]usize, block: usize, shared: u32, cluster: ?cuda.Dim3, a: *cuda.Args) !void {
+diff --git a/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig b/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig
+index 4ad47c0123..c36019e0ab 100644
+--- a/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig
++++ b/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig
+@@ -60,12 +60,20 @@ pub const Set = struct {
+     }
+ };
+ 
++/// Streaming-store (`st.cs`) gate for `pfdense_fp8`: 16 MiB when L2 <= 24 MiB, else 128 MiB (0 = unknown).
++pub fn fp8CsOut(m: usize, n: usize, out_type: c_int, l2_bytes: usize) bool {
++    const elem: usize = if (out_type == @backingInt(pfd.OutType.f32)) 4 else 2;
++    const thresh: usize = if (l2_bytes > 0 and l2_bytes <= 24 << 20) 16 << 20 else 128 << 20;
++    return m * n * elem >= thresh;
++}
++
+ fn launchGemm(o: Ops, s: Set, a: pfd.Args, xsc: u64, k2: u32, lanes: bool, sms: usize) !void {
+     const M: usize = @intCast(a.M);
+     const N: usize = @intCast(a.N);
+     var g: cuda.Args = .{};
+     g.add(a);
+     g.add(xsc);
++    g.add(@as(c_int, @intFromBool(fp8CsOut(M, N, a.out_type, o.l2_bytes))));
+     const ki: usize = if (k2 == 10) 0 else 1;
+     const li: usize = @intFromBool(lanes);
+     if (pfd.fp8Use256(M, N, sms)) {
+@@ -144,6 +152,19 @@ test "pfd fp8 256 tile and L2-aware group sizing" {
+     try t.expectEqual(@as(u32, 32), pfd.fp8Group(8064, 6144, 256, 188));
+     try t.expectEqual(@as(u32, 63), pfd.fp8Group(8064, 5120, 128, 188));
+     try t.expectEqual(@as(u32, 8), pfd.fp8Group(2048, 6144, 256, 48));
++    const ot_bf16 = @backingInt(pfd.OutType.bf16);
++    const ot_f32 = @backingInt(pfd.OutType.f32);
++    try t.expect(fp8CsOut(8064, 5120, ot_bf16, 24 << 20));
++    try t.expect(fp8CsOut(8064, 4096, ot_bf16, 24 << 20));
++    try t.expect(fp8CsOut(8064, 1152, ot_f32, 24 << 20));
++    try t.expect(!fp8CsOut(8064, 1024, ot_bf16, 24 << 20));
++    try t.expect(fp8CsOut(8192, 1024, ot_bf16, 24 << 20));
++    try t.expect(!fp8CsOut(8064, 5120, ot_bf16, (24 << 20) + 1));
++    try t.expect(!fp8CsOut(8064, 5120, ot_bf16, 96 << 20));
++    try t.expect(!fp8CsOut(8064, 5120, ot_bf16, 128 << 20));
++    try t.expect(!fp8CsOut(8064, 5120, ot_bf16, 0));
++    try t.expect(fp8CsOut(8192, 8192, ot_bf16, 96 << 20));
++    try t.expect(fp8CsOut(8192, 8192, ot_bf16, 0));
+ }
+ 
+ test "TF_DSV41_PF_DENSE_FP8: unset and 0 keep fp16, 1 turns it on, other text is refused" {

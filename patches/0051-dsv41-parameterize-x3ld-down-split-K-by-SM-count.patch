@@ -1,0 +1,264 @@
+From 0f5574152ead130a9bc870da8289b5b06e8a00e8 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:38:24 +0700
+Subject: [PATCH 51/67] dsv41: parameterize x3ld down split-K by SM count
+
+Add x3ldDownSk(sms, rows, k, override) and opt-in TF_DSV41_X3LD_DOWN_SK (1..32, unset: auto) for the non-fused x3ld down projection plus down_combine.
+
+Keep SK=1 whenever sms <= 64 or rows > 4 (matching the 48-SM baseline verbatim). When sms > 64 and rows <= 4, pick SK=3 (or SK=2 if 3 does not divide K) when K is divisible by 16 * 4 * SK with at least 4 k-tiles per warp (on TP=2 I=1152, SK=3 gives 6 k-tiles/warp so x3ldPd keeps double-buffered ring depth PD=2 for 2..4 rows, whereas SK=2 has odd 9 k-tiles/warp and drops to PD=1; on TP=4 I=640/512, SK=2 is selected).
+
+Pass sk_dn into x3ldPd, tf_dsv41_x3ld_v1.grouped (down), and down_combine, and size s.ex.z / s.dx.z to max(rows * slots * max(8 * I, D), P * sk_dn * D) so partial-sum scratch cannot overflow even when expert_rows == rows or an explicit override is larger. Keep tf_dsv41_x3ld_epi_v1.down at SK=1 because x3ld_epi.cu reduces in shared memory and strictly requires SK == 1.
+---
+ docs/environment-names.md                     |  1 +
+ docs/environment.md                           |  1 +
+ zig/src/families/deepseek_v41/block.zig       |  2 +
+ zig/src/families/deepseek_v41/block_moe.zig   | 29 ++++++-
+ .../deepseek_v41/env_validate_test.zig        |  4 +-
+ .../deepseek_v41/serve_knobs_apply.zig        |  1 +
+ .../families/deepseek_v41/sm_plan_test.zig    | 84 +++++++++++++++++++
+ zig/src/platform/environment_dsv41_rules.zig  |  1 +
+ 8 files changed, 118 insertions(+), 5 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index f2abd3ad09..a3e2f85a09 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -603,6 +603,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_TREE_PC` | tool, test | other |
+ | `TF_DSV41_TREE_ROWS` | tool, test | other |
+ | `TF_DSV41_WIN_PROF` | tool, test | logs |
++| `TF_DSV41_X3LD_DOWN_SK` | tool, test | other |
+ | `TF_DSV41_X3LD_EPI` | tool, test | other |
+ | `TF_EDIT_CACHE` | release, tool, test | other |
+ | `TF_ERNIE55_HEAD_HALVES` | release, tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 9290a734b8..8f9c5a85f7 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -677,6 +677,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_TBO` | 0 or 1 |
+ | `TF_DSV41_INDEX_BOUND` | 0 or 1 |
+ | `TF_DSV41_RG_TC` | 0 or 1 |
++| `TF_DSV41_X3LD_DOWN_SK` | a whole K-split count from 1 to 32 (unset: auto; non-fused x3ld down only) |
+ | `TF_DSV41_X3LD_EPI` | 0 or 1 |
+ | `TF_DSV41_PF_DENSE` | off or 0 or no or false or fused (case-insensitive) |
+ | `TF_DSV41_PF_DENSE_FP8` | 0 or 1 |
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 813ce1f12b..9f78669ac9 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -111,6 +111,8 @@ pub const Options = struct {
+     router_group_rot: bool = false,
+     /// TF_DSV41_X3LD_EPI: decode x3ld + epilogues as two fused launches (ticket words "s.ex.epi" / "s.dx.epi")
+     x3ld_epi: bool = false,
++    /// TF_DSV41_X3LD_DOWN_SK: explicit K-split override for non-fused x3ld down (null: auto by SM count and rows)
++    x3ld_down_sk: ?u32 = null,
+     /// KV-only RMS feeding SWA store; separately gated, default off.
+     kv_norm_store: bool = false,
+     /// `r1` off but a twin's bindings that always take its trailing arguments, at their off values (same launches)
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index b7ba3e9196..92fd34af28 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -137,6 +137,24 @@ pub fn x3ldPd(r1: bool, rows: i64, k: i64, sk: i64) i64 {
+     return if (r1 and rows >= 2 and rows <= 16 and @mod(k, 16 * sk * 4 * 2) == 0) 2 else 1;
+ }
+ 
++pub fn downSkEnv() !?u32 {
++    return @import("sys").environment.read(?u32, "TF_DSV41_X3LD_DOWN_SK", null);
++}
++
++/// x3ld down-projection K splits (non-fused path): 1 for sms <= 64 or rows > 4; else 3 or 2 with >= 4 k-tiles/warp.
++pub fn x3ldDownSk(sms: i64, rows: i64, k: i64, override: ?u32) i64 {
++    const k_unit: i64 = 16 * 4;
++    if (override) |ov| {
++        const sk: i64 = @intCast(ov);
++        return if (sk >= 1 and k >= k_unit * sk and @rem(k, k_unit * sk) == 0) sk else 1;
++    }
++    if (sms <= 64 or rows > 4) return 1;
++    for ([_]i64{ 3, 2 }) |cand| {
++        if (k >= k_unit * cand * 4 and @rem(k, k_unit * cand) == 0) return cand;
++    }
++    return 1;
++}
++
+ /// Router GEMV, top-p prune, group, then routed + shared experts: rot_in, x3ld gate/up, epilogue, x3ld down, combine.
+ pub fn moe(e: *E, L: u32) !void {
+     const n = e.n;
+@@ -212,7 +230,10 @@ pub fn moe(e: *E, L: u32) !void {
+     const xg = try e.buf("{s}.xg", .{sc}, .f16, &.{ rows * slots, D });
+     const xu = try e.buf("{s}.xu", .{sc}, .f16, &.{ rows * slots, D });
+     const xd = try e.buf("{s}.xd", .{sc}, .f16, &.{ rows * slots, I });
+-    const z = try e.buf("{s}.z", .{sc}, .f32, &.{rows * slots * @max(4 * 2 * I, D)});
++    // x3ld_epi.cu's down tail reduces in shared memory and strictly requires SK == 1 (exl3_block_exl3.zig).
++    const sk_dn: i64 = if (e.o.x3ld_epi) 1 else x3ldDownSk(e.o.sms, n, I, e.o.x3ld_down_sk);
++    const z_down = std.math.mul(i64, std.math.mul(i64, P, sk_dn) catch return error.InvalidBlock, D) catch return error.InvalidBlock;
++    const z = try e.buf("{s}.z", .{sc}, .f32, &.{@max(rows * slots * @max(4 * 2 * I, D), z_down)});
+     try e.ext(if (group_rot) "tensorfold_exl3_experts_v1.group_rot_in" else "tensorfold_exl3_experts_v1.rot_in", &.{
+         x,            .{ .i = D }, pick,        try e.buf("{s}.suh_g", .{pre}, .f16, &.{ Et, D }), try e.buf("{s}.suh_u", .{pre}, .f16, &.{ Et, D }),
+         xg,           xu,          .{ .i = n }, .{ .i = D },                                       .{ .i = slots },
+@@ -234,7 +255,7 @@ pub fn moe(e: *E, L: u32) !void {
+     const svh_d = try e.buf("{s}.svh_d", .{pre}, .f16, &.{ Et, D });
+     const y = if (!e.o.r1 or !fold or e.o.x3ld_epi) try e.buf("{s}.y", .{sc}, .f32, &.{ rows * slots, D }) else try e.empty(.f32);
+     const pd_gu = x3ldPd(e.o.r1, n, D, 4);
+-    const pd_dn = x3ldPd(e.o.r1, n, I, 1);
++    const pd_dn = x3ldPd(e.o.r1, n, I, sk_dn);
+     // after a prune, kit_weights' fp16 rounding (a pointwise op the forward runs) gives new weights
+     const cw = if (!fold) try e.buf("L.wts16", .{}, .f32, &.{ n, slots }) else wts;
+     const out = try e.buf("L.moe", .{}, if (e.o.r1) .bf16 else .f32, &.{ n, D });
+@@ -282,7 +303,7 @@ pub fn moe(e: *E, L: u32) !void {
+     });
+     try e.ext("tf_dsv41_x3ld_v1.grouped", &.{
+         xd,          xd,          tp_d,            tp_d,        k2_d,            k2_d,            uids,             ucount,
+-        members,     z,           .{ .i = 1 },     .{ .i = I }, .{ .i = D },     .{ .i = P },     .{ .i = 1 },      .{ .i = slots },
++        members,     z,           .{ .i = 1 },     .{ .i = I }, .{ .i = D },     .{ .i = P },     .{ .i = sk_dn },  .{ .i = slots },
+         .{ .i = 2 }, .{ .i = 8 }, .{ .i = pd_dn }, .{ .i = 0 }, .{ .i = dn[0] }, .{ .i = dn[1] }, .{ .b = e.o.r1 },
+     });
+     try e.ext("tensorfold_exl3_experts_v1.down_combine", &.{
+@@ -290,7 +311,7 @@ pub fn moe(e: *E, L: u32) !void {
+         svh_d,           y,
+         cw,              out,
+         .{ .i = n },     .{ .i = P },
+-        .{ .i = D },     .{ .i = 1 },
++        .{ .i = D },     .{ .i = sk_dn },
+         .{ .i = slots }, .{ .i = Et },
+     });
+ }
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 06ccd95817..e5c4fb77a0 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 106, 55, 34, 54 }, counts);
++    try t.expectEqual([4]usize{ 106, 56, 34, 54 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -165,6 +165,8 @@ test "DeepSeek strict env: every numeric refusal is named, not defaulted or clam
+     for ([_][]const u8{ "0", "101", "-1" }) |raw| try check("TF_DSV41_VISION_MAX_IMAGES", raw, false);
+     for ([_][]const u8{ "4", "40000", "110000" }) |raw| try check("TF_DSV41_VISION_MAX_ROWS", raw, true);
+     for ([_][]const u8{ "3", "110001", "-1" }) |raw| try check("TF_DSV41_VISION_MAX_ROWS", raw, false);
++    for ([_][]const u8{ "1", " 2 ", "3", "32" }) |raw| try check("TF_DSV41_X3LD_DOWN_SK", raw, true);
++    for ([_][]const u8{ "0", "33", "-1", "auto" }) |raw| try check("TF_DSV41_X3LD_DOWN_SK", raw, false);
+ }
+ 
+ test "DeepSeek strict env: layer ranges, row buckets, image, index split and rot fold modes refuse ignored tails" {
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index ab7defed16..1721b10059 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -33,6 +33,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.kv_norm_store = try kvNormStore(&env);
+     f.opts.router_group_rot = try routerGroupRot(&env);
+     f.opts.x3ld_epi = try x3ldEpi(&env);
++    f.opts.x3ld_down_sk = try @import("block_moe.zig").downSkEnv();
+     f.opts.pfd = try pfDense(a, io, &env);
+     f.opts.pf_dense_fp8 = try pk.pfDenseFp8(&env);
+     f.opts.gm_fp8 = try pk.gmFp8(&env);
+diff --git a/zig/src/families/deepseek_v41/sm_plan_test.zig b/zig/src/families/deepseek_v41/sm_plan_test.zig
+index 9c9a13320a..d12484e248 100644
+--- a/zig/src/families/deepseek_v41/sm_plan_test.zig
++++ b/zig/src/families/deepseek_v41/sm_plan_test.zig
+@@ -137,3 +137,87 @@ test "dense.planFor: emitted dense3 and upstream linears size split-K scratch fo
+     try t.expect(bp_tp4.sizes.get("L.q.z").? >= 2 * 4 * 8192 * 4);
+     try t.expect(bp_tp4.sizes.get("L.head.z").? >= 4 * 4 * 32384 * 4);
+ }
++
++test "x3ldDownSk: preserves SK=1 for sms <= 64 or rows > 4, splits on high SM, and handles x3ld_epi and scratch" {
++    const moe = @import("block_moe.zig");
++    for ([_]i64{ 0, 48, 64 }) |sms| {
++        for ([_]i64{ 1, 2, 4, 8 }) |r| try t.expectEqual(@as(i64, 1), moe.x3ldDownSk(sms, r, 1152, null));
++    }
++    try t.expectEqual(@as(i64, 3), moe.x3ldDownSk(188, 1, 2304, null));
++    try t.expectEqual(@as(i64, 3), moe.x3ldDownSk(188, 1, 1152, null));
++    try t.expectEqual(@as(i64, 3), moe.x3ldDownSk(188, 4, 1152, null));
++    try t.expectEqual(@as(i64, 1), moe.x3ldDownSk(188, 5, 1152, null));
++    try t.expectEqual(@as(i64, 2), moe.x3ldDownSk(188, 2, 640, null));
++    try t.expectEqual(@as(i64, 2), moe.x3ldDownSk(188, 2, 512, null));
++    try t.expectEqual(@as(i64, 1), moe.x3ldDownSk(188, 1, 384, null));
++    try t.expectEqual(@as(i64, 1), moe.x3ldDownSk(188, 1, 1152, 1));
++    try t.expectEqual(@as(i64, 2), moe.x3ldDownSk(188, 8, 1152, 2));
++    try t.expectEqual(@as(i64, 1), moe.x3ldDownSk(188, 1, 640, 3));
++    try t.expectEqual(@as(i64, 2), moe.x3ldDownSk(48, 8, 1152, 2));
++
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const w = try widths(a);
++    const c: Config = .{};
++    // Tighten expert_rows == rows so s.ex.z must grow past gateup's 8*I to fit sk_dn * D.
++    const cs = try block.emit(a, &c, &w, .{ .world = 2, .sms = 188, .r1 = true, .expert_rows = 2 }, &.{0}, 2, 0, false);
++    var bp: buffers.Plan = .{ .a = a };
++    try bp.add(cs);
++    try t.expect(bp.sizes.get("s.ex.z").? >= 2 * 7 * 3 * 5120 * 4);
++    var seen_dn = false;
++    var seen_comb = false;
++    for (cs) |call| {
++        if (std.mem.eql(u8, call.name, "tf_dsv41_x3ld_v1.grouped") and call.args[10].arg.i == 1) {
++            seen_dn = true;
++            try t.expectEqual(@as(i64, 3), call.args[14].arg.i);
++            try t.expectEqual(@as(i64, 2), call.args[18].arg.i);
++            _ = try dk.exl3.x3ldCheck(.{
++                .x0 = 0,
++                .x1 = 0,
++                .tp0 = 0,
++                .tp1 = 0,
++                .k2_0 = 0,
++                .k2_1 = 0,
++                .uids = 0,
++                .ucount = 0,
++                .members = 0,
++                .z = 0,
++                .mats = 1,
++                .K = @intCast(call.args[11].arg.i),
++                .N = @intCast(call.args[12].arg.i),
++                .P = @intCast(call.args[13].arg.i),
++                .SK = @intCast(call.args[14].arg.i),
++                .slots = @intCast(call.args[15].arg.i),
++                .maxm = 2,
++                .nexp = 14,
++                .lo = @intCast(call.args[20].arg.i),
++                .hi = @intCast(call.args[21].arg.i),
++            }, 8, @intCast(call.args[18].arg.i), 0);
++        } else if (std.mem.eql(u8, call.name, "tensorfold_exl3_experts_v1.down_combine")) {
++            seen_comb = true;
++            try t.expectEqual(@as(i64, 3), call.args[9].arg.i);
++        }
++    }
++    try t.expect(seen_dn and seen_comb);
++
++    // Override SK=2 on TP=2 (I=1152 -> per_warp=9, odd) drops ring depth pd from 2 to 1.
++    const cs_ov = try block.emit(a, &c, &w, .{ .world = 2, .sms = 188, .r1 = true, .x3ld_down_sk = 2 }, &.{0}, 2, 0, false);
++    for (cs_ov) |call| {
++        if (std.mem.eql(u8, call.name, "tf_dsv41_x3ld_v1.grouped") and call.args[10].arg.i == 1) {
++            try t.expectEqual(@as(i64, 2), call.args[14].arg.i);
++            try t.expectEqual(@as(i64, 1), call.args[18].arg.i);
++        }
++    }
++
++    // Fused x3ld_epi down requires SK == 1 even when sms == 188 or override is set.
++    const cs_epi = try block.emit(a, &c, &w, .{ .world = 2, .sms = 188, .r1 = true, .x3ld_epi = true, .x3ld_down_sk = 3 }, &.{0}, 1, 0, false);
++    var seen_epi_dn = false;
++    for (cs_epi) |call| {
++        if (std.mem.eql(u8, call.name, "tf_dsv41_x3ld_epi_v1.down")) {
++            seen_epi_dn = true;
++            try t.expectEqual(@as(i64, 1), call.args[14].arg.i);
++        }
++    }
++    try t.expect(seen_epi_dn);
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 37f7ecd315..6439d0064b 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -77,6 +77,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_GEN_STREAMS", .scope = .dsv41, .kind = .size, .min = 1, .forms = "a whole request count from 1 to the native size maximum" },
+     .{ .name = "TF_DSV41_CONTEXT", .scope = .dsv41, .kind = .u64, .min = 1, .max = std.math.maxInt(i64), .forms = "a whole position count from 1 to 9223372036854775807" },
+     .{ .name = "TF_DSV41_SLOTS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 32, .forms = "a whole slot count from 1 to 32" },
++    .{ .name = "TF_DSV41_X3LD_DOWN_SK", .scope = .dsv41, .kind = .u32, .trim = " \t", .min = 1, .max = 32, .forms = "a whole K-split count from 1 to 32 (unset: auto; non-fused x3ld down only)" },
+     .{ .name = "TF_DSV41_NUCLEUS", .scope = .dsv41, .kind = .u32, .forms = "a whole candidate count from 0 to 4294967295 (0 disables the nucleus)" },
+     .{ .name = "TF_DSV41_POOL_TOKENS", .scope = .dsv41, .kind = .u64, .forms = "a whole unsigned 64-bit token count" },
+     .{ .name = "TF_DSV41_KV_SPLIT_UNION_MIB", .scope = .dsv41, .kind = .u64, .max = std.math.maxInt(i64) >> 20, .forms = "a whole MiB count from 0 to 8796093022207" },

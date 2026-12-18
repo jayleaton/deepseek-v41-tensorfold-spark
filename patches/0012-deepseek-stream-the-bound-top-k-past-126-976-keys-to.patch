@@ -1,0 +1,557 @@
+From 7883dfc10998468027f002361211cb1289c714ab Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 07:42:40 +0700
+Subject: [PATCH 12/21] deepseek: stream the bound top-k past 126,976 keys
+ (topk_b_stream_kernel)
+
+With TF_DSV41_INDEX_BOUND, a decode selection past 8 CTAs x 512 threads x 31
+entries (126,976 keys) fell back from the 8-CTA cluster topk_b_kernel to the
+one-CTA-a-row Triton _dtopk_b. topk_b_stream_kernel runs topk_b_kernel's
+cluster radix select with no dynamic shared memory: each pass rereads its
+images from global, so the same selection, tie order and ascending output
+reach 8 x 512 x 512 = 2,097,152 keys.
+
+- topk_b.cu: one select_b<Stream> body for both kernels (72 registers,
+  0 B spills each on sm_121a).
+- topk.kernel picks the launch: the bound twin streams past MAXEPT up to
+  MAXEPT_STREAM; Ops.topK takes the kind.
+- block_index.topkOf: dense bound layers keep tf_dsv41_topk_b_v1.topk up to
+  512 entries a thread. The dense budget check stays at 12 bytes a key so
+  L.scores never outgrows the buffer plan's limit window; 1-64 rows at 192K
+  fit the default budget.
+- tf-dsv41-test topk-b: the stream twin against topk_b_kernel and against
+  _dtopk_b (+ topk_b blocks) at 192K, every output word.
+---
+ zig/kernels/cuda/deepseek_v41/topk_b.cu       |  61 +++++---
+ zig/src/core/contract/dsv41_pending_2.zig     |   1 +
+ zig/src/families/deepseek_v41/block_index.zig |   9 +-
+ zig/src/families/deepseek_v41/block_test.zig  |  31 +++++
+ .../deepseek_v41/catalog_geometry.zig         |   1 +
+ zig/src/families/deepseek_v41/kernels_ops.zig |  27 ++--
+ .../deepseek_v41/kernels_replay_ops.zig       |   2 +-
+ .../families/deepseek_v41/kernels_shapes.zig  |  26 ++++
+ zig/tests/cuda/deepseek_v41/topk_b_bench.zig  | 131 ++++++++++--------
+ zig/tests/cuda/dsv41_main.zig                 |   3 +-
+ 10 files changed, 195 insertions(+), 97 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/topk_b.cu b/zig/kernels/cuda/deepseek_v41/topk_b.cu
+index 8f2d30d836..5d928be2ca 100644
+--- a/zig/kernels/cuda/deepseek_v41/topk_b.cu
++++ b/zig/kernels/cuda/deepseek_v41/topk_b.cu
+@@ -6,16 +6,18 @@
+ 
+ // Every barrier and cluster sync is kept (a CTA with no entries still takes part); other lines are topk_kernel's.
+ 
++// Stream (topk_b_stream_kernel): no shared image cache, each pass rereads its images from global (ept up to 512).
++
+ #include "topk_cuda.cu"
+ 
+ namespace dsv41_topk {
+ 
+-__global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
++template <bool Stream>
++__device__ __forceinline__ void select_b(const Args& a, uint32_t* img) {
+     cg::cluster_group cl = cg::this_cluster();
+     const Job J = blockIdx.z == 0 ? a.job[0] : a.job[1];        // (no dynamic indexing: no local memory)
+     const int CL = static_cast<int>(cl.num_blocks()), rank = static_cast<int>(cl.block_rank());
+     const int r = blockIdx.y, tid = threadIdx.x, lane = tid & 31;
+-    extern __shared__ uint32_t img[];                            // SL = 512 x ept images (0: missing)
+     __shared__ int hist[2][256];
+     __shared__ int tot[256];
+     __shared__ int ws[2 * NW];
+@@ -33,28 +35,31 @@ __global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
+     if (rank == 0 && tid == 0 && J.cnt) J.cnt[r] = 0;            // before the first cluster barrier (release)
+     const float* srow = J.s + static_cast<long long>(r) * J.ss;
+     const int* crow = J.cand ? J.cand + static_cast<long long>(r) * J.cs : nullptr;
+-    for (int i = tid; i < nr; i += NT) {                         // images, coalesced
++    auto at = [&](int i) -> uint32_t {                           // entry lo + i's image (0: missing or past the bound)
++        if (i >= n) return 0u;
+         const int e = lo + i;
+         uint32_t u = 0;
+-        if (i < n) {
+-            if (J.mode == 2) {                                   // block e: max over its visible members, newest +inf
+-                float m = 0.f;                                   // tl.max (maxnumf) over the members, masked -inf
+-                for (int j = 0; j < a.bs; ++j) {
+-                    const int p = e * a.bs + j;
+-                    const float v = p < nvis ? srow[p] : -INFINITY;
+-                    m = j ? fmaxf(m, v) : v;
+-                }
+-                if (e == (nvis - 1) / a.bs) m = INFINITY;
+-                if (e * a.bs < nvis) u = image(m);
+-            } else if (J.mode == 3) {
+-                if (crow[e / a.bs] >= 0) u = image(srow[e]);
+-            } else {
+-                u = image(srow[e]);
++        if (J.mode == 2) {                                   // block e: max over its visible members, newest +inf
++            float m = 0.f;                                   // tl.max (maxnumf) over the members, masked -inf
++            for (int j = 0; j < a.bs; ++j) {
++                const int p = e * a.bs + j;
++                const float v = p < nvis ? srow[p] : -INFINITY;
++                m = j ? fmaxf(m, v) : v;
+             }
++            if (e == (nvis - 1) / a.bs) m = INFINITY;
++            if (e * a.bs < nvis) u = image(m);
++        } else if (J.mode == 3) {
++            if (crow[e / a.bs] >= 0) u = image(srow[e]);
++        } else {
++            u = image(srow[e]);
+         }
+-        img[i] = u;
++        return u;
++    };
++    if (!Stream) {
++        for (int i = tid; i < nr; i += NT) img[i] = at(i);       // images, coalesced
++        __syncthreads();
+     }
+-    __syncthreads();
++    auto img_at = [&](int i) -> uint32_t { return Stream ? at(i) : img[i]; };
+     uint32_t prefix = 0, pmask = 0;
+     int above = 0, quota_mode = 0;                               // 0: every match selected; 1: equal images capped
+     for (int p = 0; p < 4; ++p) {
+@@ -63,7 +68,7 @@ __global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
+         __syncthreads();
+         const int shift = 24 - 8 * p;
+         for (int i0 = 0; i0 < nr; i0 += NT) {
+-            const uint32_t v = img[i0 + tid];
++            const uint32_t v = img_at(i0 + tid);
+             const bool m = v != 0 && (v & pmask) == prefix;
+             const unsigned act = __ballot_sync(FULL, m);
+             if (m) {
+@@ -116,7 +121,7 @@ __global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
+     const int xe = max(0, min(J.ept, n - e0));                   // this thread's entries below the bound
+     int gt = 0, eq = 0;
+     for (int x = 0; x < xe; ++x) {
+-        const uint32_t v = img[e0 + x];
++        const uint32_t v = img_at(e0 + x);
+         if (v == 0) continue;
+         const uint32_t mv = v & pmask;
+         gt += mv > prefix;
+@@ -145,7 +150,7 @@ __global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
+     {
+         int er = pre_eq;
+         for (int x = 0; x < xe; ++x) {
+-            const uint32_t v = img[e0 + x];
++            const uint32_t v = img_at(e0 + x);
+             if (v == 0) continue;
+             const uint32_t mv = v & pmask;
+             if (mv > prefix) ++sel;
+@@ -159,7 +164,7 @@ __global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
+     {
+         int er = pre_eq, o = off;
+         for (int x = 0; x < xe; ++x) {
+-            const uint32_t v = img[e0 + x];
++            const uint32_t v = img_at(e0 + x);
+             if (v == 0) continue;
+             const uint32_t mv = v & pmask;
+             bool s = mv > prefix;
+@@ -180,4 +185,14 @@ __global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
+         for (int i = total + tid; i < J.k; i += NT) orow[i] = -1;
+ }
+ 
++__global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
++    extern __shared__ uint32_t img[];                            // SL = 512 x ept images (0: missing)
++    select_b<false>(a, img);
++}
++
++// topk_b_kernel's selection with no dynamic shared memory: every pass rereads the row's scores from L2
++__global__ void __launch_bounds__(NT, 1) topk_b_stream_kernel(Args a) {
++    select_b<true>(a, nullptr);
++}
++
+ }  // namespace dsv41_topk
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index f888180bee..6ab3a835cc 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -112,6 +112,7 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn16split_rot_kernelILi4ELb1ELb0ELi4EEEvNS_4ArgsENS_5RotInE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn16split_rot_kernelILi4ELb1ELb0ELi4EEEvNS_4ArgsENS_5RotInE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_topk _ZN10dsv41_topk11topk_kernelENS_4ArgsE", .image = "dsv41_topk", .symbol = "_ZN10dsv41_topk11topk_kernelENS_4ArgsE", .threads = 512, .dynamic = 63488, .cluster = 8, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 64, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_topk_b _ZN10dsv41_topk13topk_b_kernelENS_4ArgsE", .image = "dsv41_topk_b", .symbol = "_ZN10dsv41_topk13topk_b_kernelENS_4ArgsE", .threads = 512, .dynamic = 63488, .cluster = 8, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 72, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_topk_b _ZN10dsv41_topk20topk_b_stream_kernelENS_4ArgsE", .image = "dsv41_topk_b", .symbol = "_ZN10dsv41_topk20topk_b_stream_kernelENS_4ArgsE", .threads = 512, .dynamic = 0, .cluster = 8, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 72, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc _ZN9dsv41_mhc15boundary_kernelILb1ELi2ELb1ELb0ELb0ELb0EEEvNS_4ArgsE", .image = "dsv41_mhc", .symbol = "_ZN9dsv41_mhc15boundary_kernelILb1ELi2ELb1ELb0ELb0ELb0EEEvNS_4ArgsE", .threads = 128, .dynamic = 2048, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 113, .static = 20496, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc _ZN9dsv41_mhc15boundary_kernelILb1ELi2ELb1ELb0ELb1ELb0EEEvNS_4ArgsE", .image = "dsv41_mhc", .symbol = "_ZN9dsv41_mhc15boundary_kernelILb1ELi2ELb1ELb0ELb1ELb0EEEvNS_4ArgsE", .threads = 128, .dynamic = 2048, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 125, .static = 21392, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc _ZN9dsv41_mhc15boundary_kernelILb0ELi1ELb1ELb0ELb0ELb0EEEvNS_4ArgsE", .image = "dsv41_mhc", .symbol = "_ZN9dsv41_mhc15boundary_kernelILb0ELi1ELb1ELb0ELb0ELb0EEEvNS_4ArgsE", .threads = 128, .dynamic = 2048, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 80, .static = 20496, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/block_index.zig b/zig/src/families/deepseek_v41/block_index.zig
+index df5d3c1e72..f0d5bb772c 100644
+--- a/zig/src/families/deepseek_v41/block_index.zig
++++ b/zig/src/families/deepseek_v41/block_index.zig
+@@ -10,6 +10,8 @@ const Norm = block.Emitter.Norm;
+ 
+ /// attn_cuda's MAX_EPT: past 8 CTAs x 512 threads x 31 entries a selection runs the Triton dtopk instead.
+ const topk_max_ept: i64 = 31;
++/// topk_b.cu's stream twin (TF_DSV41_INDEX_BOUND, dense layers): 8 x 512 x 512 entries before the Triton dtopk
++const topk_stream_ept: i64 = 512;
+ 
+ /// topk.plan: (cluster CTAs, entries a thread) for `nk` entries.
+ fn topkPlan(nk: i64, cl_in: ?i64) [2]i64 {
+@@ -203,14 +205,15 @@ pub fn topk(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64) !v
+ pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64, bound: bool) !void {
+     const n = e.n;
+     const dtopk = if (bound) "_dtopk_b" else "_dtopk";
+-    const topk_ext = if (bound and e.cfg.mode(L) != .reindex) "tf_dsv41_topk_b_v1.topk" else "tf_dsv41_attn_cuda_v1.topk";
+     const reindex = e.cfg.mode(L) == .reindex;
++    const twin = bound and !reindex;
++    const topk_ext = if (twin) "tf_dsv41_topk_b_v1.topk" else "tf_dsv41_attn_cuda_v1.topk";
+     const cbs: i64 = e.cfg.candidate_block_size;
+     const sel = try e.selection(L);
+     const k: i64 = e.cfg.index_topk;
+     const pl = topkPlan(nk, null);
+-    if (pl[1] > topk_max_ept) {
+-        // past attn_cuda's plan limit (8 x 512 x 31 entries): Triton _dtopk with counts, then candidate blocks
++    if (pl[1] > (if (twin) topk_stream_ept else topk_max_ept)) {
++        // past the CUDA plan (8 x 512 x 31 entries; the twin streams to 512): Triton _dtopk with counts, then blocks
+         if (reindex) return error.Unsupported;
+         try e.triton(dtopk, .{ n, 1, 1 }, &.{
+             .{ .name = "S", .arg = scores },             .{ .name = "s_stride", .arg = .{ .i = scores.t.stride[0] } },
+diff --git a/zig/src/families/deepseek_v41/block_test.zig b/zig/src/families/deepseek_v41/block_test.zig
+index a3d0a6fc0f..8b1bdca391 100644
+--- a/zig/src/families/deepseek_v41/block_test.zig
++++ b/zig/src/families/deepseek_v41/block_test.zig
+@@ -407,3 +407,34 @@ test "r1 routes head and DSpark main_proj onto dense3, keeps boundary x != xout,
+     }
+     try t.expect(dense3_chunks >= 2);
+ }
++
++test "TF_DSV41_INDEX_BOUND past 126,976 keys: 1-64 rows at 192K select on topk_b's stream twin within the index budget" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const w = try widths(a);
++    const c: Config = .{};
++    var backbone: [40]u32 = undefined;
++    for (&backbone, 0..) |*layer, i| layer.* = @intCast(i);
++    const end: i64 = 192 * 1024;
++    for ([_]i64{ 1, 2, 16, 17, 32, 64 }) |n| for ([_]bool{ false, true }) |bound| {
++        const o: block.Options = .{ .limit = end + 4096, .rope_rows = end + 8192, .rows = true, .index_bound = bound };
++        const cs = try block.emit(a, &c, &w, o, &backbone, n, end - n, true);
++        var stream: usize = 0;
++        var triton: usize = 0;
++        for (cs) |call| {
++            if (std.mem.eql(u8, call.name, "_dtopk") or std.mem.eql(u8, call.name, "_dtopk_b")) triton += 1;
++            try t.expect(!std.mem.eql(u8, call.name, "_keys") and !std.mem.eql(u8, call.name, "glue.block_pos"));
++            if (!std.mem.eql(u8, call.name, "tf_dsv41_topk_b_v1.topk")) continue;
++            try t.expect(bound);
++            const ept = @max(call.args[7].arg.i, call.args[15].arg.i);
++            try t.expect(ept <= 512);
++            if (ept > 31) stream += 1;
++            try t.expectEqual(@as(i64, n), call.args[20].arg.i);
++        }
++        // every ratio-1 dense layer: 196,608 keys at 8 CTAs is 49 entries a thread, past topk_b_kernel's shared 31
++        try t.expectEqual(bound, stream > 0);
++        try t.expectEqual(bound, triton == 0);
++        try t.expect(n * end * 12 <= o.index_budget);
++    };
++}
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 49feded805..d75cb3b33f 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -16,6 +16,7 @@ pub fn operators(f: dk.ops.Functions) void {
+     if (f.attn_part) |s| for (s.split, 0..) |row, pi| for (row) |fun| note(fun, o.attn.NT, o.attn.splitSmem(if (pi == 0) 1 else 4), if (pi == 0) 1 else 4);
+     note(f.topk, o.topk.NT, o.topk.smem(o.topk.MAXEPT), o.topk.MAXCL);
+     note(f.topk_b, o.topk.NT, o.topk.smem(o.topk.MAXEPT), o.topk.MAXCL);
++    note(f.topk_b_stream, o.topk.NT, 0, o.topk.MAXCL);
+     for (f.mhc) |row| for (row) |fun| note(fun, o.mhc.NT, o.mhc.MAXR * o.mhc.ROWB, 1);
+     note(f.mhc_coef, o.mhc.NT, 0, 1);
+     for (f.mhc_pf, 0..) |fun, i| note(fun, o.mhc_pf.NT, o.mhc_pf.smem(o.mhc_pf.instances[i].fn32), 1);
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index bcbc9ef006..1575d61182 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -27,8 +27,9 @@ pub const Functions = struct {
+     attn_part: ?@import("kernels_attn_part.zig").Set = null,
+     attn_rot: ?@import("kernels_attn_rot.zig").Rot = null, // TF_DSV41_ROT_FOLD bit 1 (Kernels.load, with the knob)
+     topk: cuda.Function,
+-    /// topk_b.cu's row-bounded twin (tf_dsv41_topk_b_v1.topk)
++    /// topk_b.cu's row-bounded twin (tf_dsv41_topk_b_v1.topk) and its stream twin past MAXEPT
+     topk_b: cuda.Function,
++    topk_b_stream: cuda.Function,
+     mhc: [2][mhc.instances.len]cuda.Function, // [tail][instance]
+     mhc_coef: cuda.Function,
+     mhc_pf: [mhc_pf.instances.len]cuda.Function,
+@@ -85,6 +86,7 @@ pub const Functions = struct {
+         if (!try fitShared(f.topk, topk.symbol, topk.smem(topk.MAXEPT), optin)) return error.SharedMemoryTooSmall;
+         f.topk_b = try m_topk_b.function(topk.symbol_b);
+         if (!try fitShared(f.topk_b, topk.symbol_b, topk.smem(topk.MAXEPT), optin)) return error.SharedMemoryTooSmall;
++        f.topk_b_stream = try m_topk_b.function(topk.symbol_stream);
+         inline for (.{ false, true }, 0..) |tail, ti| inline for (0..mhc.instances.len) |i| {
+             f.mhc[ti][i] = try m_mhc.function(mhc.symbol(i, tail));
+         };
+@@ -311,21 +313,18 @@ pub const Ops = struct {
+         }
+     }
+ 
+-    /// dsv41_topk_run_cuda: `jobs` 1-2 selections, R rows, CL CTAs a cluster, ept entries a thread.
+-    pub fn topK(o: Ops, a: topk.Args, jobs: usize, R: usize, CL: usize, ept: usize) !void {
+-        return o.topKOf(o.f.topk, a, jobs, R, CL, ept);
+-    }
+-
+-    /// topk_b.cu (TF_DSV41_INDEX_BOUND): topK's launch of the row-bounded twin (the same args and bytes).
+-    pub fn topKB(o: Ops, a: topk.Args, jobs: usize, R: usize, CL: usize, ept: usize) !void {
+-        return o.topKOf(o.f.topk_b, a, jobs, R, CL, ept);
+-    }
+-
+-    fn topKOf(o: Ops, f: cuda.Function, a: topk.Args, jobs: usize, R: usize, CL: usize, ept: usize) !void {
+-        if (R < 1 or jobs < 1 or jobs > 2 or CL < 1 or CL > topk.MAXCL or ept < 1 or ept > topk.MAXEPT) return error.Shape;
++    /// dsv41_topk_run_cuda: `jobs` 1-2 selections, R rows, CL CTAs a cluster, ept entries a thread (topk.kernel's).
++    pub fn topK(o: Ops, a: topk.Args, jobs: usize, R: usize, CL: usize, ept: usize, kind: topk.Kind) !void {
++        const run = topk.kernel(kind, ept) orelse return error.Shape;
++        if (R < 1 or jobs < 1 or jobs > 2 or CL < 1 or CL > topk.MAXCL) return error.Shape;
++        const f = switch (run) {
++            .served => o.f.topk,
++            .bound => o.f.topk_b,
++            .stream => o.f.topk_b_stream,
++        };
+         var args: cuda.Args = .{};
+         args.add(a);
+-        try o.go(f, .{ CL, R, jobs }, topk.NT, topk.smem(ept), .{ .x = dim(CL) }, &args);
++        try o.go(f, .{ CL, R, jobs }, topk.NT, if (run == .stream) 0 else topk.smem(ept), .{ .x = dim(CL) }, &args);
+     }
+ 
+     /// dsv41_mhc_run_cuda (`fn32`: fn is fp32); `a.spin` >= 0 R1's parallel tail, `a.defer` 1 leaves coefs to mhcCoef.
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index b1b27e1a17..379c98d009 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -118,7 +118,7 @@ pub fn topkCall(o: ops.Ops, args: []const Arg, kwargs: []const Kw, bounded: bool
+     a.job[1] = if (jobs > 1) try topkJob(c, 8) else a.job[0];
+     const e0 = try c.usz(7);
+     const ept = if (jobs > 1) @max(e0, try c.usz(15)) else e0;
+-    if (bounded) try o.topKB(a, jobs, try c.usz(20), try c.usz(21), ept) else try o.topK(a, jobs, try c.usz(20), try c.usz(21), ept);
++    try o.topK(a, jobs, try c.usz(20), try c.usz(21), ept, if (bounded) .bound else .served);
+     return true;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index 7b7438f108..59b22f4c0b 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -109,6 +109,8 @@ pub const topk = struct {
+     pub const NT = 512;
+     pub const MAXCL = 8;
+     pub const MAXEPT = 31;
++    /// topk_b_stream_kernel's entries a thread (no shared images): 8 x 512 x 512 = 2,097,152 entries
++    pub const MAXEPT_STREAM = 512;
+ 
+     pub const Job = extern struct { s: u64 = 0, ss: i64 = 0, cand: u64 = 0, cs: i64 = 0, out: u64 = 0, os: i64 = 0, cnt: u64 = 0, nk: c_int = 0, k: c_int = 0, mode: c_int = 0, ept: c_int = 0 };
+     pub const Args = extern struct { job: [2]Job, pos: u64 = 0, pos64: c_int = 0, ratio: c_int = 0, bs: c_int = 0 };
+@@ -120,12 +122,36 @@ pub const topk = struct {
+     pub const symbol = "_ZN10dsv41_topk11topk_kernelENS_4ArgsE";
+     /// topk_b.cu (ours, TF_DSV41_INDEX_BOUND): topk_kernel with each row stopped at its own visible end, the same Args
+     pub const symbol_b = "_ZN10dsv41_topk13topk_b_kernelENS_4ArgsE";
++    /// topk_b.cu's stream twin: topk_b_kernel's selection rereading its images from global (no dynamic shared memory)
++    pub const symbol_stream = "_ZN10dsv41_topk20topk_b_stream_kernelENS_4ArgsE";
++    /// the launch: topk_cuda.cu, topk_b.cu's twin (stream past MAXEPT), or the stream twin at any ept
++    pub const Kind = enum { served, bound, stream };
+ 
+     pub fn smem(ept: usize) u32 {
+         return @intCast(NT * ept * 4);
+     }
++
++    /// The kernel a `kind` launch runs at `ept` (`.bound` streams past MAXEPT), or null past the kind's limit.
++    pub fn kernel(kind: Kind, ept: usize) ?Kind {
++        if (ept < 1) return null;
++        return switch (kind) {
++            .served => if (ept <= MAXEPT) .served else null,
++            .bound => if (ept <= MAXEPT) .bound else if (ept <= MAXEPT_STREAM) .stream else null,
++            .stream => if (ept <= MAXEPT_STREAM) .stream else null,
++        };
++    }
+ };
+ 
++test "topk: the bound twin streams past 31 entries a thread, up to 512 (2,097,152 keys); the served kernel stops at 31" {
++    try std.testing.expectEqual(topk.Kind.bound, topk.kernel(.bound, 31).?);
++    try std.testing.expectEqual(topk.Kind.stream, topk.kernel(.bound, 33).?);
++    try std.testing.expectEqual(topk.Kind.stream, topk.kernel(.bound, 511).?);
++    try std.testing.expectEqual(topk.Kind.stream, topk.kernel(.stream, 1).?);
++    try std.testing.expectEqual(topk.Kind.served, topk.kernel(.served, 31).?);
++    inline for (.{ .{ .served, 33 }, .{ .bound, 513 }, .{ .stream, 0 }, .{ .bound, 0 } }) |c| try std.testing.expect(topk.kernel(c[0], c[1]) == null);
++    try std.testing.expect(8 * topk.NT * topk.MAXEPT_STREAM == 2_097_152);
++}
++
+ // -- mhc_cuda.cu: dsv41_mhc (decode boundary, <= 16 rows) -------------------------------------------------------
+ 
+ pub const mhc = struct {
+diff --git a/zig/tests/cuda/deepseek_v41/topk_b_bench.zig b/zig/tests/cuda/deepseek_v41/topk_b_bench.zig
+index 22d056826a..7ebea0b921 100644
+--- a/zig/tests/cuda/deepseek_v41/topk_b_bench.zig
++++ b/zig/tests/cuda/deepseek_v41/topk_b_bench.zig
+@@ -34,7 +34,8 @@ fn median(xs: []f32) f32 {
+     return xs[xs.len / 2];
+ }
+ 
+-const Kind = enum { cuda_select, cuda_both, cuda_blocks, dtopk_select, dtopk_blocks };
++/// stream_*: topk_b_stream_kernel (twin) against topk_b_kernel at 31 entries a thread or less, else the `_dtopk_b` path
++const Kind = enum { cuda_select, cuda_both, cuda_blocks, dtopk_select, dtopk_blocks, stream_both, stream_select, stream_long_both };
+ 
+ const Shape = struct { name: []const u8, kind: Kind, ratio: i64, long: i64 };
+ const shapes = [_]Shape{
+@@ -43,6 +44,9 @@ const shapes = [_]Shape{
+     .{ .name = "CUDA blocks only, ratio 1", .kind = .cuda_blocks, .ratio = 1, .long = LONG },
+     .{ .name = "_dtopk select (mode 0), ratio 1", .kind = .dtopk_select, .ratio = 1, .long = LONG },
+     .{ .name = "_dtopk blocks (mode 2), ratio 1", .kind = .dtopk_blocks, .ratio = 1, .long = 1_040_000 },
++    .{ .name = "stream select + blocks vs topk_b, ratio 1", .kind = .stream_both, .ratio = 1, .long = 120_000 },
++    .{ .name = "stream select vs _dtopk_b, ratio 1 (192K)", .kind = .stream_select, .ratio = 1, .long = 196_000 },
++    .{ .name = "stream select + blocks vs _dtopk_b + topk_b, ratio 1", .kind = .stream_long_both, .ratio = 1, .long = LONG },
+ };
+ 
+ const Set = enum { mixed, all_long, one_slot };
+@@ -111,64 +115,81 @@ fn fillScores(rng: *Rng, out: []f32, pos: []const i64, ratio: i64, nk: usize) vo
+ const Bufs = struct { s: u64, ss: i64, nk: i64, pos: u64, pos64: bool, R: usize, out0: u64, cnt0: u64, out1: u64 };
+ 
+ fn launch(k: *const dsv41.Kernels, set: *const aot.Set, stream: cuda.Stream, a: std.mem.Allocator, bounded: bool, sh: Shape, b: Bufs) !void {
++    const as = struct {
++        fn kind(x: Shape, to: Kind) Shape {
++            return .{ .name = x.name, .kind = to, .ratio = x.ratio, .long = x.long };
++        }
++    };
++    switch (sh.kind) {
++        .stream_select, .stream_long_both => if (!bounded) {
++            try dtopkLaunch(set, stream, a, true, as.kind(sh, .dtopk_select), b);
++            if (sh.kind == .stream_long_both) try cudaLaunch(k, stream, .bound, as.kind(sh, .cuda_blocks), b);
++        } else try cudaLaunch(k, stream, .bound, as.kind(sh, if (sh.kind == .stream_select) .cuda_select else .cuda_both), b),
++        .stream_both => try cudaLaunch(k, stream, if (bounded) .stream else .bound, as.kind(sh, .cuda_both), b),
++        .cuda_select, .cuda_both, .cuda_blocks => try cudaLaunch(k, stream, if (bounded) .bound else .served, sh, b),
++        .dtopk_select, .dtopk_blocks => try dtopkLaunch(set, stream, a, bounded, sh, b),
++    }
++}
++
++/// `_dtopk` (`bounded`: `_dtopk_b`) select (mode 0, counts) or candidate blocks (mode 2).
++fn dtopkLaunch(set: *const aot.Set, stream: cuda.Stream, a: std.mem.Allocator, bounded: bool, sh: Shape, b: Bufs) !void {
++    const nb = std.math.divCeil(i64, b.nk, BS) catch unreachable;
++    const blocks = sh.kind == .dtopk_blocks;
++    const kk: i64 = if (blocks) CB else K;
++    const out = if (blocks) b.out1 else b.out0;
++    var args: std.ArrayList(aot.Arg) = .empty;
++    try args.appendSlice(a, &.{
++        aot.ptr("S", "*fp32", b.s),                             aot.int("s_stride", @intCast(b.ss)),
++        aot.ptr("P", "*fp32", b.s),                             aot.int("p_stride", 0),
++        aot.ptr("POS", if (b.pos64) "*i64" else "*i32", b.pos), aot.int("NK", @intCast(if (blocks) nb else b.nk)),
++        aot.ptr("OUT", "*i32", out),                            aot.int("o_stride", @intCast(kk)),
++        aot.ptr("CNT", "*i32", if (blocks) out else b.cnt0),
++    });
++    const consts = [_]aot.Const{
++        aot.ci("RATIO", sh.ratio),              aot.ci("K", kk),    aot.ci("MODE", if (blocks) 2 else 0),
++        aot.ci("ROWS", @intFromBool(b.pos64)),  aot.ci("T", 4096),  aot.ci("BS", BS),
++        aot.ci("RB", 8),                        aot.ci("NPASS", 8), aot.ci("SORT", 0),
++        aot.ci("COUNT", @intFromBool(!blocks)), aot.ci("KP", kk),
++    };
++    return set.run(stream, if (bounded) "_dtopk_b" else "_dtopk", .{ @intCast(b.R), 1, 1 }, args.items, &consts);
++}
++
++/// The CUDA selection (`kind`'s kernel): the select job, select + candidate blocks, or candidate blocks only.
++fn cudaLaunch(k: *const dsv41.Kernels, stream: cuda.Stream, kind: tk.Kind, sh: Shape, b: Bufs) !void {
+     const o = k.others(stream);
+     const nb = std.math.divCeil(i64, b.nk, BS) catch unreachable;
++    const sel: tk.Job = .{ .s = b.s, .ss = b.ss, .out = b.out0, .os = K, .cnt = b.cnt0, .nk = @intCast(b.nk), .k = @intCast(K), .mode = 0, .ept = 0 };
++    const pl = plan(b.nk, null);
++    var args: tk.Args = .{ .job = undefined, .pos = b.pos, .pos64 = @intFromBool(b.pos64), .ratio = @intCast(sh.ratio), .bs = 1 };
++    var jobs: usize = 1;
++    var cl: usize = @intCast(pl[0]);
++    var ept: usize = @intCast(pl[1]);
+     switch (sh.kind) {
+-        .cuda_select, .cuda_both, .cuda_blocks => {
+-            const sel: tk.Job = .{ .s = b.s, .ss = b.ss, .out = b.out0, .os = K, .cnt = b.cnt0, .nk = @intCast(b.nk), .k = @intCast(K), .mode = 0, .ept = 0 };
+-            const pl = plan(b.nk, null);
+-            var args: tk.Args = .{ .job = undefined, .pos = b.pos, .pos64 = @intFromBool(b.pos64), .ratio = @intCast(sh.ratio), .bs = 1 };
+-            var jobs: usize = 1;
+-            var cl: usize = @intCast(pl[0]);
+-            var ept: usize = @intCast(pl[1]);
+-            switch (sh.kind) {
+-                .cuda_select => {
+-                    args.job = .{ sel, sel };
+-                    args.job[0].ept = @intCast(pl[1]);
+-                    args.job[1] = args.job[0];
+-                },
+-                .cuda_both => {
+-                    args.bs = @intCast(BS);
+-                    jobs = 2;
+-                    var s0 = sel;
+-                    s0.ept = @intCast(pl[1]);
+-                    const e1 = plan(nb, pl[0])[1];
+-                    const s1: tk.Job = .{ .s = b.s, .ss = b.ss, .out = b.out1, .os = CB, .cnt = 0, .nk = @intCast(nb), .k = @intCast(CB), .mode = 2, .ept = @intCast(e1) };
+-                    args.job = .{ s0, s1 };
+-                    ept = @intCast(@max(pl[1], e1));
+-                },
+-                else => {
+-                    args.bs = @intCast(BS);
+-                    const bp = plan(nb, null);
+-                    const s1: tk.Job = .{ .s = b.s, .ss = b.ss, .out = b.out1, .os = CB, .cnt = 0, .nk = @intCast(nb), .k = @intCast(CB), .mode = 2, .ept = @intCast(bp[1]) };
+-                    args.job = .{ s1, s1 };
+-                    cl = @intCast(bp[0]);
+-                    ept = @intCast(bp[1]);
+-                },
+-            }
+-            return if (bounded) o.topKB(args, jobs, b.R, cl, ept) else o.topK(args, jobs, b.R, cl, ept);
++        .cuda_select => {
++            args.job = .{ sel, sel };
++            args.job[0].ept = @intCast(pl[1]);
++            args.job[1] = args.job[0];
+         },
+-        .dtopk_select, .dtopk_blocks => {
+-            const blocks = sh.kind == .dtopk_blocks;
+-            const kk: i64 = if (blocks) CB else K;
+-            const out = if (blocks) b.out1 else b.out0;
+-            var args: std.ArrayList(aot.Arg) = .empty;
+-            try args.appendSlice(a, &.{
+-                aot.ptr("S", "*fp32", b.s),                             aot.int("s_stride", @intCast(b.ss)),
+-                aot.ptr("P", "*fp32", b.s),                             aot.int("p_stride", 0),
+-                aot.ptr("POS", if (b.pos64) "*i64" else "*i32", b.pos), aot.int("NK", @intCast(if (blocks) nb else b.nk)),
+-                aot.ptr("OUT", "*i32", out),                            aot.int("o_stride", @intCast(kk)),
+-                aot.ptr("CNT", "*i32", if (blocks) out else b.cnt0),
+-            });
+-            const consts = [_]aot.Const{
+-                aot.ci("RATIO", sh.ratio),              aot.ci("K", kk),    aot.ci("MODE", if (blocks) 2 else 0),
+-                aot.ci("ROWS", @intFromBool(b.pos64)),  aot.ci("T", 4096),  aot.ci("BS", BS),
+-                aot.ci("RB", 8),                        aot.ci("NPASS", 8), aot.ci("SORT", 0),
+-                aot.ci("COUNT", @intFromBool(!blocks)), aot.ci("KP", kk),
+-            };
+-            return set.run(stream, if (bounded) "_dtopk_b" else "_dtopk", .{ @intCast(b.R), 1, 1 }, args.items, &consts);
++        .cuda_both => {
++            args.bs = @intCast(BS);
++            jobs = 2;
++            var s0 = sel;
++            s0.ept = @intCast(pl[1]);
++            const e1 = plan(nb, pl[0])[1];
++            const s1: tk.Job = .{ .s = b.s, .ss = b.ss, .out = b.out1, .os = CB, .cnt = 0, .nk = @intCast(nb), .k = @intCast(CB), .mode = 2, .ept = @intCast(e1) };
++            args.job = .{ s0, s1 };
++            ept = @intCast(@max(pl[1], e1));
++        },
++        else => {
++            args.bs = @intCast(BS);
++            const bp = plan(nb, null);
++            const s1: tk.Job = .{ .s = b.s, .ss = b.ss, .out = b.out1, .os = CB, .cnt = 0, .nk = @intCast(nb), .k = @intCast(CB), .mode = 2, .ept = @intCast(bp[1]) };
++            args.job = .{ s1, s1 };
++            cl = @intCast(bp[0]);
++            ept = @intCast(bp[1]);
+         },
+     }
++    return o.topK(args, jobs, b.R, cl, ept, kind);
+ }
+ 
+ pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rest: []const [:0]const u8) !void {
+@@ -258,8 +279,8 @@ pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rest: []const [:0]const u8) !void
+         if (!have[0] or !have[1]) continue;
+         // the poison differs, so a word neither kernel wrote differs too: every output word must be written alike
+         const used: usize = switch (sh.kind) {
+-            .cuda_select, .dtopk_select => R * @as(usize, @intCast(K)) + R,
+-            .cuda_both => words,
++            .cuda_select, .dtopk_select, .stream_select => R * @as(usize, @intCast(K)) + R,
++            .cuda_both, .stream_both, .stream_long_both => words,
+             .cuda_blocks, .dtopk_blocks => words, // the selection / counts regions stay poisoned: compared below
+         };
+         const lo: usize = switch (sh.kind) {
+diff --git a/zig/tests/cuda/dsv41_main.zig b/zig/tests/cuda/dsv41_main.zig
+index de0b858a39..a6891a9043 100644
+--- a/zig/tests/cuda/dsv41_main.zig
++++ b/zig/tests/cuda/dsv41_main.zig
+@@ -47,7 +47,8 @@ const usage =
+     \\  rot-fold-attn [rows,..]  TF_DSV41_ROT_FOLD bit 1's merge against split_kernel + wo_a's seg_rot_in (synthetic)
+     \\  scores-b <aot dir> [--reps N]   _scores_b against _scores (Triton AOT set): bits and time, mixed 131K / short rows
+     \\  topk-b <aot dir> [--reps N]     TF_DSV41_INDEX_BOUND's top-k twins (topk_b.cu, _dtopk_b) against topk_cuda.cu /
+-    \\                                  _dtopk: every output byte and time, mixed 154K / short rows (fatbins + AOT set)
++    \\                                  _dtopk: every output byte and time, mixed 154K / short rows (fatbins + AOT set);
++    \\                                  the stream twin against topk_b and _dtopk_b past 126,976 keys (192K)
+     \\  release-bench [reps] [name]  release projections and experts at the world-4 shapes, 1-2048 rows: GB/s, TFLOPS
+     \\  router-eps         the router's weight denominator sum + eps: zero sums at 0 and 1e-20, ordinary bytes equal
+     \\  topk-keys          the logits top-k against a host sort: fp32, sub-bf16 near ties, bf16 ties, flat bands

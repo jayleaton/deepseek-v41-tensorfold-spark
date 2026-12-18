@@ -1,0 +1,454 @@
+From 09a7fce7fd88614242b5d6729fed2d168819ac71 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 13:18:28 +0700
+Subject: [PATCH 26/27] deepseek: TF_DSV41_ROWS_CAP 96 and 128 buckets (a
+ slot's window stays at most 64 rows)
+
+The row buckets gain 96 and 128 so 32 slots can share one verify forward of up to
+four rows each. rowtab.seg_max stays 64 (one slot's window), rowtab.rows_max is the
+new widest forward. The emitter and mHC coef caps follow rows_max; the fused router
+group+rot and KV norm+store keep their existing <= 64-row gates and fall back.
+
+The DSpark slot-pass group and the batched ingest projection stay at the 64-row
+window, so draft passes keep their shapes. Past 64 rows the shared cost table runs
+on the calibration's line and the depth's round rows follow the forward. Grammar
+pins max(64, cap) rows; sampling and row-target scratch hold rows_max.
+
+At ROWS_CAP <= 64 every program, table and buffer is unchanged.
+---
+ docs/profiles.md                              |  2 +-
+ .../families/deepseek_v41/batch_target.zig    |  4 +--
+ zig/src/families/deepseek_v41/block.zig       |  2 +-
+ zig/src/families/deepseek_v41/block_wide.zig  |  4 +--
+ zig/src/families/deepseek_v41/cuda_model.zig  |  2 +-
+ zig/src/families/deepseek_v41/draft/depth.zig |  2 +-
+ zig/src/families/deepseek_v41/draft/lanes.zig |  7 ++--
+ zig/src/families/deepseek_v41/dspark_rows.zig |  3 +-
+ .../families/deepseek_v41/dspark_slots.zig    |  2 +-
+ .../deepseek_v41/env_startup_test.zig         |  4 +--
+ .../deepseek_v41/env_validate_test.zig        |  8 ++---
+ zig/src/families/deepseek_v41/grammar_gpu.zig | 21 +++++++----
+ .../deepseek_v41/grammar_gpu_test.zig         |  2 +-
+ .../families/deepseek_v41/kernels_shapes.zig  |  4 +--
+ zig/src/families/deepseek_v41/rows_test.zig   |  8 ++---
+ zig/src/families/deepseek_v41/rowtab.zig      | 36 +++++++++++++++++--
+ .../families/deepseek_v41/sampling_gpu.zig    |  5 +--
+ .../families/deepseek_v41/serve_engine.zig    |  4 ++-
+ zig/src/platform/environment_dsv41_rules.zig  |  2 +-
+ 19 files changed, 83 insertions(+), 39 deletions(-)
+
+diff --git a/docs/profiles.md b/docs/profiles.md
+index 3a053b9298..90b27fae88 100644
+--- a/docs/profiles.md
++++ b/docs/profiles.md
+@@ -248,7 +248,7 @@ The served-knob accessor also treats empty and whitespace-only values as absent,
+ such as `PF_TBO`, `PREFILL` and `PROMPT_TAIL`, keep their defaults. The table's intentional refusals include
+ generation streams 0, an extra layer-range tail, and image modes other than `native` or `0`.
+ 
+-`ROWS_CAP` accepts the existing reader buckets: 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48 and 64.
++`ROWS_CAP` accepts the existing reader buckets: 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96 and 128 (a slot's window stays at most 64 rows; 96 and 128 widen the shared forward).
+ The table row, the batch reader and the planner use that list, and a host test keeps it equal to the batch's buckets.
+ Every floor reader shares its row's space trim and named refusal. The hard floor has one reader in the KV budget,
+ used by the pool, graph room, scheduler and prefill path; its unset value remains 4 GiB.
+diff --git a/zig/src/families/deepseek_v41/batch_target.zig b/zig/src/families/deepseek_v41/batch_target.zig
+index 60f4c6cd39..a25d42cb37 100644
+--- a/zig/src/families/deepseek_v41/batch_target.zig
++++ b/zig/src/families/deepseek_v41/batch_target.zig
+@@ -26,8 +26,8 @@ pub fn targetWindow(b: *Batch, segments: []const iface.Segment, choices: [][]u32
+     }
+     var ranges: [iface.max_slots][2]usize = undefined;
+     const nf = try rowtab.pack(mix[0..segments.len], b.cap, &ranges);
+-    var ids: [64]u32 = undefined;
+-    var picks: [64]u32 = undefined;
++    var ids: [rowtab.rows_max]u32 = undefined;
++    var picks: [rowtab.rows_max]u32 = undefined;
+     for (ranges[0..nf], 0..) |rg, j| {
+         var n: usize = 0;
+         for (segments[rg[0]..rg[1]]) |sg| {
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 1ffc3867df..38e0e470e9 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -542,7 +542,7 @@ pub fn emit(a: std.mem.Allocator, cfg: *const Config, w: *const Widths, o: Optio
+ pub fn initWindow(a: std.mem.Allocator, cfg: *const Config, w: *const Widths, o: Options, layers: []const u32, n: i64, start: i64) !Emitter {
+     try cfg.validate();
+     if (o.world == 0 or o.world > 8 or (o.world != 3 and (cfg.heads % o.world != 0 or cfg.o_groups % o.world != 0)) or
+-        n < 1 or n > 64 or start < 0 or o.limit < n or start > o.limit - n or
++        n < 1 or n > @import("rowtab.zig").rows_max or start < 0 or o.limit < n or start > o.limit - n or
+         o.rope_rows < n or start > o.rope_rows - n) return error.InvalidBlock;
+     _ = partition.outputGroups(cfg.o_groups, o.rank, o.world) catch return error.InvalidBlock;
+     try @import("block_admission.zig").options(cfg, o, layers, n);
+diff --git a/zig/src/families/deepseek_v41/block_wide.zig b/zig/src/families/deepseek_v41/block_wide.zig
+index db83dcdd8f..dc7db0f631 100644
+--- a/zig/src/families/deepseek_v41/block_wide.zig
++++ b/zig/src/families/deepseek_v41/block_wide.zig
+@@ -11,8 +11,8 @@ const Arg = calls.Arg;
+ pub const cuda_rows: i64 = 16;
+ /// TF_DSV41_MHC_SPLIT_ROWS (32): split launches and the second streams buffer up to here.
+ pub const split_rows: i64 = 32;
+-/// attn_cuda.MAX_ROWS / dtopk.MAX_ROWS / rowtab's largest bucket: the widest decode window.
+-pub const max_rows: i64 = 64;
++/// rowtab's largest bucket (TF_DSV41_ROWS_CAP 128): the widest decode window.
++pub const max_rows: i64 = @import("rowtab.zig").rows_max;
+ 
+ pub const Mode = enum { boundary, site1, site2, final };
+ 
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 1bec2c1e20..dacdb7921e 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -438,7 +438,7 @@ pub const Model = struct {
+         // TF_DSV41_SAMPLING=1: keyed sampling (T > 0) on every rank; off: such requests are refused (error.Sampling)
+         m.sampler = if (!cuda_stage.isStaged(o) and (try samp.enabled())) try samp.GpuSampler.init(gpa, &m.f) else null;
+         m.gt.sampler = m.sampler;
+-        m.grammar = if (!cuda_stage.isStaged(o)) try gg.Masks.init(gpa, &m.f) else null;
++        m.grammar = if (!cuda_stage.isStaged(o)) try gg.Masks.init(gpa, &m.f, rows_cap) else null;
+         m.gt.grammar = m.grammar;
+         try m.driver.synchronize();
+         tr.step("end", cuda.usage(false));
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index 31e4277d31..a233502972 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -278,7 +278,7 @@ pub const Depth = struct {
+         for (ks) |k| baseline_rows += 1 + k;
+         const bucket: u64 = blk: {
+             // These are rowtab.BUCKETS. Never enlarge the existing graph or turn one forward into two.
+-            for ([_]u64{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 }) |r| {
++            for ([_]u64{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128 }) |r| {
+                 if (r >= baseline_rows and r <= d.forward_rows) break :blk r;
+             }
+             return;
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 81218c10ea..e354d35038 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -141,8 +141,11 @@ pub const Lanes = struct {
+         const max_r: usize = if (x.policy.depth.set.hybrid.enabled) x.policy.depth.set.hybrid.max_rows else costs_mod.slot_rows;
+         const window = try arena.alloc(lanes.config.Cost, @min(v.len, max_r));
+         for (window, 0..) |*w, i| w.* = .{ .width = @intCast(i + 1), .ms = v[i] };
+-        const shared = try arena.alloc(lanes.config.Cost, @min(v.len, batch_rows));
+-        for (shared, 0..) |*w, i| w.* = .{ .width = @intCast(i + 1), .ms = v[i] };
++        // past the table's 64 rows (ROWS_CAP 96 / 128): its line on, the depth's round rows the forward's
++        const wide = batch_rows > costs_mod.max_rows;
++        const shared = try arena.alloc(lanes.config.Cost, if (wide) batch_rows else @min(v.len, batch_rows));
++        for (shared, 0..) |*w, i| w.* = .{ .width = @intCast(i + 1), .ms = x.policy.depth.costs.rowsMs(@intCast(i + 1)) };
++        if (wide) x.policy.depth.set.max_rows = @max(x.policy.depth.set.max_rows, batch_rows);
+         const alloc = x.opts.lane_alloc;
+         return .{ .fixed_draft_block = alloc, .learn_row_costs = alloc, .allocate_shared_drafts = alloc, .root_copies = alloc, .own_copy_rates = alloc, .lone_cost_tile = if (alloc) 4 else 0, .plain_guard = alloc, .exact_width = @intCast(max_r), .mtp = true, .speculate = true, .speculate_early = false, .drafts = if (x.policy.depth.set.hybrid.enabled) @intCast(max_r - 1) else x.opts.shape.block, .window_costs = window, .mtp_step_ms = 0.0, .hidden_rows = true, .batch_rows = batch_rows, .max_streams = x.opts.slots, .shared_costs = shared, .draft_probabilities = true, .draft_streams = true, .plain_streams = @intCast(x.opts.depth.plain_streams), .join_tail = x.target.vtable.tail != null and try envOn("TF_DSV41_TAIL_JOIN"), .piece_runs = try envOn("TF_DSV41_PIECE_RUNS"), .join_drafts = try envOn("TF_DSV41_JOIN_DRAFTS"), .replay_runs = try envOn("TF_DSV41_REPLAY_RUNS") };
+     }
+diff --git a/zig/src/families/deepseek_v41/dspark_rows.zig b/zig/src/families/deepseek_v41/dspark_rows.zig
+index 0f5a200d99..829a00b7eb 100644
+--- a/zig/src/families/deepseek_v41/dspark_rows.zig
++++ b/zig/src/families/deepseek_v41/dspark_rows.zig
+@@ -19,7 +19,8 @@ pub fn enabled() !bool {
+ 
+ /// The most slots a pass: rows below 16, or within TF_DSV41_ROWS_CAP past 16; TF_DSV41_SLOT_DRAFT_GROUP lowers it.
+ pub fn groupFromEnv(block: u32) !u32 {
+-    const cap = try @import("sys").environment.read(u32, "TF_DSV41_ROWS_CAP", 16);
++    // a pass's rows stay within a slot window's most (TF_DSV41_ROWS_CAP past 64 widens the target forward alone)
++    const cap = @min(try @import("sys").environment.read(u32, "TF_DSV41_ROWS_CAP", 16), @import("rowtab.zig").seg_max);
+     // past 16 rows: every live slot (TF_DSV41_SLOTS) within the cap, in one pass
+     const live = try @import("sys").environment.read(u32, "TF_DSV41_SLOTS", 1);
+     const most = if (cap > 16) @max(1, @min(live, cap / block)) else maxGroup(block);
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index 9a8fc0ab6a..8a490f7132 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -539,6 +539,6 @@ pub fn batchProjFromEnv() !BatchProj {
+ }
+ 
+ /// The batched projection's most rows: a row window's (rowtab's largest bucket; linear.cu takes up to 128).
+-pub const proj_rows_max = rowtab.buckets[rowtab.buckets.len - 1];
++pub const proj_rows_max = rowtab.seg_max;
+ /// TF_DSV41_DRAFT_BATCH_PROJ=check: rounds whose rows are compared
+ pub const proj_check_rounds = 8;
+diff --git a/zig/src/families/deepseek_v41/env_startup_test.zig b/zig/src/families/deepseek_v41/env_startup_test.zig
+index a0b60e9fab..b73117df86 100644
+--- a/zig/src/families/deepseek_v41/env_startup_test.zig
++++ b/zig/src/families/deepseek_v41/env_startup_test.zig
+@@ -286,14 +286,14 @@ test "DeepSeek strict env: actual rows-cap reader accepts all existing buckets"
+     defer _ = env.unsetenv(name);
+     _ = env.unsetenv(name);
+     try t.expectEqual(@as(u32, 16), try batch.capFromEnv());
+-    for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 }) |rows| {
++    for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128 }) |rows| {
+         var buf: [16]u8 = undefined;
+         const raw = try std.fmt.bufPrint(&buf, "{d}", .{rows});
+         buf[raw.len] = 0;
+         _ = env.setenv(name, buf[0..raw.len :0], 1);
+         try t.expectEqual(rows, try batch.capFromEnv());
+     }
+-    for ([_][:0]const u8{ "0", "9", "63", "65", "bad" }) |raw| {
++    for ([_][:0]const u8{ "0", "9", "63", "65", "127", "129", "bad" }) |raw| {
+         _ = env.setenv(name, raw, 1);
+         try t.expectError(error.InvalidEnvironment, batch.capFromEnv());
+     }
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 00ef962afc..38e476232f 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -165,8 +165,8 @@ test "DeepSeek strict env: every numeric refusal is named, not defaulted or clam
+ test "DeepSeek strict env: layer ranges, row buckets, image, index split and rot fold modes refuse ignored tails" {
+     for ([_][]const u8{ "0-0", "0-24", "1-2" }) |raw| try check("TF_DSV41_LAYERS", raw, true);
+     for ([_][]const u8{ "0", "0-1-tail", "0--1", "2-1", "a-b" }) |raw| try check("TF_DSV41_LAYERS", raw, false);
+-    for ([_][]const u8{ "1", "2", "3", "4", "5", "6", "7", "8", "12", "16", "24", "32", "48", "64" }) |raw| try check("TF_DSV41_ROWS_CAP", raw, true);
+-    for ([_][]const u8{ "0", "9", "11", "17", "25", "49", "65", "bad" }) |raw| try check("TF_DSV41_ROWS_CAP", raw, false);
++    for ([_][]const u8{ "1", "2", "3", "4", "5", "6", "7", "8", "12", "16", "24", "32", "48", "64", "96", "128" }) |raw| try check("TF_DSV41_ROWS_CAP", raw, true);
++    for ([_][]const u8{ "0", "9", "11", "17", "25", "49", "65", "97", "129", "256", "bad" }) |raw| try check("TF_DSV41_ROWS_CAP", raw, false);
+     for ([_][]const u8{ "native", " native ", "0" }) |raw| try check("TF_DSV41_IMAGES", raw, true);
+     for ([_][]const u8{ "nativee", "1" }) |raw| try check("TF_DSV41_IMAGES", raw, false);
+     for ([_][]const u8{ "0", "off", "auto", "AUTO", " 1 ", "on" }) |raw| try check("TF_DSV41_IDX_SPLIT", raw, true);
+@@ -177,9 +177,9 @@ test "DeepSeek strict env: layer ranges, row buckets, image, index split and rot
+ 
+ test "DeepSeek strict env: the row-cap list is exactly the batch's buckets" {
+     const only = e.rule("TF_DSV41_ROWS_CAP").only;
+-    for (1..65) |n| {
++    for (1..@import("rowtab.zig").rows_max + 2) |n| {
+         const rows: u32 = @intCast(n);
+-        try t.expectEqual(@import("rowtab.zig").bucketRows(rows, 64) == rows, std.mem.indexOfScalar(u64, only, n) != null);
++        try t.expectEqual(@import("rowtab.zig").bucketRows(rows, @import("rowtab.zig").rows_max) == rows, std.mem.indexOfScalar(u64, only, n) != null);
+     }
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/grammar_gpu.zig b/zig/src/families/deepseek_v41/grammar_gpu.zig
+index 401d3f4d6a..e2eba2151a 100644
+--- a/zig/src/families/deepseek_v41/grammar_gpu.zig
++++ b/zig/src/families/deepseek_v41/grammar_gpu.zig
+@@ -6,13 +6,16 @@ const fwd = @import("forward.zig");
+ const iface = @import("draft/iface.zig");
+ const partition = @import("partition.zig");
+ const ph = @import("phases.zig");
++const rowtab = @import("rowtab.zig");
+ const Allocator = std.mem.Allocator;
+ 
+ /// One "w.logits" row's allowed tokens for the next picks: token t is bit t % 32 of word t / 32 (lanes/grammar.zig).
+ pub const Row = struct { row: u32, bits: []const u32 };
+ 
+-/// The most masked rows one forward stages (a row window's).
+-pub const max_rows = 64;
++/// The most masked rows one forward stages (a row window's at TF_DSV41_ROWS_CAP 128).
++pub const max_rows = rowtab.rows_max;
++/// The pinned rows a forward of at most 64 rows needs: Masks holds max(this, the row cap).
++pub const pinned_rows = 64;
+ 
+ /// The rows the next picks mask, as rank 0 staged them and its followers received them.
+ pub const Staged = struct {
+@@ -165,15 +168,17 @@ pub const Masks = struct {
+     width: u32, // its columns: a "w.logits" row
+     st: Staged = .{},
+     msg: std.ArrayList(i64) = .empty,
+-    host: cuda.HostBuffer, // max_rows rows: a staged row's slot is its place in the staged list
++    host: cuda.HostBuffer, // `rows` rows: a staged row's slot is its place in the staged list
++    rows: u32,
+ 
+-    /// Every rank, at load: the forward's grammar hook over this rank's part of the vocabulary, its pinned rows.
+-    pub fn init(gpa: Allocator, f: *fwd.Forward) !*Masks {
++    /// Every rank, at load: the grammar hook over this rank's vocabulary part, pinned rows for `rows_cap` (>= 64).
++    pub fn init(gpa: Allocator, f: *fwd.Forward, rows_cap: u32) !*Masks {
++        const rows: u32 = @min(@max(pinned_rows, rows_cap), max_rows);
+         const part = try partition.share(f.cfg.vocab, f.comm.rank(), f.comm.world());
+-        var host = try cuda.HostBuffer.alloc(f.runner.d, max_rows * 4 * @as(usize, part.len));
++        var host = try cuda.HostBuffer.alloc(f.runner.d, rows * 4 * @as(usize, part.len));
+         errdefer host.free();
+         const x = try gpa.create(Masks);
+-        x.* = .{ .gpa = gpa, .f = f, .lo = part.lo, .width = part.len, .host = host };
++        x.* = .{ .gpa = gpa, .f = f, .lo = part.lo, .width = part.len, .host = host, .rows = rows };
+         f.grammar = .{ .ptr = x, .follow = follow, .apply = apply };
+         return x;
+     }
+@@ -194,6 +199,7 @@ pub const Masks = struct {
+     pub fn stage(x: *Masks, rows: []const Row) !void {
+         const had = x.st.count() > 0;
+         try x.st.set(x.gpa, rows);
++        if (x.st.count() > x.rows) return error.InvalidGrammarMasks;
+         if (!had and x.st.count() == 0) return;
+         if (!x.f.leads()) return;
+         try x.st.encode(x.gpa, &x.msg);
+@@ -203,6 +209,7 @@ pub const Masks = struct {
+     fn follow(ptr: *anyopaque, msg: []const i64) anyerror!void {
+         const x = self(ptr);
+         try x.st.decode(x.gpa, msg);
++        if (x.st.count() > x.rows) return error.BadPlan;
+     }
+ 
+     /// Before a pick of rows [row0, row0 + n): the staged rows there, masked once in the pinned copy and written back.
+diff --git a/zig/src/families/deepseek_v41/grammar_gpu_test.zig b/zig/src/families/deepseek_v41/grammar_gpu_test.zig
+index bfe6d0b56d..095571ec38 100644
+--- a/zig/src/families/deepseek_v41/grammar_gpu_test.zig
++++ b/zig/src/families/deepseek_v41/grammar_gpu_test.zig
+@@ -54,7 +54,7 @@ test "malformed masks and messages are refused before anything changes" {
+     try std.testing.expectError(error.InvalidGrammarMasks, st.set(gpa, &.{ .{ .row = 0, .bits = &.{1} }, .{ .row = 1, .bits = &.{ 1, 2 } } }));
+     try std.testing.expectEqual(@as(usize, 1), st.count()); // the earlier rows stay staged
+     const op = @import("forward.zig").Forward.op_grammar;
+-    for ([_][]const i64{ &.{op}, &.{ op, 1, 0 }, &.{ op, 1, 2, 0 }, &.{ op, 1, 2, -1, 5 }, &.{ op, 65, 1 } }) |m| try std.testing.expectError(error.BadPlan, st.decode(gpa, m));
++    for ([_][]const i64{ &.{op}, &.{ op, 1, 0 }, &.{ op, 1, 2, 0 }, &.{ op, 1, 2, -1, 5 }, &.{ op, 129, 1 } }) |m| try std.testing.expectError(error.BadPlan, st.decode(gpa, m));
+     try std.testing.expectEqual(@as(usize, 1), st.count());
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index e5fdf59c9b..8fa8010618 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -185,8 +185,8 @@ pub const mhc = struct {
+     pub const NT = 128;
+     pub const MAXR = 16;
+     pub const ROWB = 128;
+-    /// coef_kernel is a CTA a row: TF_DSV41_MHC_PFDEC launches it past MAXR, up to a decode window's 64 rows
+-    pub const COEF_ROWS = 64;
++    /// coef_kernel is a CTA a row: TF_DSV41_MHC_PFDEC launches it past MAXR, up to a decode window's 128 rows
++    pub const COEF_ROWS = 128;
+ 
+     pub const Args = extern struct {
+         x: u64 = 0,
+diff --git a/zig/src/families/deepseek_v41/rows_test.zig b/zig/src/families/deepseek_v41/rows_test.zig
+index f85812f0b2..8f801264c2 100644
+--- a/zig/src/families/deepseek_v41/rows_test.zig
++++ b/zig/src/families/deepseek_v41/rows_test.zig
+@@ -254,12 +254,12 @@ test "row mode: split KV's dense exchange reads the stacked split table; a union
+     try testing.expect(n.dense > 0);
+     const big = try block.emit(a, &cfg, &w, o, &backbone, 24, 2040, true);
+     try testing.expectError(error.UnionInRows, rowmode.transform(a, big, 24, .{ .slots = S, .rmax = 64, .pts = pts }));
+-    // a row window past 16 rows (4 slots' verify windows, TF_DSV41_ROWS_CAP 64) exchanges dense
++    // a row window past 16 rows (4 slots' verify windows, TF_DSV41_ROWS_CAP 64 / 128) exchanges dense
+     var ro = o;
+     ro.rows = true;
+-    for ([_]u32{ 17, 24, 64 }) |R| {
++    for ([_]u32{ 17, 24, 64, 96, 128 }) |R| {
+         const wide = try block.emit(a, &cfg, &w, ro, &backbone, R, 2040, true);
+-        const wrows = try rowmode.transform(a, wide, R, .{ .slots = S, .rmax = 64, .pts = pts });
++        const wrows = try rowmode.transform(a, wide, R, .{ .slots = S, .rmax = rowtab.rows_max, .pts = pts });
+         var dense: usize = 0;
+         for (wrows) |c| {
+             try testing.expect(!std.mem.eql(u8, c.name, "glue.kx_union"));
+@@ -395,7 +395,7 @@ test "row mode at 1M: buckets past 16 rows run backend._blocked's 16-row blocks
+     const o = servedOptions(limit);
+     const pts = o.pool.?.pts;
+     // these programs' table holds R rows (rmax = R, countsOf)
+-    for ([_]u32{ 24, 32, 48, 64 }) |R| {
++    for ([_]u32{ 24, 32, 48, 64, 96, 128 }) |R| {
+         const one = try block.emit(a, &cfg, &w, o, &backbone, R, limit - R, true);
+         // the blocks: 16 rows each, every one scoring the limit's keys, POS = the block's rows
+         var blocks: usize = 0;
+diff --git a/zig/src/families/deepseek_v41/rowtab.zig b/zig/src/families/deepseek_v41/rowtab.zig
+index 3cc4f5d23c..afacf18c77 100644
+--- a/zig/src/families/deepseek_v41/rowtab.zig
++++ b/zig/src/families/deepseek_v41/rowtab.zig
+@@ -2,9 +2,15 @@
+ 
+ const std = @import("std");
+ 
+-pub const buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 };
+-/// rows a slot's window holds at most: the largest bucket (Hybrid Spark's and the copy drafter's 64-row windows)
+-pub const seg_max = buckets[buckets.len - 1];
++pub const buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128 };
++/// rows one forward holds at most: the largest bucket (TF_DSV41_ROWS_CAP 128, several slots' windows)
++pub const rows_max = buckets[buckets.len - 1];
++/// rows a slot's window holds at most (Hybrid Spark's and the copy drafter's 64-row windows), below rows_max
++pub const seg_max = 64;
++
++comptime {
++    std.debug.assert(std.mem.indexOfScalar(u32, &buckets, seg_max) != null and seg_max <= rows_max);
++}
+ pub const Col = enum(u32) { ids, pos, rslot, wslot, prev, src };
+ pub const ncol = 6;
+ 
+@@ -147,6 +153,10 @@ test "rowtab: buckets and the largest bucket a cap allows" {
+     try testing.expectEqual(@as(?u32, 64), bucketRows(49, 64));
+     try testing.expectEqual(@as(?u32, null), bucketRows(65, 64));
+     try testing.expectEqual(@as(?u32, null), bucketRows(17, 16));
++    try testing.expectEqual(@as(?u32, 96), bucketRows(65, 128));
++    try testing.expectEqual(@as(?u32, 128), bucketRows(97, 128));
++    try testing.expectEqual(@as(?u32, null), bucketRows(97, 96));
++    try testing.expectEqual(@as(?u32, null), bucketRows(129, 128));
+ }
+ 
+ test "rowtab: the plan of a mix as Python's plan_rows (padding mirrors the last real row and writes nothing)" {
+@@ -234,6 +244,26 @@ test "rowtab: one slot's 17..64-row window checks, plans and packs whole under a
+     }
+ }
+ 
++test "rowtab: a 128-row cap packs 32 slots' windows into one forward, each window still at most 64 rows" {
++    try testing.expectEqual(@as(u32, 128), rows_max);
++    var mix: [32]Seg = undefined;
++    for (&mix, 0..) |*m, i| m.* = .{ .slot = @intCast(i), .start = 100, .rows = 4 };
++    try check(&mix, 32, 4096);
++    var out: [32][2]usize = undefined;
++    try testing.expectEqual(@as(usize, 1), try pack(&mix, 128, &out));
++    try testing.expectEqual([2]usize{ 0, 32 }, out[0]);
++    try testing.expectEqual(@as(usize, 2), try pack(&mix, 64, &out));
++    const rmax = 128;
++    var t: [ncol * rmax]i64 = undefined;
++    var r32: [rmax]i32 = undefined;
++    var ids: [rmax]u32 = undefined;
++    for (&ids, 0..) |*d, i| d.* = @intCast(i);
++    try plan(mix[0..25], ids[0..100], bucketRows(100, rmax).?, rmax, 32, &t, &r32);
++    try testing.expectEqual(@as(i64, -1), t[@backingInt(Col.wslot) * rmax + 127]);
++    try testing.expectEqual(@as(i64, 24), t[@backingInt(Col.wslot) * rmax + 99]);
++    try testing.expectError(error.SegmentRows, check(&.{.{ .slot = 0, .start = 0, .rows = 65 }}, 4, 4096));
++}
++
+ test "rowtab: the device table's layout" {
+     try testing.expectEqual(@as(usize, 8 * 6 * 64 + 4 * 64), tableBytes(64));
+     try testing.expectEqual(@as(usize, 512), colOffset(.pos, 64));
+diff --git a/zig/src/families/deepseek_v41/sampling_gpu.zig b/zig/src/families/deepseek_v41/sampling_gpu.zig
+index 525863126d..217b79e119 100644
+--- a/zig/src/families/deepseek_v41/sampling_gpu.zig
++++ b/zig/src/families/deepseek_v41/sampling_gpu.zig
+@@ -6,6 +6,7 @@ const fwd = @import("forward.zig");
+ const kops = @import("dsv41_kernels").ops;
+ const pipe = @import("sampling_pipe.zig");
+ const Gpu = @import("sampling_dev.zig").Gpu;
++const rowtab = @import("rowtab.zig");
+ 
+ pub const Sampling = pipe.Sampling;
+ pub const Seg = pipe.Pipe.Seg;
+@@ -108,7 +109,7 @@ pub const GpuSampler = struct {
+         if (ns == 0 or ns > max_segments or msg.len != 2 + seg_words * ns) return error.BadPlan;
+         var segs: [max_segments]pipe.Pipe.Seg = undefined;
+         var pos0: [max_segments]?u64 = undefined;
+-        var outs: [64]u32 = undefined;
++        var outs: [rowtab.rows_max]u32 = undefined;
+         var used: usize = 0;
+         for (0..ns) |i| {
+             const w = msg[2 + seg_words * i ..][0..seg_words];
+@@ -246,7 +247,7 @@ pub const GpuSampler = struct {
+         const n: u32 = @intCast(msg[2]);
+         const dev = msg.len == 9;
+         const s: Sampling = .{ .seed = if (dev) @bitCast(msg[7]) else 0, .temperature = @bitCast(msg[3]), .top_k = @intCast(msg[4]), .top_p = @bitCast(msg[5]), .min_p = @bitCast(msg[6]) };
+-        var out: [64]u32 = undefined;
++        var out: [rowtab.rows_max]u32 = undefined;
+         if (n == 0 or n > out.len) return error.BadPlan;
+         try x.run(@intCast(msg[1]), n, s, null, out[0..n], if (dev) @intCast(msg[8]) else null);
+     }
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index c37bdb50be..cd43fea084 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -153,7 +153,9 @@ pub const Served = struct {
+         s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = dsettings, .lane_alloc = lane_alloc, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
+         s.arena = std.heap.ArenaAllocator.init(gpa);
+         const slot_cap: u32 = if (s.x.policy.depth.set.hybrid.enabled) @intCast(s.x.policy.depth.set.hybrid.max_rows) else 16;
+-        s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), slot_cap, slot_cap - 1);
++        // a shared forward's rows: 64 (the cost table's), or the row cap past it
++        const batch_rows: u32 = @max(costs_mod.max_rows, if (m.rows) |b| b.cap else 0);
++        s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), batch_rows), slot_cap, slot_cap - 1);
+         s.x.policy.depth.forward_rows = if (m.rows) |b| b.cap else 16;
+         // Table pricing keeps HTTP == CLI replay; lane allocation and TF_DSV41_DRAFT_TIMED enable live timing.
+         s.cfg.timed = lane_alloc or try @import("sys").environment.read(bool, "TF_DSV41_DRAFT_TIMED", false);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 6bf65f949d..4753299e22 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -99,7 +99,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PREFILL_ADAPT_UP_GIB", .scope = .dsv41, .kind = .real, .trim = " ", .forms = "a finite GiB amount of at least 0" },
+     .{ .name = "TF_DSV41_IMAGES", .scope = .dsv41, .kind = .word, .trim = " ", .words = &.{ "0", "native" }, .forms = "native or 0" },
+     .{ .name = "TF_DSV41_LAYERS", .scope = .dsv41, .kind = .range, .forms = "lo-hi: two whole layer numbers from 0 to 4294967295 with lo <= hi" },
+-    .{ .name = "TF_DSV41_ROWS_CAP", .scope = .dsv41, .kind = .u32, .only = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 }, .forms = "1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48 or 64" },
++    .{ .name = "TF_DSV41_ROWS_CAP", .scope = .dsv41, .kind = .u32, .only = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128 }, .forms = "1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96 or 128" },
+     .{ .name = "TF_DSV41_ROUND_PROF", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 logs DeepSeek-V4.1 Metal decode rounds' host and GPU milliseconds by rows)" },
+     .{ .name = "TF_DSV41_SMALL", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 reads a DeepSeek-V4.1 Metal checkpoint's config at its own small shapes)" },
+     .{ .name = "TF_DSV41_ASSETS", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding DeepSeek-V4.1's Engram token map" },
+-- 
+2.56.0
+

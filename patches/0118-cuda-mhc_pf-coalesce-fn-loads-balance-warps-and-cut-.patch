@@ -1,0 +1,506 @@
+From 51e0f548944664870f32298782a14df1603fe27d Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 13:45:15 +0700
+Subject: [PATCH 118/119] cuda(mhc_pf): coalesce fn loads, balance warps, and
+ cut site_finish_kernel barriers
+
+Coalesce fn weight reads into 64-byte quad loads with L1::no_allocate (plus L2::evict_last on sm_90+) and broadcast via __shfl_sync in strict ascending u = q*4 + src order (0-ULP bit-exact), rotating fw_cur[q] reloads across b iterations for full-tile prefetch without double-buffering registers. Remap mix warps to 0..11 (3/SMSP), place sq_sum in warp 12 and collapse in warps 13..14, and fuse POST=1 store_tile directly into warps 14..15 to remove gs (1,088 B; 97,664 <= 98,752 B contract SMEM) and the second per-tile __syncthreads() (82 -> 42 dynamic barriers/CTA).
+---
+ .../cuda/deepseek_v41/mhc_pf_fused.cuh        | 392 ++++++++++--------
+ 1 file changed, 226 insertions(+), 166 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/mhc_pf_fused.cuh b/zig/kernels/cuda/deepseek_v41/mhc_pf_fused.cuh
+index 8501ac9525..63de0f7101 100644
+--- a/zig/kernels/cuda/deepseek_v41/mhc_pf_fused.cuh
++++ b/zig/kernels/cuda/deepseek_v41/mhc_pf_fused.cuh
+@@ -14,13 +14,12 @@ struct Lay {
+     static constexpr int CS = BM * D * 2;
+     static constexpr int PSM = 3 * NB * NP * 4;
+     static constexpr int XS = XS_ELEMS * 2;
+-    static constexpr int GS = BM * PB_X * 2;
+     static constexpr int MX = BM * 32 * 4;
+-    static constexpr int BYTES = CS + PSM + 2 * XS + GS;
++    static constexpr int BYTES = CS + PSM + 2 * XS;
+ };
+-static_assert(Lay::BYTES == 98752 && Lay::BYTES <= 101376, "site_finish_kernel exceeds 99 KiB opt-in SMEM");
++static_assert(Lay::BYTES == 97664 && Lay::BYTES <= 98752, "site_finish_kernel exceeds contract SMEM");
+ static_assert(Lay::MX <= Lay::XS, "scratch overlay sizes");
+-static_assert(Lay::CS % 16 == 0 && Lay::PSM % 16 == 0 && Lay::XS % 16 == 0 && Lay::GS % 16 == 0, "16B align");
++static_assert(Lay::CS % 16 == 0 && Lay::PSM % 16 == 0 && Lay::XS % 16 == 0, "16B align");
+ 
+ __device__ __forceinline__ uint4 ld_cs(const void* p) {
+     uint4 r;
+@@ -47,12 +46,15 @@ __device__ __forceinline__ uint64_t ld_fn_pol() {
+ __device__ __forceinline__ uint4 ld_fn(const void* p, uint64_t pol) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+     uint4 r;
+-    asm("ld.global.nc.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
++    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+         : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p), "l"(pol));
+     return r;
+ #else
+     (void)pol;
+-    return __ldg(reinterpret_cast<const uint4*>(p));
++    uint4 r;
++    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
++        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
++    return r;
+ #endif
+ }
+ 
+@@ -102,13 +104,10 @@ __device__ __forceinline__ void load_g_sum(const void* g, long long gr, const vo
+     for (int k = 0; k < 8; ++k) br[k] = bfr(br[k]);
+ }
+ 
+-__device__ __forceinline__ uint4 sum_g2_bf16(const uint4 a, const uint4 b) {
+-    float fa[8], fb[8], br[8];
+-    widen8(a, fa);
+-    widen8(b, fb);
+-#pragma unroll
+-    for (int k = 0; k < 8; ++k) br[k] = bfr(__fadd_rn(fa[k], fb[k]));
+-    return pack8(br);
++__device__ __forceinline__ uint32_t sum_g2_pair(uint32_t a, uint32_t b) {
++    const uint32_t lo = bfbits(__fadd_rn(__uint_as_float(a << 16), __uint_as_float(b << 16)));
++    const uint32_t hi = bfbits(__fadd_rn(__uint_as_float(a & 0xffff0000u), __uint_as_float(b & 0xffff0000u)));
++    return lo | (hi << 16);
+ }
+ 
+ __device__ __forceinline__ void post1_raw(const float* post, const float* comb, int r, int i,
+@@ -173,6 +172,41 @@ __device__ __forceinline__ void coefs_of(const float* base, const float* scale,
+     if (store) ocomb[r * 16 + e] = cm;
+ }
+ 
++__device__ __forceinline__ uint32_t post_pair(uint32_t x0, uint32_t x1, uint32_t x2, uint32_t x3,
++                                              uint32_t bv, float p, float c0, float c1, float c2, float c3) {
++    const float m0 = __fadd_rn(__fadd_rn(__fadd_rn(__fmul_rn(c0, __uint_as_float(x0 << 16)),
++                                                   __fmul_rn(c1, __uint_as_float(x1 << 16))),
++                                         __fmul_rn(c2, __uint_as_float(x2 << 16))),
++                               __fmul_rn(c3, __uint_as_float(x3 << 16)));
++    const float m1 = __fadd_rn(__fadd_rn(__fadd_rn(__fmul_rn(c0, __uint_as_float(x0 & 0xffff0000u)),
++                                                   __fmul_rn(c1, __uint_as_float(x1 & 0xffff0000u))),
++                                         __fmul_rn(c2, __uint_as_float(x2 & 0xffff0000u))),
++                               __fmul_rn(c3, __uint_as_float(x3 & 0xffff0000u)));
++    return bfbits(__fadd_rn(__fmul_rn(p, __uint_as_float(bv << 16)), m0)) |
++           (bfbits(__fadd_rn(__fmul_rn(p, __uint_as_float(bv & 0xffff0000u)), m1)) << 16);
++}
++
++__device__ __forceinline__ uint32_t coll_pair(uint32_t x0, uint32_t x1, uint32_t x2, uint32_t x3,
++                                              float q0, float q1, float q2, float q3) {
++    const float m0 = __fadd_rn(__fadd_rn(__fadd_rn(__fmul_rn(q0, __uint_as_float(x0 << 16)),
++                                                   __fmul_rn(q1, __uint_as_float(x1 << 16))),
++                                         __fmul_rn(q2, __uint_as_float(x2 << 16))),
++                               __fmul_rn(q3, __uint_as_float(x3 << 16)));
++    const float m1 = __fadd_rn(__fadd_rn(__fadd_rn(__fmul_rn(q0, __uint_as_float(x0 & 0xffff0000u)),
++                                                   __fmul_rn(q1, __uint_as_float(x1 & 0xffff0000u))),
++                                         __fmul_rn(q2, __uint_as_float(x2 & 0xffff0000u))),
++                               __fmul_rn(q3, __uint_as_float(x3 & 0xffff0000u)));
++    return bfbits(m0) | (bfbits(m1) << 16);
++}
++
++__device__ __forceinline__ uint32_t tap_pair(uint32_t x0, uint32_t x1, uint32_t x2, uint32_t x3) {
++    const float s0 = __fadd_rn(__fadd_rn(__fadd_rn(__uint_as_float(x0 << 16), __uint_as_float(x1 << 16)),
++                                         __uint_as_float(x2 << 16)), __uint_as_float(x3 << 16));
++    const float s1 = __fadd_rn(__fadd_rn(__fadd_rn(__uint_as_float(x0 & 0xffff0000u), __uint_as_float(x1 & 0xffff0000u)),
++                                         __uint_as_float(x2 & 0xffff0000u)), __uint_as_float(x3 & 0xffff0000u));
++    return bfbits(__fmul_rn(s0, 0.25f)) | (bfbits(__fmul_rn(s1, 0.25f)) << 16);
++}
++
+ }  // namespace fused
+ 
+ struct FusedArgs {
+@@ -202,6 +236,53 @@ struct PostArgs {
+ };
+ static_assert(sizeof(PostArgs) == 80, "PostArgs ABI size");
+ 
++namespace fused {
++template <bool POST>
++__device__ __forceinline__ void store_tile(uint16_t* xs_dst, const FusedArgs& a, bool g_fast, uint64_t pol,
++                                           bool lok, int lrl, int lq, int lr, int b_off,
++                                           const uint4 (&xv)[4], uint4 g0v, uint4 g1v) {
++    if (lok) {
++        if constexpr (POST) {
++            uint4 bv;
++            if (g_fast) {
++                bv = make_uint4(sum_g2_pair(g0v.x, g1v.x), sum_g2_pair(g0v.y, g1v.y),
++                                sum_g2_pair(g0v.z, g1v.z), sum_g2_pair(g0v.w, g1v.w));
++            } else {
++                float br[8];
++                load_g_sum(a.g, a.gr, a.g1, a.world, a.gbf16 != 0, pol, lr, b_off + lq * 8, br);
++                bv = pack8(br);
++            }
++            uint16_t* xo = a.xout + static_cast<long long>(lr) * 4 * D + b_off + lq * 8;
++#pragma unroll 1
++            for (int ss = 0; ss < 4; ++ss) {
++                const float p = __ldg(a.post + lr * 4 + ss);
++                const float c0 = __ldg(a.comb + lr * 16 + ss), c1 = __ldg(a.comb + lr * 16 + 4 + ss);
++                const float c2 = __ldg(a.comb + lr * 16 + 8 + ss), c3 = __ldg(a.comb + lr * 16 + 12 + ss);
++                const uint4 yv = make_uint4(
++                    post_pair(xv[0].x, xv[1].x, xv[2].x, xv[3].x, bv.x, p, c0, c1, c2, c3),
++                    post_pair(xv[0].y, xv[1].y, xv[2].y, xv[3].y, bv.y, p, c0, c1, c2, c3),
++                    post_pair(xv[0].z, xv[1].z, xv[2].z, xv[3].z, bv.z, p, c0, c1, c2, c3),
++                    post_pair(xv[0].w, xv[1].w, xv[2].w, xv[3].w, bv.w, p, c0, c1, c2, c3));
++                st_cs(xo + ss * D, yv);
++                *reinterpret_cast<uint4*>(xs_dst + (ss * BM + lrl) * PB_X + lq * 8) = yv;
++            }
++        } else {
++            (void)a; (void)g_fast; (void)pol; (void)lr; (void)b_off; (void)g0v; (void)g1v;
++#pragma unroll
++            for (int ss = 0; ss < 4; ++ss) {
++                *reinterpret_cast<uint4*>(xs_dst + (ss * BM + lrl) * PB_X + lq * 8) = xv[ss];
++            }
++        }
++    } else {
++        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
++#pragma unroll
++        for (int ss = 0; ss < 4; ++ss) {
++            *reinterpret_cast<uint4*>(xs_dst + (ss * BM + lrl) * PB_X + lq * 8) = z;
++        }
++    }
++}
++}  // namespace fused
++
+ template <bool POST, int COLL, bool TAP>
+ __global__ void __launch_bounds__(fused::NT, 1) site_finish_kernel(const FusedArgs a) {
+     extern __shared__ __align__(16) unsigned char sm[];
+@@ -209,55 +290,58 @@ __global__ void __launch_bounds__(fused::NT, 1) site_finish_kernel(const FusedAr
+     float* psm = reinterpret_cast<float*>(sm + fused::Lay::CS);
+     uint16_t* xs0 = reinterpret_cast<uint16_t*>(sm + fused::Lay::CS + fused::Lay::PSM);
+     uint16_t* xs1 = xs0 + fused::XS_ELEMS;
+-    uint16_t* gs = xs1 + fused::XS_ELEMS;
+ 
+     const int t = threadIdx.x;
++    const int warp = t >> 5;
++    const int lane = t & 31;
+     const int r0 = static_cast<int>(blockIdx.x) * fused::BM;
+     const int R = a.R;
+     const uint64_t pol = tf_common::ld_nc_evict_pol();
+     const uint64_t pol_fn = fused::ld_fn_pol();
+     const uint16_t* fn_base = static_cast<const uint16_t*>(a.fn);
+ 
+-    const int as = t >> 6;
+-    const int arl = (t >> 4) & 3;
+-    const int aq = t & 15;
+-    const int ar = r0 + arl;
+-    const bool aok = (t < 256) && (ar < R);
+-    const int xs_off = (as * fused::BM + arl) * fused::PB_X + aq * 8;
+-    const long long x_row = static_cast<long long>(ar) * a.xs + as * D + aq * 8;
+-    const long long xo_row = static_cast<long long>(ar) * 4 * D + as * D + aq * 8;
+-
+-    const int gt = t - 256;
+-    const int grl = (gt >> 4) & 3;
+-    const int gq = gt & 15;
+-    const int gr = r0 + grl;
+-    const bool gok = POST && (t >= 256) && (t < 320) && (gr < R);
++    const int mj = warp / 3;
++    const int mbk = (warp - mj * 3) * 8 + (lane >> 2);
++    const int mbrl = lane & 3;
++    const int mti = mbk * 4 + mbrl;
++    const int quad = lane & ~3;
++    const uint16_t* fr_base = fn_base + (static_cast<long long>(mbk) * 4 + mj) * D + mbrl * 8;
++
++    const int lt = t - 448;
++    const int lrl = (lt >> 4) & 3;
++    const int lq = lt & 15;
++    const int lr = r0 + lrl;
++    const bool lok = (warp >= 14) && (lr < R);
+     const bool g_fast = POST && (a.gbf16 != 0) && (a.g1 != nullptr || a.world == 2);
+-    const uint16_t* g0_row = static_cast<const uint16_t*>(a.g) + static_cast<long long>(gr) * D + gq * 8;
+-    const uint16_t* g1_row = (a.g1 != nullptr)
+-        ? (static_cast<const uint16_t*>(a.g1) + static_cast<long long>(gr) * D + gq * 8)
+-        : (g0_row + a.gr);
+-    const int gs_off = grl * fused::PB_X + gq * 8;
+-
+-    const int j = t >> 7;
+-    const int ti = t & 127;
+-    const int brl = ti & 3;
+-    const int bk = ti >> 2;
+-
+-    if (t < 256) {
+-        *reinterpret_cast<uint4*>(xs0 + xs_off) = aok ? fused::ld_cs(a.x + x_row) : make_uint4(0u, 0u, 0u, 0u);
+-    } else if constexpr (POST) {
+-        if (gok) {
+-            if (g_fast) {
+-                const uint4 v0 = tf_common::ld_nc_evict(reinterpret_cast<const uint4*>(g0_row), pol);
+-                const uint4 v1 = tf_common::ld_nc_evict(reinterpret_cast<const uint4*>(g1_row), pol);
+-                *reinterpret_cast<uint4*>(gs + gs_off) = fused::sum_g2_bf16(v0, v1);
+-            } else {
+-                float br[8];
+-                fused::load_g_sum(a.g, a.gr, a.g1, a.world, a.gbf16 != 0, pol, gr, gq * 8, br);
+-                *reinterpret_cast<uint4*>(gs + gs_off) = pack8(br);
++    const long long x_lrow = static_cast<long long>(lr) * a.xs + lq * 8;
++
++    const int ct = t - 416;
++    const int crl = (ct >> 4) & 3;
++    const int cq = ct & 15;
++    const int cr = r0 + crl;
++
++    uint4 fw_cur[4];
++    if (warp < 12) {
++#pragma unroll
++        for (int q = 0; q < 4; ++q) fw_cur[q] = fused::ld_fn(fr_base + q * 32, pol_fn);
++    } else if (warp >= 14) {
++        uint4 xv0[4];
++        uint4 g0v = make_uint4(0u, 0u, 0u, 0u), g1v = make_uint4(0u, 0u, 0u, 0u);
++        if (lok) {
++#pragma unroll
++            for (int ss = 0; ss < 4; ++ss) xv0[ss] = fused::ld_cs(a.x + x_lrow + ss * D);
++            if constexpr (POST) {
++                if (g_fast) {
++                    const uint16_t* g0p = static_cast<const uint16_t*>(a.g) + static_cast<long long>(lr) * D + lq * 8;
++                    const uint16_t* g1p = (a.g1 != nullptr)
++                        ? (static_cast<const uint16_t*>(a.g1) + static_cast<long long>(lr) * D + lq * 8)
++                        : (g0p + a.gr);
++                    g0v = tf_common::ld_nc_evict(reinterpret_cast<const uint4*>(g0p), pol);
++                    g1v = tf_common::ld_nc_evict(reinterpret_cast<const uint4*>(g1p), pol);
++                }
+             }
+         }
++        fused::store_tile<POST>(xs0, a, g_fast, pol, lok, lrl, lq, lr, 0, xv0, g0v, g1v);
+     }
+     __syncthreads();
+ 
+@@ -267,138 +351,106 @@ __global__ void __launch_bounds__(fused::NT, 1) site_finish_kernel(const FusedAr
+ #pragma unroll 1
+     for (int b = 0; b < NB; ++b) {
+         const bool has_next = (b + 1) < NB;
+-        uint4 xv_nxt = make_uint4(0u, 0u, 0u, 0u);
+-        uint4 g0_nxt = make_uint4(0u, 0u, 0u, 0u);
+-        uint4 g1_nxt = make_uint4(0u, 0u, 0u, 0u);
+-        if (has_next) {
+-            if (aok) xv_nxt = fused::ld_cs(a.x + x_row + (b + 1) * CB);
+-            if constexpr (POST) {
+-                if (gok && g_fast) {
+-                    const int nxt = (b + 1) * CB;
+-                    g0_nxt = tf_common::ld_nc_evict(reinterpret_cast<const uint4*>(g0_row + nxt), pol);
+-                    g1_nxt = tf_common::ld_nc_evict(reinterpret_cast<const uint4*>(g1_row + nxt), pol);
+-                }
+-            }
+-        }
++        const int nxt_off = (b + 1) * CB;
++        uint16_t* xs_use = (b & 1) == 0 ? xs0 : xs1;
++        uint16_t* xs_nxt = (b & 1) == 0 ? xs1 : xs0;
+ 
+-        uint16_t* xs_use;
+-        if constexpr (POST) {
+-            if (t < 256) {
+-                uint4 yv = make_uint4(0u, 0u, 0u, 0u);
+-                if (aok) {
+-                    float x[4][8], br[8], y[8];
+-#pragma unroll
+-                    for (int ss = 0; ss < 4; ++ss) {
+-                        widen8(*reinterpret_cast<const uint4*>(xs0 + (ss * fused::BM + arl) * fused::PB_X + aq * 8),
+-                               x[ss]);
+-                    }
+-                    widen8(*reinterpret_cast<const uint4*>(gs + arl * fused::PB_X + aq * 8), br);
+-                    fused::post1_raw(a.post, a.comb, ar, as, br, x, y);
+-                    yv = pack8(y);
+-                    fused::st_cs(a.xout + xo_row + b * CB, yv);
+-                }
+-                *reinterpret_cast<uint4*>(xs1 + xs_off) = yv;
+-            }
+-            __syncthreads();
+-            xs_use = xs1;
+-        } else {
+-            xs_use = (b & 1) == 0 ? xs0 : xs1;
+-        }
+-
+-        if (bk < NMIX) {
+-            const uint16_t* vr = xs_use + (j * fused::BM + brl) * fused::PB_X;
+-            const uint16_t* fr = fn_base + (static_cast<long long>(bk) * 4 + j) * D + b * CB;
++        if (warp < 12) {
++            const uint16_t* vr = xs_use + (mj * fused::BM + mbrl) * fused::PB_X;
+             float acc = 0.0f;
+-#pragma unroll 1
+-            for (int kh = 0; kh < 2; ++kh) {
+-                uint4 fw[8];
+ #pragma unroll
+-                for (int u = 0; u < 8; ++u) fw[u] = fused::ld_fn(fr + (kh * 8 + u) * 8, pol_fn);
++            for (int q = 0; q < 4; ++q) {
++                const uint4 fq = fw_cur[q];
++                if (has_next) fw_cur[q] = fused::ld_fn(fr_base + nxt_off + q * 32, pol_fn);
+ #pragma unroll
+-                for (int u = 0; u < 8; ++u) {
++                for (int src = 0; src < 4; ++src) {
++                    const int peer = quad | src;
++                    const uint4 w4 = make_uint4(__shfl_sync(0xffffffffu, fq.x, peer),
++                                                __shfl_sync(0xffffffffu, fq.y, peer),
++                                                __shfl_sync(0xffffffffu, fq.z, peer),
++                                                __shfl_sync(0xffffffffu, fq.w, peer));
+                     float v[8], w[8];
+-                    widen8(*reinterpret_cast<const uint4*>(vr + (kh * 8 + u) * 8), v);
+-                    widen8(fw[u], w);
++                    widen8(*reinterpret_cast<const uint4*>(vr + (q * 4 + src) * 8), v);
++                    widen8(w4, w);
+ #pragma unroll
+                     for (int i = 0; i < 8; ++i) acc = __fmaf_rn(v[i], w[i], acc);
+                 }
+             }
+-            if (j == 0) sum0 = __fadd_rn(sum0, acc);
+-            else psm[((j - 1) * NB + b) * fused::NP + ti] = acc;
+-        } else if (bk == NMIX || (bk == NMIX + 1 && j == 0 && b > 0)) {
+-            const uint16_t* sr = (bk == NMIX)
+-                ? (xs_use + (j * fused::BM + brl) * fused::PB_X)
+-                : (cs + brl * D + (b - 1) * CB);
+-            const float acc = fused::sq_sum_128(sr);
+-            if (bk == NMIX) {
+-                if (j == 0) sum0 = __fadd_rn(sum0, acc);
+-                else psm[((j - 1) * NB + b) * fused::NP + ti] = acc;
+-            } else {
+-                ssc = __fadd_rn(ssc, acc);
++            if (mj == 0) sum0 = __fadd_rn(sum0, acc);
++            else psm[((mj - 1) * NB + b) * fused::NP + mti] = acc;
++        } else if (warp == 12) {
++            const int sbrl = lane & 3;
++            const int sj = lane >> 2;
++            if (lane < 16 || (lane < 20 && b > 0)) {
++                const uint16_t* sr = (lane < 16)
++                    ? (xs_use + (sj * fused::BM + sbrl) * fused::PB_X)
++                    : (cs + sbrl * D + (b - 1) * CB);
++                const float acc = fused::sq_sum_128(sr);
++                if (lane < 16) {
++                    if (sj == 0) sum0 = __fadd_rn(sum0, acc);
++                    else psm[((sj - 1) * NB + b) * fused::NP + 96 + sbrl] = acc;
++                } else {
++                    ssc = __fadd_rn(ssc, acc);
++                }
+             }
+-        } else if (bk >= NMIX + 2 && bk < NMIX + 6) {
+-            const int cq = j * 4 + (bk - (NMIX + 2));
+-            const int col = b * CB + cq * 8;
+-            const int cr = r0 + brl;
+-            uint4 cp = make_uint4(0u, 0u, 0u, 0u);
+-            if (cr < R) {
+-                if constexpr (COLL == 2 || (POST && TAP)) {
+-                    float x[4][8];
+-#pragma unroll
+-                    for (int ss = 0; ss < 4; ++ss) {
+-                        widen8(*reinterpret_cast<const uint4*>(xs_use + (ss * fused::BM + brl) * fused::PB_X + cq * 8),
+-                               x[ss]);
+-                    }
+-                    if constexpr (COLL == 2) {
+-                        const float q0 = __ldg(a.pre + cr * 4), q1 = __ldg(a.pre + cr * 4 + 1);
+-                        const float q2 = __ldg(a.pre + cr * 4 + 2), q3 = __ldg(a.pre + cr * 4 + 3);
+-                        float cv[8];
+-#pragma unroll
+-                        for (int k = 0; k < 8; ++k) {
+-                            cv[k] = bfr(__fadd_rn(__fadd_rn(__fadd_rn(__fmul_rn(q0, x[0][k]), __fmul_rn(q1, x[1][k])),
+-                                                            __fmul_rn(q2, x[2][k])), __fmul_rn(q3, x[3][k])));
+-                        }
+-                        cp = pack8(cv);
+-                    } else {
+-                        cp = *reinterpret_cast<const uint4*>(xs_use + brl * fused::PB_X + cq * 8);
+-                    }
+-                    if constexpr (POST && TAP) {
+-                        float tp[8];
++        } else {
++            uint4 xv_nxt[4];
++            uint4 g0_nxt = make_uint4(0u, 0u, 0u, 0u), g1_nxt = make_uint4(0u, 0u, 0u, 0u);
++            if (has_next && lok) {
+ #pragma unroll
+-                        for (int k = 0; k < 8; ++k) {
+-                            tp[k] = bfr(__fmul_rn(__fadd_rn(__fadd_rn(__fadd_rn(x[0][k], x[1][k]), x[2][k]), x[3][k]),
+-                                                  0.25f));
+-                        }
+-                        fused::st_cs(a.tap + static_cast<long long>(cr) * a.ts + col, pack8(tp));
++                for (int ss = 0; ss < 4; ++ss) xv_nxt[ss] = fused::ld_cs(a.x + x_lrow + ss * D + nxt_off);
++                if constexpr (POST) {
++                    if (g_fast) {
++                        const uint16_t* g0p = static_cast<const uint16_t*>(a.g) + static_cast<long long>(lr) * D + nxt_off + lq * 8;
++                        const uint16_t* g1p = (a.g1 != nullptr)
++                            ? (static_cast<const uint16_t*>(a.g1) + static_cast<long long>(lr) * D + nxt_off + lq * 8)
++                            : (g0p + a.gr);
++                        g0_nxt = tf_common::ld_nc_evict(reinterpret_cast<const uint4*>(g0p), pol);
++                        g1_nxt = tf_common::ld_nc_evict(reinterpret_cast<const uint4*>(g1p), pol);
+                     }
+-                } else {
+-                    cp = *reinterpret_cast<const uint4*>(xs_use + brl * fused::PB_X + cq * 8);
+                 }
+             }
+-            *reinterpret_cast<uint4*>(cs + brl * D + col) = cp;
+-        }
+-
+-        if (has_next) {
+-            if (t < 256) {
+-                uint16_t* xs_dst = POST ? xs0 : ((b & 1) == 0 ? xs1 : xs0);
+-                *reinterpret_cast<uint4*>(xs_dst + xs_off) = xv_nxt;
+-            } else if constexpr (POST) {
+-                if (gok) {
+-                    if (g_fast) {
+-                        *reinterpret_cast<uint4*>(gs + gs_off) = fused::sum_g2_bf16(g0_nxt, g1_nxt);
++            if (warp <= 14) {
++                const int col = b * CB + cq * 8;
++                uint4 cp = make_uint4(0u, 0u, 0u, 0u);
++                if (cr < R) {
++                    if constexpr (COLL == 2 || (POST && TAP)) {
++                        const uint4 x0 = *reinterpret_cast<const uint4*>(xs_use + (0 * fused::BM + crl) * fused::PB_X + cq * 8);
++                        const uint4 x1 = *reinterpret_cast<const uint4*>(xs_use + (1 * fused::BM + crl) * fused::PB_X + cq * 8);
++                        const uint4 x2 = *reinterpret_cast<const uint4*>(xs_use + (2 * fused::BM + crl) * fused::PB_X + cq * 8);
++                        const uint4 x3 = *reinterpret_cast<const uint4*>(xs_use + (3 * fused::BM + crl) * fused::PB_X + cq * 8);
++                        if constexpr (COLL == 2) {
++                            const float q0 = __ldg(a.pre + cr * 4 + 0), q1 = __ldg(a.pre + cr * 4 + 1);
++                            const float q2 = __ldg(a.pre + cr * 4 + 2), q3 = __ldg(a.pre + cr * 4 + 3);
++                            cp = make_uint4(fused::coll_pair(x0.x, x1.x, x2.x, x3.x, q0, q1, q2, q3),
++                                            fused::coll_pair(x0.y, x1.y, x2.y, x3.y, q0, q1, q2, q3),
++                                            fused::coll_pair(x0.z, x1.z, x2.z, x3.z, q0, q1, q2, q3),
++                                            fused::coll_pair(x0.w, x1.w, x2.w, x3.w, q0, q1, q2, q3));
++                        } else {
++                            cp = x0;
++                        }
++                        if constexpr (POST && TAP) {
++                            const uint4 tv = make_uint4(fused::tap_pair(x0.x, x1.x, x2.x, x3.x),
++                                                        fused::tap_pair(x0.y, x1.y, x2.y, x3.y),
++                                                        fused::tap_pair(x0.z, x1.z, x2.z, x3.z),
++                                                        fused::tap_pair(x0.w, x1.w, x2.w, x3.w));
++                            fused::st_cs(a.tap + static_cast<long long>(cr) * a.ts + col, tv);
++                        }
+                     } else {
+-                        float br[8];
+-                        fused::load_g_sum(a.g, a.gr, a.g1, a.world, a.gbf16 != 0, pol, gr, (b + 1) * CB + gq * 8, br);
+-                        *reinterpret_cast<uint4*>(gs + gs_off) = pack8(br);
++                        cp = *reinterpret_cast<const uint4*>(xs_use + crl * fused::PB_X + cq * 8);
+                     }
+                 }
++                *reinterpret_cast<uint4*>(cs + crl * D + col) = cp;
++            }
++            if (warp >= 14 && has_next) {
++                fused::store_tile<POST>(xs_nxt, a, g_fast, pol, lok, lrl, lq, lr, nxt_off, xv_nxt, g0_nxt, g1_nxt);
+             }
+         }
+         __syncthreads();
+     }
+ 
+     float* mx = reinterpret_cast<float*>(xs0);
+-    if (t < fused::NP) {
++    if (t < 96) {
+         float acc = sum0;
+ #pragma unroll 1
+         for (int j1 = 0; j1 < 3; ++j1) {
+@@ -406,14 +458,22 @@ __global__ void __launch_bounds__(fused::NT, 1) site_finish_kernel(const FusedAr
+             for (int b = 0; b < NB; ++b) acc = __fadd_rn(acc, psm[(j1 * NB + b) * fused::NP + t]);
+         }
+         mx[(t & 3) * 32 + (t >> 2)] = acc;
+-    } else if (t < fused::NP + fused::BM) {
+-        const int rl = t - fused::NP;
+-        ssc = __fadd_rn(ssc, fused::sq_sum_128(cs + rl * D + (NB - 1) * CB));
+-        mx[rl * 32 + 25] = tf_common::rms_scale(ssc, D, a.eps);
++    } else if (warp == 12) {
++        if (lane < 4) {
++            float acc = sum0;
++#pragma unroll 1
++            for (int j1 = 0; j1 < 3; ++j1) {
++#pragma unroll 8
++                for (int b = 0; b < NB; ++b) acc = __fadd_rn(acc, psm[(j1 * NB + b) * fused::NP + 96 + lane]);
++            }
++            mx[lane * 32 + 24] = acc;
++        } else if (lane >= 16 && lane < 20) {
++            const int rl = lane - 16;
++            ssc = __fadd_rn(ssc, fused::sq_sum_128(cs + rl * D + (NB - 1) * CB));
++            mx[rl * 32 + 25] = tf_common::rms_scale(ssc, D, a.eps);
++        }
+     }
+     __syncthreads();
+-
+-    const int warp = t >> 5, lane = t & 31;
+     if (warp < 2) {
+         const int rl = warp * 2 + (lane >> 4);
+         const int r = r0 + rl;

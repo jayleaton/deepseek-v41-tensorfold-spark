@@ -1,0 +1,277 @@
+From 630365f75b70ff2f237ccdf3717809f41fad90ef Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:37:51 +0700
+Subject: [PATCH 092/106] cuda(x3gm_fp8): balance dn_v2 WM=2, decouple
+ pipeline, cache w2 in L2
+
+Eliminate the asymmetric WM=2 split, 1-stage cp.async bottleneck, and L2 eviction penalty in tf_dsv41_x3gm_fp8_dn_v2 (100% bit-exact, 0 new flags, gu/dn/gu_v2 untouched):
+
+- Split the n8 = (cnt + 7) >> 3 row-groups evenly across wm=0 and wm=1 using G = (n8 + 1) >> 1 (G in 1..8, 12 -> 8 switch arms), row_base = wm * G * 8 (16 * G == cnt16, already zero-filled; swz<4> invariant under multiples of 8), clamping epilogue rem = min(cnt - row_base, G * 8) and removing the inner if (wm == 0) branch duplication.
+- Decouple LoaderDn128 into load_a and load_w and stage G_s = {A(s), W(s+1)} across the existing 4-slot ring (69,632 B SMEM unchanged): W(0) lands in slot 3 under cp_wait<3>() and decodes into bbuf0 while G_0..G_2 remain in flight; the main loop runs with cp_wait<2>() (2 full K-steps hidden vs 1) and consumes A(s) and W(s+1) from the same slot, ending with cp_wait<0>(); __syncthreads().
+- Replace cp16_l2(..., l2_evict_first_policy()) in LoaderDn128 with tf_common::cp16z using precomputed smem_u32 so reused w2 tiles stay cached in L2 across hot-expert passes (no L2::cache_hint / odd_desc_UR risk) and drop unused smem pointer from LoaderDn128.
+- Hoist sv0 loads out of the epilogue row loop (vectorized uint2 __ldg when 8-byte aligned, preserving (v[j] * HAD) * sv[j] rounding order).
+---
+ zig/kernels/cuda/exl3_block/x3gm_fp8.cuh | 163 ++++++++++++-----------
+ 1 file changed, 86 insertions(+), 77 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh b/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh
+index cc257498c3..d778b3425b 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh
++++ b/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh
+@@ -87,24 +87,22 @@ template <int K2>
+ struct LoaderDn128 {
+     using C = CfgDn128<K2>;
+     static constexpr int TW = C::TW, WCH = KS * NB * K2;
+-    unsigned char* smem;
+     uint32_t smem_u32;
+     uint32_t adst;
+-    uint32_t w_dst;
++    uint32_t wdst;
+     uint32_t ws_step;
+     const uint8_t* xp;
+     const uint32_t* wptr;
+     bool aen;
+     bool aok;
+ 
+-    __device__ __forceinline__ void load(int s, uint32_t slot, int tid) const {
+-        const uint32_t st_off = slot * (uint32_t)C::STAGE;
+-        if (aen) tf_common::cp16z(smem_u32 + st_off + adst, xp + (size_t)(uint32_t)s * K_STEP, aok);
+-        if (tid < WCH) {
+-            uint32_t* rw = reinterpret_cast<uint32_t*>(smem + st_off + (uint32_t)C::A_BYTES);
+-            tf_common::cp16_l2(rw + w_dst, wptr + (size_t)(uint32_t)s * ws_step, true,
+-                               tf_common::l2_evict_first_policy());
+-        }
++    __device__ __forceinline__ void load_a(int s, uint32_t slot) const {
++        if (aen) tf_common::cp16z(smem_u32 + slot * (uint32_t)C::STAGE + adst, xp + (size_t)(uint32_t)s * K_STEP, aok);
++    }
++
++    __device__ __forceinline__ void load_w(int s, uint32_t slot, int tid) const {
++        if (tid < WCH)
++            tf_common::cp16z(smem_u32 + slot * (uint32_t)C::STAGE + wdst, wptr + (size_t)(uint32_t)s * ws_step, true);
+     }
+ };
+ 
+@@ -318,74 +316,77 @@ __device__ __forceinline__ void item(const Fp8Args& a, unsigned char* smem, cons
+     }
+ }
+ 
+-// Down-projection BM=128 (WM=2, WN=8, 512 threads): decoded E4M3 fragments shared via double-buffered BBUF in SMEM.
+-template <int N8_BLK, int K2>
++// Down-projection BM=128 (WM=2, WN=8, 512 threads): balanced G row-groups/warp-row, decoupled G_s = {A(s), W(s+1)}.
++template <int G, int K2>
+ __device__ __forceinline__ void kloop_dn128(float (&acc)[8][4], unsigned char* smem, uint32_t smem_u32, float* sc_sh,
+                                             const float* sc_ptr, int sc_row, int nkb, int t, int S, int wm,
+                                             uint32_t a_base, uint32_t w_off, uint32_t d_base, int tid, int lane,
+                                             const FastMap<K2>& map, const LoaderDn128<K2>& loader,
+                                             ClaimAhead<128>& side) {
+     using C = CfgDn128<K2>;
+-    constexpr int TW = C::TW, G0 = N8_BLK < 8 ? N8_BLK : 8, G1 = N8_BLK > 8 ? N8_BLK - 8 : 0;
++    constexpr int TW = C::TW;
+     constexpr uint32_t D_STRIDE = NB * 32;
+-    float tmp[8][4];
+-#pragma unroll
+-    for (int n = 0; n < 8; ++n)
+-#pragma unroll
+-        for (int c = 0; c < 4; ++c) tmp[n][c] = 0.f;
++    if (S > 0) loader.load_w(0, 3u, tid);
++    cp_commit();
+ #pragma unroll
+     for (int s = 0; s < 3; ++s) {
+-        if (s < S) loader.load(s, (uint32_t)s, tid);
++        if (s < S) loader.load_a(s, (uint32_t)s);
++        if (s + 1 < S) loader.load_w(s + 1, (uint32_t)s, tid);
+         cp_commit();
+     }
+-    cp_wait<1>();
++    cp_wait<3>();
+     __syncthreads();
+-    const uint32_t wr_off = (uint32_t)(wm * 2) * D_STRIDE + d_base;
+     if (S > 0) {
+-        const uint32_t* W0 = reinterpret_cast<const uint32_t*>(smem + w_off);
++        float tmp[8][4];
++#pragma unroll
++        for (int n = 0; n < G; ++n)
++#pragma unroll
++            for (int c = 0; c < 4; ++c) tmp[n][c] = 0.f;
++        const uint32_t wr_off = (uint32_t)(wm * 2) * D_STRIDE + d_base;
++        const uint32_t* W0 = reinterpret_cast<const uint32_t*>(smem + 3u * (uint32_t)C::STAGE + w_off);
+         uint2* bbuf0 = reinterpret_cast<uint2*>(smem + (uint32_t)C::RING);
+         uint32_t e0, e1;
+-        decode_tile_e4m3<K2>(W0 + (wm * 2) * NB * TW, map, lane, e0, e1);
++        decode_tile_e4m3<K2>(W0, map, lane, e0, e1);
+         bbuf0[wr_off] = make_uint2(e0, e1);
+-        decode_tile_e4m3<K2>(W0 + (wm * 2 + 1) * NB * TW, map, lane, e0, e1);
++        decode_tile_e4m3<K2>(W0 + NB * TW, map, lane, e0, e1);
+         bbuf0[wr_off + D_STRIDE] = make_uint2(e0, e1);
+-    }
+-    __syncthreads();
+-    for (int s = 0; s < S; ++s) {
+-        side.step(s);
+-        if (s + 3 < S) loader.load(s + 3, (uint32_t)((s + 3) & 3), tid);
+-        cp_commit();
+-        if ((s & 1) == 0 && tid < 128)
+-            sc_sh[tid] = sc_row >= 0 ? __ldg(sc_ptr + (size_t)sc_row * nkb + (s >> 1)) : 0.f;
+-        const uint32_t st_off = (uint32_t)(s & 3) * (uint32_t)C::STAGE;
+-        const uint32_t stn_off = (uint32_t)((s + 1) & 3) * (uint32_t)C::STAGE;
+-        const uint32_t stage_base = smem_u32 + st_off;
+-        const uint32_t* Wn = reinterpret_cast<const uint32_t*>(smem + stn_off + w_off);
+-        const uint32_t bo = (s & 1) ? (uint32_t)C::BBUF_BYTES : 0u;
+-        const uint2* D0 = reinterpret_cast<const uint2*>(smem + (uint32_t)C::RING + bo) + d_base;
+-        uint2* Dn0 = reinterpret_cast<uint2*>(smem + (uint32_t)C::RING + (bo ^ (uint32_t)C::BBUF_BYTES)) + wr_off;
+-        {
+-            const uint2 d0 = D0[0], d1 = D0[D_STRIDE];
+-            const uint32_t ae[4] = {d0.x, d0.y, d1.x, d1.y};
+-            const DecBbuf<K2> dec{Wn + (wm * 2) * NB * TW, Dn0, map, lane, s + 1 < S};
+-            if (wm == 0) mma_n8<G0, 8, false>(tmp, ae, stage_base + a_base, dec);
+-            else mma_n8<G1, 8, false>(tmp, ae, stage_base + a_base, dec);
+-        }
+-        {
+-            const uint2 d0 = D0[2 * D_STRIDE], d1 = D0[3 * D_STRIDE];
+-            const uint32_t ae[4] = {d0.x, d0.y, d1.x, d1.y};
+-            const DecBbuf<K2> dec{Wn + (wm * 2 + 1) * NB * TW, Dn0 + D_STRIDE, map, lane, s + 1 < S};
+-            if (wm == 0) mma_n8<G0, 8, false>(tmp, ae, stage_base + (a_base ^ 32u), dec);
+-            else mma_n8<G1, 8, false>(tmp, ae, stage_base + (a_base ^ 32u), dec);
+-        }
+-        if ((s & 1) != 0) {
+-            if (wm == 0) fold_scales<G0, 8>(acc, tmp, sc_sh, 0, t);
+-            else fold_scales<G1, 8>(acc, tmp, sc_sh, 64, t);
+-        }
+-        cp_wait<1>();
+-        __syncthreads();
++        const int row_base = wm * (G * 8);
++        uint32_t cur = 0u, fill = 3u;
++        int s = 0;
++        do {
++            cp_wait<2>();
++            __syncthreads();
++            side.step(s);
++            if (s + 3 < S) loader.load_a(s + 3, fill);
++            if (s + 4 < S) loader.load_w(s + 4, fill, tid);
++            cp_commit();
++            if ((s & 1) == 0 && tid < 128)
++                sc_sh[tid] = sc_row >= 0 ? __ldg(sc_ptr + (size_t)sc_row * nkb + (s >> 1)) : 0.f;
++            const uint32_t st_off = cur * (uint32_t)C::STAGE;
++            const uint32_t stage_base = smem_u32 + st_off;
++            const uint32_t* Wn = reinterpret_cast<const uint32_t*>(smem + st_off + w_off);
++            const uint32_t bo = (s & 1) ? (uint32_t)C::BBUF_BYTES : 0u;
++            const uint2* D0 = reinterpret_cast<const uint2*>(smem + (uint32_t)C::RING + bo) + d_base;
++            uint2* Dn0 = reinterpret_cast<uint2*>(smem + (uint32_t)C::RING + (bo ^ (uint32_t)C::BBUF_BYTES)) + wr_off;
++            {
++                const uint2 d0 = D0[0], d1 = D0[D_STRIDE];
++                const uint32_t ae[4] = {d0.x, d0.y, d1.x, d1.y};
++                const DecBbuf<K2> dec{Wn, Dn0, map, lane, s + 1 < S};
++                mma_n8<G, 8, false>(tmp, ae, stage_base + a_base, dec);
++            }
++            {
++                const uint2 d0 = D0[2 * D_STRIDE], d1 = D0[3 * D_STRIDE];
++                const uint32_t ae[4] = {d0.x, d0.y, d1.x, d1.y};
++                const DecBbuf<K2> dec{Wn + NB * TW, Dn0 + D_STRIDE, map, lane, s + 1 < S};
++                mma_n8<G, 8, false>(tmp, ae, stage_base + (a_base ^ 32u), dec);
++            }
++            if ((s & 1) != 0) fold_scales<G, 8>(acc, tmp, sc_sh, row_base, t);
++            fill = cur;
++            cur = (cur + 1u) & 3u;
++        } while (++s < S);
+     }
+     cp_wait<0>();
++    __syncthreads();
+ }
+ 
+ template <int K2>
+@@ -397,24 +398,25 @@ __device__ __forceinline__ void item_dn128(const Fp8Args& a, unsigned char* smem
+     const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+     const int wm = warp >> 3, slice = warp & 7, g = lane >> 2, t = lane & 3;
+     const int K = a.K, N = a.N, NTILES = N >> 4, S = K / K_STEP;
++    const int g_per = (((cnt + 7) >> 3) + 1) >> 1;
++    const int row_base = wm * g_per * 8;
+     const int lr = (lane & 7) + ((lane >> 4) << 3), lc = (lane >> 3) & 1;
+-    const uint32_t a_base = (uint32_t)(wm * 64 * K_STEP + lr * K_STEP + swz<CPR>(lr, lc) * 16);
+-    const uint32_t w_off = (uint32_t)C::A_BYTES + (uint32_t)(slice * TW) * (uint32_t)sizeof(uint32_t);
++    const uint32_t a_base = (uint32_t)((row_base + lr) * K_STEP + swz<CPR>(lr, lc) * 16);
++    const uint32_t w_off = (uint32_t)C::A_BYTES + (uint32_t)((wm * 2 * NB + slice) * TW) * (uint32_t)sizeof(uint32_t);
+     const uint32_t d_base = (uint32_t)(slice * 32 + lane);
+     const uint32_t smem_u32 = tf_common::smem(smem);
+     const FastMap<K2> map(lane);
+     const uint32_t* te0 = reinterpret_cast<const uint32_t*>(a.tp0[e]);
+-    const int cnt16 = (cnt + 15) & ~15;
++    const int cnt16 = g_per * 16;
+ 
+     const int ar = tid / CPR, ac = tid % CPR;
+     const int arow = ar < cnt16 ? rows_sh[ar] : -1;
+     const uint8_t* abase = a.x0 + ac * 16;
+     const int wq = tid % K2, wn = (tid / K2) % NB, wkk = tid / (K2 * NB);
+     const LoaderDn128<K2> loader{
+-        smem,
+         smem_u32,
+         (uint32_t)(ar * K_STEP + swz<CPR>(ar, ac) * 16),
+-        (uint32_t)((wkk * NB + wn) * TW + wq * 4),
++        (uint32_t)C::A_BYTES + (uint32_t)((wkk * NB + wn) * TW + wq * 4) * (uint32_t)sizeof(uint32_t),
+         (uint32_t)(KS * NTILES * TW),
+         arow >= 0 ? abase + (size_t)arow * (size_t)K : abase,
+         te0 + (size_t)((wkk * NTILES + nb * NB + wn) * TW + wq * 4),
+@@ -429,11 +431,11 @@ __device__ __forceinline__ void item_dn128(const Fp8Args& a, unsigned char* smem
+         for (int c = 0; c < 4; ++c) acc[n][c] = 0.f;
+ 
+     const int sc_row = tid < 128 ? rows_sh[tid] : -1;
+-    const int nkb = K >> 7, n8 = (cnt + 7) >> 3;
++    const int nkb = K >> 7;
+ #define X3GM_FP8_D(G)                                                                                                 \
+     kloop_dn128<G, K2>(acc, smem, smem_u32, sc_sh, a.sc0, sc_row, nkb, t, S, wm, a_base, w_off, d_base, tid, lane,   \
+                        map, loader, side)
+-    switch (n8 <= 8 ? n8 : (n8 + 1) & ~1) {
++    switch (g_per) {
+         case 1: X3GM_FP8_D(1); break;
+         case 2: X3GM_FP8_D(2); break;
+         case 3: X3GM_FP8_D(3); break;
+@@ -441,17 +443,13 @@ __device__ __forceinline__ void item_dn128(const Fp8Args& a, unsigned char* smem
+         case 5: X3GM_FP8_D(5); break;
+         case 6: X3GM_FP8_D(6); break;
+         case 7: X3GM_FP8_D(7); break;
+-        case 8: X3GM_FP8_D(8); break;
+-        case 10: X3GM_FP8_D(10); break;
+-        case 12: X3GM_FP8_D(12); break;
+-        case 14: X3GM_FP8_D(14); break;
+-        default: X3GM_FP8_D(16); break;
++        default: X3GM_FP8_D(8); break;
+     }
+ #undef X3GM_FP8_D
+ 
+     float* ep = reinterpret_cast<float*>(smem);
+-    float* E0 = ep + ((size_t)(wm * 64 + 2 * t) * LDE + slice * 16 + g);
+-    const int rem = cnt - wm * 64;
++    float* E0 = ep + ((size_t)(row_base + 2 * t) * LDE + slice * 16 + g);
++    const int rem = min(cnt - row_base, g_per * 8);
+ #pragma unroll
+     for (int n = 0; n < 8; ++n) {
+         if (8 * n < rem) {
+@@ -463,15 +461,26 @@ __device__ __forceinline__ void item_dn128(const Fp8Args& a, unsigned char* smem
+         }
+     }
+     __syncthreads();
++    const int c0 = 4 * lane;
++    const size_t col = (size_t)e * N + nb * 128 + c0;
++    float sv[4];
++    if ((reinterpret_cast<size_t>(a.sv0) & 7u) == 0u) {
++        const uint2 su = __ldg(reinterpret_cast<const uint2*>(a.sv0 + col));
++        const float2 s0 = __half22float2(*reinterpret_cast<const half2*>(&su.x));
++        const float2 s1 = __half22float2(*reinterpret_cast<const half2*>(&su.y));
++        sv[0] = s0.x; sv[1] = s0.y; sv[2] = s1.x; sv[3] = s1.y;
++    } else {
++#pragma unroll
++        for (int j = 0; j < 4; ++j) sv[j] = __half2float(a.sv0[col + j]);
++    }
+     for (int r = warp; r < cnt; r += 16) {
+-        const int row = rows_sh[r], c0 = 4 * lane;
+-        const size_t col = (size_t)e * N + nb * 128 + c0;
++        const int row = rows_sh[r];
+         float v[4];
+         *reinterpret_cast<float4*>(v) = *reinterpret_cast<const float4*>(ep + (size_t)r * LDE + c0);
+         tf_exl3::fwht128(v, lane);
+         const __nv_bfloat162 pair[2] = {
+-            __floats2bfloat162_rn(v[0] * HAD * __half2float(a.sv0[col + 0]), v[1] * HAD * __half2float(a.sv0[col + 1])),
+-            __floats2bfloat162_rn(v[2] * HAD * __half2float(a.sv0[col + 2]), v[3] * HAD * __half2float(a.sv0[col + 3])),
++            __floats2bfloat162_rn(v[0] * HAD * sv[0], v[1] * HAD * sv[1]),
++            __floats2bfloat162_rn(v[2] * HAD * sv[2], v[3] * HAD * sv[3]),
+         };
+         st_cs_u2(reinterpret_cast<uint2*>(a.y + (size_t)row * N + nb * 128 + c0), *reinterpret_cast<const uint2*>(pair));
+     }

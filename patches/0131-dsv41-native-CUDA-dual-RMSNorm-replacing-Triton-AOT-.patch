@@ -1,0 +1,512 @@
+From e1a300001969d63610a4b719db90a02ed1b6082b Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:40:09 +0700
+Subject: [PATCH 131/138] dsv41: native CUDA dual-RMSNorm replacing Triton AOT
+ _rms2 (0 flags)
+
+Replace Triton AOT _rms2 in prefill attention (block_prefill_attn.zig) with native CUDA tf_dsv41_attn_rms2 inside the existing dsv41_attn module when TF_DSV41_ATTN_PF_CUDA=1 (0 new env flags, 0 new fatbin units):
+- Add attn_rms2.cuh (NT=128, 4 warps/CTA, 1 warp/row, minBlocks=12, grid=(cdiv(n,4), 2, 1), 0 B SMEM, 0 CTA barriers): vectorized uint4 BF16 loads/stores and __ldg float4 F32 weights with single-pass register-cached fast path for K=512, 2-pass L1-cached uint4 path for general K % 8 == 0 (incl. KA=1280), and scalar fallback for unaligned/odd rows; warp-shuffle FP32 sum-of-squares, rsqrtf(ss * inv_k + eps), and __fmul_rn(__fmul_rn(v, rn), w) -> bf162_rn, plus optional tf_common::pdl_wait/pdl_launch.
+- Add kernels_attn_rms2.zig (112 B Rms2Args ABI, validation, launch, replay ext using comptime replay type for 0 new import cycle edges) resolved alongside swa/comp/stream in kernels_attn_pf.Set.
+- Register tf_dsv41_attn_rms2 in catalog_geometry.zig and dsv41_pending_2.zig (1 line each); dispatch tf_dsv41_attn_cuda_v1.rms2 from block_prefill_attn.zig (falling back to Triton _rms2 when ATTN_PF_CUDA=0 or K is not divisible by 8) and kernels_replay.zig.
+---
+ zig/kernels/cuda/deepseek_v41/attn_cuda.cu    |   2 +
+ zig/kernels/cuda/deepseek_v41/attn_rms2.cuh   | 139 ++++++++++++++++
+ zig/src/core/contract/dsv41_pending_2.zig     |   1 +
+ .../deepseek_v41/block_prefill_attn.zig       |  55 +++---
+ .../deepseek_v41/catalog_geometry.zig         |   1 +
+ .../families/deepseek_v41/kernels_attn_pf.zig |   5 +-
+ .../deepseek_v41/kernels_attn_rms2.zig        | 156 ++++++++++++++++++
+ .../families/deepseek_v41/kernels_replay.zig  |   1 +
+ 8 files changed, 337 insertions(+), 23 deletions(-)
+ create mode 100644 zig/kernels/cuda/deepseek_v41/attn_rms2.cuh
+ create mode 100644 zig/src/families/deepseek_v41/kernels_attn_rms2.zig
+
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+index c49162dd8a..a342116c78 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+@@ -424,6 +424,7 @@ cudaError_t launch_one(const Args& a, cudaStream_t stream) {
+ #include "attn_rot.cuh"
+ #include "attn_pf.cuh"
+ #include "attn_pf_stream.cuh"
++#include "attn_rms2.cuh"
+ 
+ template <int KW, bool ROWS, bool HAS_HI, int P>
+ cudaError_t launch_split(const Args& a, cudaStream_t stream) {
+@@ -578,3 +579,4 @@ template __global__ void dsv41_attn::split_rot_kernel<4, true, false, 4>(dsv41_a
+ extern "C" __global__ void __launch_bounds__(dsv41_attn::PF_NT, 1) tf_dsv41_attn_pf_swa(dsv41_attn::PfArgs a) { dsv41_attn::pf_body<false>(a); }
+ extern "C" __global__ void __launch_bounds__(dsv41_attn::PF_NT, 1) tf_dsv41_attn_pf_comp(dsv41_attn::PfArgs a) { dsv41_attn::pf_body<true>(a); }
+ extern "C" __global__ void __launch_bounds__(dsv41_attn::ST_NT, 1) tf_dsv41_stream_topk_rb4(dsv41_attn::StreamArgs a) { dsv41_attn::stream_topk_body(a); }
++extern "C" __global__ void __launch_bounds__(dsv41_attn::RMS2_NT, dsv41_attn::RMS2_MIN_BLOCKS) tf_dsv41_attn_rms2(dsv41_attn::Rms2Args a) { dsv41_attn::rms2_body(a); }
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_rms2.cuh b/zig/kernels/cuda/deepseek_v41/attn_rms2.cuh
+new file mode 100644
+index 0000000000..66cb571d3b
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/attn_rms2.cuh
+@@ -0,0 +1,139 @@
++// Native CUDA dual-RMSNorm replacing Triton AOT _rms2 (inside namespace dsv41_attn; 0 B SMEM, 0 flags).
++#pragma once
++
++constexpr int RMS2_NT = 128;
++constexpr int RMS2_WARPS = RMS2_NT / 32;
++constexpr int RMS2_MIN_BLOCKS = 12;
++
++struct Rms2Args {
++    const uint16_t* xa;
++    const float* wa;
++    uint16_t* oa;
++    long long xa_rs;
++    long long oa_rs;
++    const uint16_t* xb;
++    const float* wb;
++    uint16_t* ob;
++    long long xb_rs;
++    long long ob_rs;
++    float inv_ka;
++    float inv_kb;
++    float eps;
++    int n;
++    int ka;
++    int kb;
++    int pdl;
++    int _pad;
++};
++static_assert(sizeof(Rms2Args) == 112, "Rms2Args ABI size");
++
++__device__ __forceinline__ float rms2_acc_pair(float ss, uint32_t p) {
++    const float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p));
++    ss = __fadd_rn(ss, __fmul_rn(v.x, v.x));
++    return __fadd_rn(ss, __fmul_rn(v.y, v.y));
++}
++
++__device__ __forceinline__ float rms2_acc_u4(float ss, uint4 u) {
++    ss = rms2_acc_pair(ss, u.x);
++    ss = rms2_acc_pair(ss, u.y);
++    ss = rms2_acc_pair(ss, u.z);
++    return rms2_acc_pair(ss, u.w);
++}
++
++__device__ __forceinline__ uint32_t rms2_scale_pair(uint32_t p, float w0, float w1, float rn) {
++    const float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p));
++    const __nv_bfloat162 b = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(v.x, rn), w0),
++                                                   __fmul_rn(__fmul_rn(v.y, rn), w1));
++    return *reinterpret_cast<const uint32_t*>(&b);
++}
++
++__device__ __forceinline__ float rms2_inv_rms(float ss, float inv_k, float eps) {
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) ss = __fadd_rn(ss, __shfl_xor_sync(FULL, ss, off));
++    return rsqrtf(__fadd_rn(__fmul_rn(ss, inv_k), eps));
++}
++
++template <int ITERS>
++__device__ __forceinline__ void rms2_row_reg(const uint16_t* __restrict__ x, const float* __restrict__ w,
++                                             uint16_t* __restrict__ o, float inv_k, float eps, int lane) {
++    const uint4* x4 = reinterpret_cast<const uint4*>(x);
++    const float4* w4 = reinterpret_cast<const float4*>(w);
++    uint4* o4 = reinterpret_cast<uint4*>(o);
++    uint4 xv[ITERS];
++    float ss = 0.0f;
++#pragma unroll
++    for (int i = 0; i < ITERS; ++i) {
++        xv[i] = x4[i * 32 + lane];
++        ss = rms2_acc_u4(ss, xv[i]);
++    }
++    const float rn = rms2_inv_rms(ss, inv_k, eps);
++#pragma unroll
++    for (int i = 0; i < ITERS; ++i) {
++        const float4 w0 = __ldg(w4 + i * 64 + lane * 2);
++        uint4 ov;
++        ov.x = rms2_scale_pair(xv[i].x, w0.x, w0.y, rn);
++        ov.y = rms2_scale_pair(xv[i].y, w0.z, w0.w, rn);
++        const float4 w1 = __ldg(w4 + i * 64 + lane * 2 + 1);
++        ov.z = rms2_scale_pair(xv[i].z, w1.x, w1.y, rn);
++        ov.w = rms2_scale_pair(xv[i].w, w1.z, w1.w, rn);
++        o4[i * 32 + lane] = ov;
++    }
++}
++
++__device__ __forceinline__ void rms2_row_vec(const uint16_t* __restrict__ x, const float* __restrict__ w,
++                                             uint16_t* __restrict__ o, int k, float inv_k, float eps, int lane) {
++    const uint4* x4 = reinterpret_cast<const uint4*>(x);
++    const float4* w4 = reinterpret_cast<const float4*>(w);
++    uint4* o4 = reinterpret_cast<uint4*>(o);
++    const int k8 = k >> 3;
++    float ss = 0.0f;
++    for (int i = lane; i < k8; i += 32) ss = rms2_acc_u4(ss, x4[i]);
++    const float rn = rms2_inv_rms(ss, inv_k, eps);
++    for (int i = lane; i < k8; i += 32) {
++        const uint4 u = x4[i];
++        const float4 w0 = __ldg(w4 + i * 2);
++        uint4 ov;
++        ov.x = rms2_scale_pair(u.x, w0.x, w0.y, rn);
++        ov.y = rms2_scale_pair(u.y, w0.z, w0.w, rn);
++        const float4 w1 = __ldg(w4 + i * 2 + 1);
++        ov.z = rms2_scale_pair(u.z, w1.x, w1.y, rn);
++        ov.w = rms2_scale_pair(u.w, w1.z, w1.w, rn);
++        o4[i] = ov;
++    }
++}
++
++__device__ __forceinline__ void rms2_row_scalar(const uint16_t* __restrict__ x, const float* __restrict__ w,
++                                                uint16_t* __restrict__ o, int k, float inv_k, float eps, int lane) {
++    float ss = 0.0f;
++    for (int i = lane; i < k; i += 32) {
++        const float v = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(x + i));
++        ss = __fadd_rn(ss, __fmul_rn(v, v));
++    }
++    const float rn = rms2_inv_rms(ss, inv_k, eps);
++    for (int i = lane; i < k; i += 32) {
++        const float v = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(x + i));
++        const __nv_bfloat16 b = __float2bfloat16_rn(__fmul_rn(__fmul_rn(v, rn), __ldg(w + i)));
++        o[i] = *reinterpret_cast<const uint16_t*>(&b);
++    }
++}
++
++__device__ __forceinline__ void rms2_body(Rms2Args a) {
++    if (a.pdl) tf_common::pdl_wait();
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int row = static_cast<int>(blockIdx.x) * RMS2_WARPS + warp;
++    if (row < a.n) {
++        const bool is_b = blockIdx.y != 0;
++        const long long r = static_cast<long long>(row);
++        const uint16_t* x = is_b ? (a.xb + r * a.xb_rs) : (a.xa + r * a.xa_rs);
++        uint16_t* o = is_b ? (a.ob + r * a.ob_rs) : (a.oa + r * a.oa_rs);
++        const float* w = is_b ? a.wb : a.wa;
++        const int k = is_b ? a.kb : a.ka;
++        const float inv_k = is_b ? a.inv_kb : a.inv_ka;
++        const bool aligned16 = ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(o) |
++                                 reinterpret_cast<uintptr_t>(w)) & 15u) == 0u;
++        if (aligned16 && k == 512) rms2_row_reg<2>(x, w, o, inv_k, a.eps, lane);
++        else if (aligned16 && (k & 7) == 0) rms2_row_vec(x, w, o, k, inv_k, a.eps, lane);
++        else rms2_row_scalar(x, w, o, k, inv_k, a.eps, lane);
++    }
++    if (a.pdl) tf_common::pdl_launch();
++}
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index ae9ce4a164..c28e7d6095 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -131,6 +131,7 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_pf_swa", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_pf_swa", .threads = 256, .dynamic = 88832, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_pf_comp", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_pf_comp", .threads = 256, .dynamic = 88832, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn tf_dsv41_stream_topk_rb4", .image = "dsv41_attn", .symbol = "tf_dsv41_stream_topk_rb4", .threads = 512, .dynamic = 87296, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_rms2", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_rms2", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_topk _ZN10dsv41_topk11topk_kernelENS_4ArgsE", .image = "dsv41_topk", .symbol = "_ZN10dsv41_topk11topk_kernelENS_4ArgsE", .threads = 512, .dynamic = 63488, .cluster = 8, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 64, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_topk_b _ZN10dsv41_topk13topk_b_kernelENS_4ArgsE", .image = "dsv41_topk_b", .symbol = "_ZN10dsv41_topk13topk_b_kernelENS_4ArgsE", .threads = 512, .dynamic = 63488, .cluster = 8, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 72, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_topk_b _ZN10dsv41_topk20topk_b_stream_kernelENS_4ArgsE", .image = "dsv41_topk_b", .symbol = "_ZN10dsv41_topk20topk_b_stream_kernelENS_4ArgsE", .threads = 512, .dynamic = 0, .cluster = 8, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 72, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index 9626521eb6..4b826760e7 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -194,16 +194,23 @@ pub fn attention(s: *Seg, L: u32) !void {
+     const qn = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
+     const kv = try e.buf("L.kv", .{}, .bf16, &.{ n, hd });
+     const pdl = s.pdlEnabled();
+-    try e.triton("_rms2", .{ n, 2, 1 }, &.{
+-        .{ .name = "XA", .arg = qa },                                                             .{ .name = "xa_rs", .arg = .{ .i = e.cfg.q_lora } },
+-        .{ .name = "WA", .arg = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}) }, .{ .name = "OA", .arg = qn },
+-        .{ .name = "oa_rs", .arg = .{ .i = e.cfg.q_lora } },                                      .{ .name = "KA", .arg = .{ .i = e.cfg.q_lora } },
+-        .{ .name = "inv_ka", .arg = .{ .f = 1.0 / @as(f64, @floatFromInt(e.cfg.q_lora)) } },      .{ .name = "XB", .arg = kva },
+-        .{ .name = "xb_rs", .arg = .{ .i = hd } },                                                .{ .name = "WB", .arg = try e.weight("L{d}.attn.kv_norm", .{L}, .f32, &.{hd}) },
+-        .{ .name = "OB", .arg = kv },                                                             .{ .name = "ob_rs", .arg = .{ .i = hd } },
+-        .{ .name = "KB", .arg = .{ .i = hd } },                                                   .{ .name = "inv_kb", .arg = .{ .f = 1.0 / @as(f64, @floatFromInt(hd)) } },
+-        .{ .name = "eps", .arg = .{ .f = E.dec(e.cfg.eps) } },                                    .{ .name = "BK", .arg = .{ .i = 512 } },
+-        .{ .name = "NARROW", .arg = .{ .b = true } },                                             .{ .name = "PDL", .arg = .{ .b = pdl } },
++    const q_norm = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora});
++    const kv_norm = try e.weight("L{d}.attn.kv_norm", .{L}, .f32, &.{hd});
++    const inv_ka = 1.0 / @as(f64, @floatFromInt(e.cfg.q_lora));
++    const inv_kb = 1.0 / @as(f64, @floatFromInt(hd));
++    const eps = E.dec(e.cfg.eps);
++    if (e.o.attn_pf_cuda and n > 0 and e.cfg.q_lora > 0 and hd > 0 and @rem(e.cfg.q_lora, 8) == 0 and @rem(hd, 8) == 0) {
++        try e.ext("tf_dsv41_attn_cuda_v1.rms2", &.{ qa, q_norm, qn, .{ .f = inv_ka }, kva, kv_norm, kv, .{ .f = inv_kb }, .{ .f = eps }, .{ .b = pdl } });
++    } else try e.triton("_rms2", .{ n, 2, 1 }, &.{
++        .{ .name = "XA", .arg = qa },                        .{ .name = "xa_rs", .arg = .{ .i = e.cfg.q_lora } },
++        .{ .name = "WA", .arg = q_norm },                    .{ .name = "OA", .arg = qn },
++        .{ .name = "oa_rs", .arg = .{ .i = e.cfg.q_lora } }, .{ .name = "KA", .arg = .{ .i = e.cfg.q_lora } },
++        .{ .name = "inv_ka", .arg = .{ .f = inv_ka } },      .{ .name = "XB", .arg = kva },
++        .{ .name = "xb_rs", .arg = .{ .i = hd } },           .{ .name = "WB", .arg = kv_norm },
++        .{ .name = "OB", .arg = kv },                        .{ .name = "ob_rs", .arg = .{ .i = hd } },
++        .{ .name = "KB", .arg = .{ .i = hd } },              .{ .name = "inv_kb", .arg = .{ .f = inv_kb } },
++        .{ .name = "eps", .arg = .{ .f = eps } },            .{ .name = "BK", .arg = .{ .i = 512 } },
++        .{ .name = "NARROW", .arg = .{ .b = true } },        .{ .name = "PDL", .arg = .{ .b = pdl } },
+     });
+     const q = try e.buf("L.q", .{}, .bf16, &.{ n, H * hd });
+     const qi = try e.buf("L.qi", .{}, .bf16, &.{ n, IH * ID });
+@@ -542,17 +549,18 @@ test "prefill attention fuses wo_a.0..3 rot_quant_e4m3 into attn_pf only when el
+     const cfg: @import("config.zig").Config = .{};
+     const dense_cfg: PfDense = .{};
+     const sp = [_]prefill.Span{.{ .slot = 0, .start = 0, .n = 129 }};
+-    const cases = [_]struct { n: i64, world: u32, ov: u32, multi: bool, fp8: bool, k2_2: u32, want: bool }{
+-        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = true, .k2_2 = 10, .want = true },
+-        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = true, .k2_2 = 12, .want = true },
+-        .{ .n = 64, .world = 2, .ov = 0, .multi = false, .fp8 = true, .k2_2 = 10, .want = false },
+-        .{ .n = 129, .world = 1, .ov = 0, .multi = false, .fp8 = true, .k2_2 = 10, .want = false },
+-        .{ .n = 129, .world = 3, .ov = 0, .multi = false, .fp8 = true, .k2_2 = 10, .want = false },
+-        .{ .n = 512, .world = 2, .ov = 2, .multi = false, .fp8 = true, .k2_2 = 10, .want = false },
+-        .{ .n = 129, .world = 2, .ov = 0, .multi = true, .fp8 = true, .k2_2 = 10, .want = false },
+-        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = false, .k2_2 = 10, .want = false },
+-        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = true, .k2_2 = 0, .want = false },
+-        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = true, .k2_2 = 8, .want = false },
++    const cases = [_]struct { n: i64, world: u32, ov: u32, multi: bool, fp8: bool, pf: bool, k2_2: u32, want: bool }{
++        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 10, .want = true },
++        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 12, .want = true },
++        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = false, .k2_2 = 10, .want = false },
++        .{ .n = 64, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 10, .want = false },
++        .{ .n = 129, .world = 1, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 10, .want = false },
++        .{ .n = 129, .world = 3, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 10, .want = false },
++        .{ .n = 512, .world = 2, .ov = 2, .multi = false, .fp8 = true, .pf = true, .k2_2 = 10, .want = false },
++        .{ .n = 129, .world = 2, .ov = 0, .multi = true, .fp8 = true, .pf = true, .k2_2 = 10, .want = false },
++        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = false, .pf = true, .k2_2 = 10, .want = false },
++        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 0, .want = false },
++        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 8, .want = false },
+     };
+     for (cases) |tc| {
+         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+@@ -561,20 +569,23 @@ test "prefill attention fuses wo_a.0..3 rot_quant_e4m3 into attn_pf only when el
+         var w: @import("block.zig").Widths = .{};
+         for ([_][]const u8{ "wq_a", "wkv", "wq_b", "wo_b", "wo_a.0", "wo_a.1", "wo_a.2", "wo_a.3", "wo_a.4", "wo_a.5", "wo_a.6", "wo_a.7" }) |nm|
+             try w.dense.put(a, try std.fmt.allocPrint(a, "L0.attn.{s}", .{nm}), if (std.mem.eql(u8, nm, "wo_a.2")) tc.k2_2 else 10);
+-        const o: @import("block.zig").Options = .{ .world = tc.world, .branches = tc.ov > 0, .pf_overlap = tc.ov, .pfd = &dense_cfg, .pf_dense_fp8 = tc.fp8, .attn_pf_cuda = true };
++        const o: @import("block.zig").Options = .{ .world = tc.world, .branches = tc.ov > 0, .pf_overlap = tc.ov, .pfd = &dense_cfg, .pf_dense_fp8 = tc.fp8, .attn_pf_cuda = tc.pf };
+         var e: E = .{ .a = a, .cfg = &cfg, .w = &w, .o = o, .n = tc.n, .start = 0 };
+         var seg: Seg = .{ .e = &e, .staged = true, .ring = 1024, .multi = if (tc.multi) &sp else null };
+         try seg.attention(0);
+         var pf_len: usize = 0;
+         var pre_z: usize = 0;
++        var rms2: usize = 0;
+         var lo_u8 = false;
+         for (e.out.items) |c| {
+             if (std.mem.eql(u8, c.name, "tf_dsv41_attn_cuda_v1.pf")) {
+                 pf_len = c.args.len;
+                 lo_u8 = pf_len == 20 and c.args[17].arg.t.dt == .u8 and c.args[12].arg == .none;
+             }
++            if (std.mem.eql(u8, c.name, "tf_dsv41_attn_cuda_v1.rms2")) rms2 += 1;
+             if (std.mem.eql(u8, c.name, "tf_dsv41_pfdense_v1.gemm_fp8_pre") and std.mem.eql(u8, c.args[7].arg.t.role.buf, "L.z")) pre_z += 1;
+         }
++        try std.testing.expectEqual(@as(usize, @intFromBool(tc.pf)), rms2);
+         try std.testing.expectEqual(tc.want, pf_len == 20 and lo_u8 and pre_z == 4);
+     }
+ }
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index e25908dd87..68bc015f09 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -134,6 +134,7 @@ pub fn attnPf(f: dk.attn_pf.Set) void {
+     note(f.swa, dk.attn_pf.NT, dk.attn_pf.smem, 1);
+     note(f.comp, dk.attn_pf.NT, dk.attn_pf.smem, 1);
+     note(f.stream, dk.attn_pf.stream.NT, dk.attn_pf.stream.smem, 1);
++    note(f.rms2, dk.attn_pf.rms2.NT, dk.attn_pf.rms2.smem, 1);
+ }
+ pub fn pfdFp8(f: dk.pfd_fp8.Set) void {
+     const p = dk.ops.pfd;
+diff --git a/zig/src/families/deepseek_v41/kernels_attn_pf.zig b/zig/src/families/deepseek_v41/kernels_attn_pf.zig
+index 9e3ca42e49..23321902fc 100644
+--- a/zig/src/families/deepseek_v41/kernels_attn_pf.zig
++++ b/zig/src/families/deepseek_v41/kernels_attn_pf.zig
+@@ -4,6 +4,7 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const ops = @import("kernels_ops.zig");
+ pub const stream = @import("kernels_attn_stream.zig");
++pub const rms2 = @import("kernels_attn_rms2.zig");
+ const fitShared = cuda.qlinear.block.experts.fitShared;
+ 
+ pub const name: [:0]const u8 = "TF_DSV41_ATTN_PF_CUDA";
+@@ -67,13 +68,14 @@ pub const Set = struct {
+     swa: cuda.Function,
+     comp: cuda.Function,
+     stream: cuda.Function,
++    rms2: cuda.Function,
+ 
+     pub fn resolve(m_attn: cuda.Module, optin: u32) !Set {
+         const swa = try m_attn.function(swa_symbol);
+         if (!try fitShared(swa, swa_symbol, smem, optin)) return error.SharedMemoryTooSmall;
+         const comp = try m_attn.function(comp_symbol);
+         if (!try fitShared(comp, comp_symbol, smem, optin)) return error.SharedMemoryTooSmall;
+-        return .{ .swa = swa, .comp = comp, .stream = try stream.resolve(m_attn, optin) };
++        return .{ .swa = swa, .comp = comp, .stream = try stream.resolve(m_attn, optin), .rms2 = try rms2.resolve(m_attn) };
+     }
+ };
+ 
+@@ -213,6 +215,7 @@ pub fn pfExt(o: ops.Ops, set: ?Set, args: anytype, kwargs: anytype, comptime rp:
+ 
+ test "attn_pf: ABI layout, SMEM bound, symbols, knob and argument validation" {
+     _ = stream;
++    _ = rms2;
+     const t = std.testing;
+     try t.expectEqual(@as(usize, 224), @sizeOf(Args));
+     try t.expectEqual(@as(u32, 88832), smem);
+diff --git a/zig/src/families/deepseek_v41/kernels_attn_rms2.zig b/zig/src/families/deepseek_v41/kernels_attn_rms2.zig
+new file mode 100644
+index 0000000000..1321da90f6
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kernels_attn_rms2.zig
+@@ -0,0 +1,156 @@
++//! Native CUDA dual-RMSNorm (attn_rms2.cuh in dsv41_attn, replacing Triton AOT _rms2 under TF_DSV41_ATTN_PF_CUDA).
++
++const std = @import("std");
++const cuda = @import("cuda");
++const ops = @import("kernels_ops.zig");
++
++pub const symbol: [:0]const u8 = "tf_dsv41_attn_rms2";
++pub const NT: u32 = 128;
++pub const warps: u32 = NT / 32;
++pub const smem: u32 = 0;
++
++pub const Error = error{ Shape, AttnPfNotLoaded };
++
++/// ABI mirror of dsv41_attn::Rms2Args in attn_rms2.cuh.
++pub const Args = extern struct {
++    xa: u64 = 0,
++    wa: u64 = 0,
++    oa: u64 = 0,
++    xa_rs: i64 = 0,
++    oa_rs: i64 = 0,
++    xb: u64 = 0,
++    wb: u64 = 0,
++    ob: u64 = 0,
++    xb_rs: i64 = 0,
++    ob_rs: i64 = 0,
++    inv_ka: f32 = 0,
++    inv_kb: f32 = 0,
++    eps: f32 = 0,
++    n: c_int = 0,
++    ka: c_int = 0,
++    kb: c_int = 0,
++    pdl: c_int = 0,
++    _pad: c_int = 0,
++};
++
++comptime {
++    std.debug.assert(@sizeOf(Args) == 112);
++    std.debug.assert(@offsetOf(Args, "xb") == 40 and @offsetOf(Args, "inv_ka") == 80 and @offsetOf(Args, "n") == 92 and @offsetOf(Args, "pdl") == 104);
++}
++
++pub fn resolve(m_attn: cuda.Module) !cuda.Function {
++    return m_attn.function(symbol);
++}
++
++pub fn validate(a: Args) Error!void {
++    if (a.n < 1 or a.ka < 1 or a.kb < 1) return error.Shape;
++    if (a.xa_rs < a.ka or a.oa_rs < a.ka or a.xb_rs < a.kb or a.ob_rs < a.kb) return error.Shape;
++    if (a.xa == 0 or a.wa == 0 or a.oa == 0 or a.xb == 0 or a.wb == 0 or a.ob == 0) return error.Shape;
++    if ((a.xa & 1) != 0 or (a.oa & 1) != 0 or (a.xb & 1) != 0 or (a.ob & 1) != 0) return error.Shape;
++    if ((a.wa & 3) != 0 or (a.wb & 3) != 0) return error.Shape;
++    if (a.pdl != 0 and a.pdl != 1) return error.Shape;
++}
++
++pub fn launch(o: ops.Ops, fun: cuda.Function, a: Args) !void {
++    try validate(a);
++    var args: cuda.Args = .{};
++    args.add(a);
++    const n: usize = @intCast(a.n);
++    try o.go(fun, .{ (n + warps - 1) / warps, 2, 1 }, NT, smem, null, &args);
++}
++
++fn checkRow2d(t: anytype, n: i64, k: i64) error{WrongArgument}!void {
++    if (t.dtype != .bf16 or t.shape.len != 2 or t.stride.len != 2 or t.shape[0] != n or t.shape[1] != k or t.stride[1] != 1) return error.WrongArgument;
++}
++
++fn checkWeight(w: anytype, k: i64) error{WrongArgument}!void {
++    if (w.dtype != .f32 or w.shape.len != 1 or w.stride.len != 1 or w.shape[0] < k or w.stride[0] != 1) return error.WrongArgument;
++}
++
++/// tf_dsv41_attn_cuda_v1.rms2 replay dispatch.
++pub fn ext(o: ops.Ops, set: anytype, args: anytype, kwargs: anytype, comptime rp: type) !bool {
++    const s = set orelse return error.AttnPfNotLoaded;
++    const c: rp.Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xa", "wa", "oa", "inv_ka", "xb", "wb", "ob", "inv_kb", "eps", "pdl" } };
++    const xa = try c.tensor(0);
++    const wa = try c.tensor(1);
++    const oa = try c.tensor(2);
++    const xb = try c.tensor(4);
++    const wb = try c.tensor(5);
++    const ob = try c.tensor(6);
++    if (xa.shape.len != 2 or xb.shape.len != 2 or xa.shape[0] < 1 or xa.shape[1] < 1 or xb.shape[1] < 1) return error.WrongArgument;
++    const n = xa.shape[0];
++    const ka = xa.shape[1];
++    const kb = xb.shape[1];
++    try checkRow2d(xa, n, ka);
++    try checkRow2d(oa, n, ka);
++    try checkRow2d(xb, n, kb);
++    try checkRow2d(ob, n, kb);
++    try checkWeight(wa, ka);
++    try checkWeight(wb, kb);
++    try launch(o, s.rms2, .{
++        .xa = xa.ptr,
++        .wa = wa.ptr,
++        .oa = oa.ptr,
++        .xa_rs = xa.stride[0],
++        .oa_rs = oa.stride[0],
++        .xb = xb.ptr,
++        .wb = wb.ptr,
++        .ob = ob.ptr,
++        .xb_rs = xb.stride[0],
++        .ob_rs = ob.stride[0],
++        .inv_ka = @floatCast(try c.float(3)),
++        .inv_kb = @floatCast(try c.float(7)),
++        .eps = @floatCast(try c.float(8)),
++        .n = @intCast(n),
++        .ka = @intCast(ka),
++        .kb = @intCast(kb),
++        .pdl = @intFromBool(try c.boolean(9, false)),
++    });
++    return true;
++}
++
++test "attn_rms2: ABI layout, symbol and argument validation" {
++    const t = std.testing;
++    try t.expectEqual(@as(usize, 112), @sizeOf(Args));
++    try t.expectEqualStrings("tf_dsv41_attn_rms2", symbol);
++    const base: Args = .{
++        .xa = 0x100,
++        .wa = 0x200,
++        .oa = 0x300,
++        .xa_rs = 1280,
++        .oa_rs = 1280,
++        .xb = 0x400,
++        .wb = 0x500,
++        .ob = 0x600,
++        .xb_rs = 512,
++        .ob_rs = 512,
++        .inv_ka = 1.0 / 1280.0,
++        .inv_kb = 1.0 / 512.0,
++        .eps = 1e-6,
++        .n = 8064,
++        .ka = 1280,
++        .kb = 512,
++    };
++    try validate(base);
++    var unaligned = base;
++    unaligned.xa = 0x102;
++    unaligned.ka = 127;
++    unaligned.xa_rs = 127;
++    unaligned.oa_rs = 127;
++    try validate(unaligned);
++    var bad = base;
++    bad.n = 0;
++    try t.expectError(error.Shape, validate(bad));
++    bad = base;
++    bad.xa_rs = 1024;
++    try t.expectError(error.Shape, validate(bad));
++    bad = base;
++    bad.wa = 0x202;
++    try t.expectError(error.Shape, validate(bad));
++    bad = base;
++    bad.xa = 0x101;
++    try t.expectError(error.Shape, validate(bad));
++    bad = base;
++    bad.pdl = 2;
++    try t.expectError(error.Shape, validate(bad));
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index 60d521d4bb..7e55759931 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -198,6 +198,7 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
+     if (is(ext, "tf_dsv41_x3ld_epi_v1")) return x3ldEpiExt(k.experts(s), func, args, kwargs);
+     if (is(ext, "tf_dsv41_attn_cuda_v1") and is(func, "pf")) return kernels.attn_pf.pfExt(k.others(s), k.attn_pf, args, kwargs, @This());
+     if (is(ext, "tf_dsv41_attn_cuda_v1") and is(func, "stream_topk")) return replay_ops.streamTopkExt(k.others(s), k.attn_pf, args, kwargs);
++    if (is(ext, "tf_dsv41_attn_cuda_v1") and is(func, "rms2")) return kernels.attn_pf.rms2.ext(k.others(s), k.attn_pf, args, kwargs, @This());
+     if (is(ext, "tf_dsv41_attn_cuda_v1")) return attnExt(k.others(s), func, args, kwargs, k.attn_swa_direct);
+     if (is(ext, "tf_dsv41_topk_b_v1") and is(func, "topk")) return topkCall(k.others(s), args, kwargs, true);
+     if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "run")) return mhcRun(k.others(s), args, kwargs);

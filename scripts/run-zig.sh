@@ -11,26 +11,67 @@ export CONFIG=${CONFIG:-config/prod-zig.env}
 safe_main "${BASH_SOURCE[0]}" "$@"
 set -euo pipefail
 cd "${safe_exec%/*}/.."
-rank=${1:?usage: run-zig.sh 0|1 [--dry-run|--effective-profile|--identity|--check-aot|--detach]}
-[[ "$rank" == 0 || "$rank" == 1 ]] || { echo 'rank must be 0 or 1' >&2; exit 2; }
+rank=${1:?usage: run-zig.sh RANK [--dry-run|--effective-profile|--identity|--check-aot|--detach]}
+[[ "$rank" =~ ^(0|[1-9][0-9]*)$ ]] || { echo 'rank must be a non-negative integer' >&2; exit 2; }
 mode=${2:-}
 case "$mode" in ''|--dry-run|--effective-profile|--identity|--check-aot|--detach) ;; *) echo 'unknown launch option' >&2; exit 2 ;; esac
 config=${CONFIG:-config/prod-zig.env}
 [[ -f "$config" ]] || { echo 'configuration missing; copy a native profile to CONFIG' >&2; exit 2; }
+caller_tp_device=${TF_TP_DEVICE:-}
 set -a
 source "$config" >/dev/null 2>&1
 { set +x; } 2>/dev/null
 set +a
 safe_credentials || exit $?
+world=${TF_TP_WORLD:-2}
+if ! [[ "$world" =~ ^[1-9][0-9]*$ ]] || (( world < 1 || world > 64 )); then
+    echo 'TF_TP_WORLD must be an integer in 1..64' >&2; exit 2
+fi
+(( rank < world )) || { echo "rank must be in 0..$((world - 1)) for TF_TP_WORLD=$world" >&2; exit 2; }
+comm_backend=${TF_COMM_BACKEND:-roce}
+case "$comm_backend" in roce|nccl|mailbox) ;; *) echo 'TF_COMM_BACKEND must be roce, nccl or mailbox' >&2; exit 2 ;; esac
+tp_device=${caller_tp_device:-${TF_TP_DEVICE:-0}}
+if ! [[ "$tp_device" =~ ^(0|[1-9][0-9]*)$ ]] || (( tp_device > 63 )); then
+    echo 'TF_TP_DEVICE must be an integer in 0..63' >&2; exit 2
+fi
+gpu_devices=${GPU_DEVICES:-${CUDA_VISIBLE_DEVICES-all}}
+if [[ "$gpu_devices" == all ]]; then
+    gpu_arg=all
+elif [[ "$gpu_devices" =~ ^[0-9]+(,[0-9]+)*$ || "$gpu_devices" =~ ^(GPU|MIG)-[0-9a-fA-F-]+(,(GPU|MIG)-[0-9a-fA-F-]+)*$ ]]; then
+    gpu_arg="\"device=$gpu_devices\""
+    IFS=',' read -r -a gpu_list <<< "$gpu_devices"
+    if (( tp_device >= ${#gpu_list[@]} )); then
+        echo "TF_TP_DEVICE=$tp_device is out of range for GPU_DEVICES=$gpu_devices (container sees logical devices 0..$((${#gpu_list[@]} - 1)))" >&2
+        exit 2
+    fi
+else
+    echo 'GPU_DEVICES must be all, a comma-separated list of GPU indices, or GPU/MIG UUIDs' >&2
+    exit 2
+fi
+[[ -z "${CUDA_SM:-}" || "$CUDA_SM" =~ ^[0-9]+$ ]] || { echo 'CUDA_SM must be numeric (e.g. 90, 120, 121)' >&2; exit 2; }
 serving=0
 if [[ "$rank" == 0 && "$mode" != --check-aot && "$mode" != --identity ]]; then serving=1; fi
 if [[ "$serving" == 1 && ( -n "${TENSORFOLD_API_KEY:-}" || "${TF_NATIVE_REQUIRE_FILE:-0}" == 1 ) && -z "${NATIVE_AUTH_FILE:-}" ]]; then
     echo 'native authentication requires NATIVE_AUTH_FILE; move TENSORFOLD_API_KEY out of CONFIG into an owned mode-0600 file' >&2
     exit 2
 fi
-for key in IMAGE TF_TP_MASTER NCCL_SOCKET_IFNAME NCCL_IB_HCA MODEL_DIR ENGRAM_DIR ASSETS_DIR PREPARED_DIR STATE_DIR CACHE_DIR; do
+required_keys=(IMAGE MODEL_DIR ENGRAM_DIR ASSETS_DIR PREPARED_DIR STATE_DIR CACHE_DIR)
+if (( world > 1 )); then
+    required_keys+=(TF_TP_MASTER)
+else
+    TF_TP_MASTER=${TF_TP_MASTER:-127.0.0.1}
+fi
+if [[ "$comm_backend" == roce ]]; then
+    required_keys+=(NCCL_SOCKET_IFNAME NCCL_IB_HCA)
+fi
+for key in "${required_keys[@]}"; do
     [[ -n "${!key:-}" && "${!key}" != *'<'* ]] || { echo "set required native setting $key" >&2; exit 2; }
 done
+host_arch=$(safe_capture names uname -m)
+is_gb10=0
+if [[ ( "$host_arch" == aarch64 || "$host_arch" == arm64 ) && "${CUDA_SM:-121}" == 121 ]]; then
+    is_gb10=1
+fi
 rev=$(safe_capture revision cat config/tensorfold.rev)
 # The engine tree the recipe's patch series gives on that upstream commit (scripts/build-native.sh).
 tree=
@@ -47,10 +88,38 @@ values=()
 while IFS= read -r key; do
     [[ -n "$key" ]] || continue
     values+=("${!key}")
+    if [[ "$comm_backend" != roce ]]; then
+        case "$key" in TF_TP_ROCE_*|TF_ROCE|TF_ROCE_*|NCCL_IB_HCA) continue ;; esac
+    fi
     export "$key"
     # TF_TP_ROCE_HCA forwarding contributed by rootsbymenda in #63.
     envs+=(-e "$key")
 done <<< "$forward_names"
+if [[ -n "${TF_CUDA_HOST_WFE:-}" ]]; then
+    values+=("$TF_CUDA_HOST_WFE")
+    if [[ "$host_arch" == aarch64 || "$host_arch" == arm64 ]]; then
+        export TF_CUDA_HOST_WFE
+        envs+=(-e TF_CUDA_HOST_WFE)
+    else
+        export -n TF_CUDA_HOST_WFE
+        if [[ "$TF_CUDA_HOST_WFE" != 0 ]]; then
+            echo "note: omitting TF_CUDA_HOST_WFE on $host_arch (aarch64 only)" >&2
+        fi
+    fi
+fi
+if [[ -n "${TF_DSV41_L2PF_PACE_GBPS:-}" ]]; then
+    values+=("$TF_DSV41_L2PF_PACE_GBPS")
+    if [[ "$is_gb10" == 1 || "$TF_DSV41_L2PF_PACE_GBPS" != 150 ]]; then
+        export TF_DSV41_L2PF_PACE_GBPS
+        envs+=(-e TF_DSV41_L2PF_PACE_GBPS)
+    else
+        export -n TF_DSV41_L2PF_PACE_GBPS
+        echo "note: omitting GB10 TF_DSV41_L2PF_PACE_GBPS=150 on non-SM-121 host ($host_arch, CUDA_SM=${CUDA_SM:-unset})" >&2
+    fi
+fi
+if [[ "$is_gb10" == 0 && "${TF_DSV41_L2PF:-0}" == 1 && ( -z "${TF_DSV41_L2PF_PACE_GBPS:-}" || "${TF_DSV41_L2PF_PACE_GBPS:-}" == 150 ) ]]; then
+    echo 'warning: TF_DSV41_L2PF=1 uses the engine default 150 GB/s pacing kernel; set TF_DSV41_L2PF=0 on discrete RTX GPUs to disable it' >&2
+fi
 # Check shell values before the supervisor removes credential aliases from
 # child environments. A tainted control must fail, not silently disappear.
 [[ ${#values[@]} == 0 ]] || safe_check_argv "${values[@]}" || exit 2
@@ -61,27 +130,31 @@ case "${TF_CUDA_COMPAT:-}" in ''|0|1) ;;
     *) echo 'TF_CUDA_COMPAT must be 0 or 1' >&2; exit 2 ;; esac
 prefix=${CONTAINER_PREFIX:-tensorfold-zig}
 [[ "$prefix" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || { echo 'invalid CONTAINER_PREFIX' >&2; exit 2; }
-args=(docker run --rm --init --name "$prefix-r$rank" --gpus all --ipc=host --network host
-      --device /dev/infiniband --ulimit memlock=-1 --cap-add IPC_LOCK
-      --label "org.tensorfold.revision=$rev" --label "org.tensorfold.rank=$rank"
-      -v "$MODEL_DIR:/model:ro" -v "$ENGRAM_DIR:/engram:ro" -v "$ASSETS_DIR:/assets:ro"
-      -v "$PREPARED_DIR:/prepared" -v "$STATE_DIR:/state" -v "$STATE_DIR/sessions:/sessions"
-      -v "$CACHE_DIR:/cache" "${envs[@]}"
-      -e TF_TP_WORLD=2 -e "TF_TP_RANK=$rank" -e TF_TP_DEVICE=0
-      -e "TF_TP_MASTER=$TF_TP_MASTER" -e "TF_TP_PORT=${TF_TP_PORT:-29571}"
-      -e "TF_COMM_BACKEND=${TF_COMM_BACKEND:-roce}"
-      -e TF_DSV41_ASSETS=/assets -e TF_DSV41_ENGRAM_DIR=/engram
-      -e TF_TP_KERNEL_IMAGE=/opt/tensorfold/share/tp_mailbox.fatbin)
+args=(docker run --rm --init --name "$prefix-r$rank" --gpus "$gpu_arg" --ipc=host --network host)
+if [[ "$comm_backend" == roce && "${TF_TP_ROCE_WIRE:-verbs}" != shm ]]; then
+    args+=(--device /dev/infiniband)
+fi
+args+=(--ulimit memlock=-1 --cap-add IPC_LOCK
+       --label "org.tensorfold.revision=$rev" --label "org.tensorfold.rank=$rank"
+       --label "org.tensorfold.world=$world"
+       -v "$MODEL_DIR:/model:ro" -v "$ENGRAM_DIR:/engram:ro" -v "$ASSETS_DIR:/assets:ro"
+       -v "$PREPARED_DIR:/prepared" -v "$STATE_DIR:/state" -v "$STATE_DIR/sessions:/sessions"
+       -v "$CACHE_DIR:/cache" "${envs[@]}"
+       -e "TF_TP_WORLD=$world" -e "TF_TP_RANK=$rank" -e "TF_TP_DEVICE=$tp_device"
+       -e "TF_TP_MASTER=$TF_TP_MASTER" -e "TF_TP_PORT=${TF_TP_PORT:-29571}"
+       -e "TF_COMM_BACKEND=$comm_backend"
+       -e TF_DSV41_ASSETS=/assets -e TF_DSV41_ENGRAM_DIR=/engram
+       -e TF_TP_KERNEL_IMAGE=/opt/tensorfold/share/tp_mailbox.fatbin)
 [[ -z "${CPUSET_CPUS:-}" ]] || args+=(--cpuset-cpus "$CPUSET_CPUS")
 [[ -z "${TF_CUDA_COMPAT:-}" ]] || args+=(-e "TF_CUDA_COMPAT=$TF_CUDA_COMPAT")
-# Authentication belongs to the head server alone. The native engine reads the
-# restricted file itself; neither Docker environment nor argv carries its keys.
-if [[ "$serving" == 1 && -n "${NATIVE_AUTH_FILE:-}" ]]; then
-    # Its last check: a file named like a credential label (api-key, secret) makes the mount argument
+check_secret_mount() {
+    local var=$1 path=$2 dest=$3 example=$4
+    # A file named like a credential label (api-key, secret) makes the mount argument
     # "<path>:/run/...:ro" read as "name: value", which the argument check refuses; name it here instead.
     safe_command python3 -c '
 import os, stat, sys
-path, shared = sys.argv[1], [os.path.realpath(d) for d in sys.argv[2:] if d]
+var, path, dest, example = sys.argv[1:5]
+shared = [os.path.realpath(d) for d in sys.argv[5:] if d]
 try:
     if (not os.path.isabs(path) or any(c in path for c in ":\r\n")
             or os.path.realpath(path) != os.path.normpath(path)):
@@ -95,14 +168,24 @@ try:
     if any(os.path.commonpath([path, d]) == d for d in shared):
         raise ValueError
 except (OSError, ValueError):
-    raise SystemExit("NATIVE_AUTH_FILE must be a nonempty regular file with mode 0600, owned by you or root, at an absolute symlink-free path outside the checkout and the model, engram, assets, prepared, state and cache directories")
+    raise SystemExit(f"{var} must be a nonempty regular file with mode 0600, owned by you or root, at an absolute symlink-free path outside the checkout and the model, engram, assets, prepared, state and cache directories")
 sys.path.insert(0, "scripts")
 from redact import redact_argv
-mount = "%s:/run/tensorfold/auth-keys:ro" % path
+mount = f"{path}:{dest}:ro"
 if redact_argv(["-v", mount]) != ["-v", mount]:
-    raise SystemExit("NATIVE_AUTH_FILE has a file name that reads as a credential label, so its mount argument would be refused; rename the file, for example to keys")
-' "$NATIVE_AUTH_FILE" "$PWD" "$MODEL_DIR" "$ENGRAM_DIR" "$ASSETS_DIR" "$PREPARED_DIR" "$STATE_DIR" "$CACHE_DIR" || exit 2
+    raise SystemExit(f"{var} has a file name that reads as a credential label, so its mount argument would be refused; rename the file, for example to {example}")
+' "$var" "$path" "$dest" "$example" "$PWD" "$MODEL_DIR" "$ENGRAM_DIR" "$ASSETS_DIR" "$PREPARED_DIR" "$STATE_DIR" "$CACHE_DIR" || exit 2
+}
+# Authentication belongs to the head server alone. The native engine reads the
+# restricted file itself; neither Docker environment nor argv carries its keys.
+if [[ "$serving" == 1 && -n "${NATIVE_AUTH_FILE:-}" ]]; then
+    check_secret_mount NATIVE_AUTH_FILE "$NATIVE_AUTH_FILE" /run/tensorfold/auth-keys keys
     args+=(-v "$NATIVE_AUTH_FILE:/run/tensorfold/auth-keys:ro")
+fi
+# Multi-host TP bootstrap key (read by every rank; mounted read-only, never inside a shared data dir).
+if [[ "$mode" != --check-aot && "$mode" != --identity && -n "${TF_RANK_SECRET_FILE:-}" ]]; then
+    check_secret_mount TF_RANK_SECRET_FILE "$TF_RANK_SECRET_FILE" /run/tensorfold/rank-key rank-group
+    args+=(-v "$TF_RANK_SECRET_FILE:/run/tensorfold/rank-key:ro" -e TF_RANK_SECRET_FILE=/run/tensorfold/rank-key)
 fi
 args+=("$IMAGE")
 if [[ "$rank" == 0 ]]; then
@@ -140,9 +223,9 @@ if [[ "$mode" == --check-aot ]]; then
     # No GPU device is exposed for host-only enumeration.
     safe_command docker run --rm --init --runtime=runc -e NVIDIA_VISIBLE_DEVICES=void \
         -v "$ASSETS_DIR:/assets:ro" -v "$STATE_DIR:/state" "${envs[@]}" \
-        -e TF_TP_WORLD=2 -e "TF_TP_RANK=$rank" -e TF_TP_DEVICE=0 \
+        -e "TF_TP_WORLD=$world" -e "TF_TP_RANK=$rank" -e "TF_TP_DEVICE=$tp_device" \
         -e "TF_TP_MASTER=$TF_TP_MASTER" -e "TF_TP_PORT=${TF_TP_PORT:-29571}" \
-        -e "TF_COMM_BACKEND=${TF_COMM_BACKEND:-roce}" \
+        -e "TF_COMM_BACKEND=$comm_backend" \
         -e TF_DSV41_ASSETS=/assets -e TF_DSV41_ENGRAM_DIR=/engram \
         -e TF_TP_KERNEL_IMAGE=/opt/tensorfold/share/tp_mailbox.fatbin \
         "$IMAGE" tf-dsv41 aot-needs /assets/sigs.json "/state/aot-needs-r$rank.json"
@@ -152,7 +235,8 @@ fi
 for key in MODEL_DIR ENGRAM_DIR ASSETS_DIR CACHE_DIR; do
     [[ -d "${!key}" ]] || { echo "required native directory missing: $key" >&2; exit 2; }
 done
-identity=$(safe_capture json python3 scripts/check_native_assets.py --rank "$rank" --model "$MODEL_DIR" \
+export TF_TP_WORLD=$world
+identity=$(safe_capture json python3 scripts/check_native_assets.py --rank "$rank" --world "$world" --model "$MODEL_DIR" \
     --engram "$ENGRAM_DIR" --assets "$ASSETS_DIR" --context "${TF_DSV41_CONTEXT:-4096}" \
     --revision "$rev" --image-id "$image_id")
 if [[ "$mode" == --identity ]]; then printf '%s\n' "$identity"; exit; fi
@@ -166,8 +250,12 @@ fi
 if [[ "${PREFLIGHT:-0}" == 1 ]]; then
     rc=0
     read -r -a pf_args <<< "${PREFLIGHT_ARGS:-}"
-    safe_command python3 scripts/preflight.py --config "$config" --rank "$rank" "${pf_args[@]}" || rc=$?
+    safe_command python3 scripts/preflight.py --config "$config" --rank "$rank" --world "$world" "${pf_args[@]}" || rc=$?
     if (( rc >= 2 )); then echo "rank $rank: preflight failed (exit $rc)" >&2; exit 2; fi
+fi
+if [[ "$comm_backend" == roce && "${TF_TP_ROCE_WIRE:-verbs}" != shm && ! -d /dev/infiniband ]]; then
+    echo 'TF_COMM_BACKEND=roce requires /dev/infiniband; set TF_COMM_BACKEND=nccl or mailbox on hosts without InfiniBand' >&2
+    exit 2
 fi
 safe_command mkdir -p "$PREPARED_DIR" "$STATE_DIR/sessions"
 safe_command "${args[@]}"

@@ -1,0 +1,121 @@
+From 4719e3513fb76eeb4fbcb015451aed841c761f9e Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 09:43:55 +0700
+Subject: [PATCH 20/21] deepseek: size target.zig slot arrays and prefill
+ segments to iface.max_slots (32)
+
+The initial TF_DSV41_SLOTS=32 commit widened live slot metadata to
+iface.max_slots (32), leaving target.zig's per-slot arrays (releasing,
+abandoning, first_bits, max_new, last_resumed, last_miss, replayed,
+segs, slots, out) and block_prefill_emit.zig's planRuns segment table
+at 16, causing available(slot) to reject slots 16..31 with error.NoSlot.
+
+Widen those arrays to iface.max_slots (32) so 32 concurrent slots run
+with zero NoSlot errors.
+---
+ .../deepseek_v41/block_prefill_emit.zig       | 14 +++++------
+ zig/src/families/deepseek_v41/target.zig      | 24 +++++++++----------
+ 2 files changed, 19 insertions(+), 19 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block_prefill_emit.zig b/zig/src/families/deepseek_v41/block_prefill_emit.zig
+index b8d29d2299..149040856b 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_emit.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_emit.zig
+@@ -51,16 +51,16 @@ pub fn planRuns(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths
+         const sp = [_]Span{ .{ .slot = 0, .start = 0, .n = rows - 17 }, .{ .slot = 1, .start = 0, .n = 17 } };
+         if (emitMulti(a, cfg, w, o, enc, &sp, part)) |cs| try out.append(a, cs) else |e| if (e != error.Unsupported) return e;
+     }
+-    // the counts' widest layout: 15 segments of 17 rows (each padded 3 to the next multiple of 4) and the rest
+-    if (rows > 16 * 17) {
+-        var sp: [16]Span = undefined;
+-        for (sp[0..15], 0..) |*x, i| x.* = .{ .slot = @intCast(i), .start = 0, .n = 17 };
+-        sp[15] = .{ .slot = 15, .start = 0, .n = rows - 15 * 17 };
++    // the counts' widest layout: 31 segments of 17 rows (each padded 3 to the next multiple of 4) and the rest
++    if (rows > 32 * 17) {
++        var sp: [32]Span = undefined;
++        for (sp[0..31], 0..) |*x, i| x.* = .{ .slot = @intCast(i), .start = 0, .n = 17 };
++        sp[31] = .{ .slot = 31, .start = 0, .n = rows - 31 * 17 };
+         if (emitMulti(a, cfg, w, o, enc, &sp, part)) |cs| try out.append(a, cs) else |e| if (e != error.Unsupported) return e;
+     }
+     if (dec) |d| {
+-        var tails: [16]Span = undefined;
+-        const k: usize = @intCast(@min(16, @divFloor(rows, ced.keep)));
++        var tails: [32]Span = undefined;
++        const k: usize = @intCast(@min(32, @divFloor(rows, ced.keep)));
+         if (k >= 2) {
+             for (tails[0..k], 0..) |*t, i| t.* = .{ .slot = @intCast(i), .start = 0, .n = ced.keep };
+             if (emitMulti(a, cfg, w, o, d, tails[0..k], .decoder)) |cs| try out.append(a, cs) else |e| if (e != error.Unsupported) return e;
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 129b57e214..384c39d062 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -41,7 +41,7 @@ pub const GpuTarget = struct {
+     /// structured output (grammar_gpu.zig, every rank): masked rows staged before their picks; null refuses them
+     grammar: ?*gg.Masks = null,
+     /// each slot's next first token's bits (`first_mask`, taken by its prefill / finish / tail); empty: none
+-    first_bits: [16][]const u32 = @splat(&.{}),
++    first_bits: [iface.max_slots][]const u32 = @splat(&.{}),
+     /// a tree window's masks (its rows') while the resolver runs its chains
+     tree_masks: []const u32 = &.{},
+     tree_rows: usize = 0,
+@@ -52,22 +52,22 @@ pub const GpuTarget = struct {
+     pass: ?iface.Pass = null,
+     ingest_window: u32 = 0,
+     /// each slot's next request's reply budget (`admit`, before its prefill): its pool admission's price
+-    max_new: [16]?u64 = @splat(null),
++    max_new: [iface.max_slots]?u64 = @splat(null),
+     /// the next `begin`'s admission as the round planner decided it (kv/sched.zig); null: priced at `begin`
+     admission: ?Planned = null,
+     /// each slot's last `prefill`'s resume point and miss account (`resumed` / `missed`, for the reply's cache stats)
+-    last_resumed: [16]u64 = @splat(0),
+-    last_miss: [16]?@import("kv").sessions.store.Miss = @splat(null),
++    last_resumed: [iface.max_slots]u64 = @splat(0),
++    last_miss: [iface.max_slots]?@import("kv").sessions.store.Miss = @splat(null),
+     /// releases wait for `settleReleases` (the rounds: after the next round's admissions are decided)
+     defer_release: bool = false,
+     /// TF_DSV41_ENGRAM_WARM=1 (`warm`): commit and draft-end Engram warms (every rank alike)
+     engram_warm: bool = false,
+-    releasing: [16]bool = @splat(false),
+-    abandoning: [16]bool = @splat(false),
++    releasing: [iface.max_slots]bool = @splat(false),
++    abandoning: [iface.max_slots]bool = @splat(false),
+     /// TF_DSV41_PIECE_RUNS: rounds whose pieces ran as one multi-segment run
+     piece_runs: u64 = 0,
+     /// TF_DSV41_REPLAY_RUNS: slots whose decoder replay a batched run did (`finish` / `tail` skip it), and the runs
+-    replayed: [16]bool = @splat(false),
++    replayed: [iface.max_slots]bool = @splat(false),
+     replay_runs: u64 = 0,
+ 
+     /// A request's admission (kv/sched.zig Admission + the round's spills, with its first admission).
+@@ -302,8 +302,8 @@ pub const GpuTarget = struct {
+     /// A round's pieces of several slots (TF_DSV41_PIECE_RUNS): their encoder passes in one run, then each snapshot.
+     fn pieces(p: *anyopaque, list: []const iface.Target.Piece) anyerror!void {
+         const t = self_(p);
+-        if (list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
+-            var segs: [16]pf.MultiSeg = undefined;
++        if (list.len > 1 and list.len <= iface.max_slots and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
++            var segs: [iface.max_slots]pf.MultiSeg = undefined;
+             for (list, segs[0..list.len]) |q, *seg| {
+                 if (q.start >= q.end or q.end + 1 > q.ids.len) return error.NotAChain;
+                 seg.* = .{ .slot = q.slot, .start = q.start, .ids = q.ids[q.start..q.end] };
+@@ -439,7 +439,7 @@ pub const GpuTarget = struct {
+     fn replays(p: *anyopaque, list: []const iface.Target.Final) anyerror!void {
+         const t = self_(p);
+         if (list.len < 2 or pf.state(t.f).mode != .replay or t.f.pf_switch == null) return;
+-        var segs: [16]pf.MultiSeg = undefined;
++        var segs: [iface.max_slots]pf.MultiSeg = undefined;
+         var n: usize = 0;
+         for (list) |q| {
+             if (q.ids.len < 2 or n == segs.len) continue;
+@@ -451,9 +451,9 @@ pub const GpuTarget = struct {
+         }
+         if (n < 2 or !try pf.replayRunnable(t.f, segs[0..n])) return;
+         try t.onSlot(segs[0].slot); // the slots' pending windows kept (every rank), as each `finish` does
+-        var slots: [16]u32 = undefined;
++        var slots: [iface.max_slots]u32 = undefined;
+         for (segs[0..n], slots[0..n]) |seg, *x| x.* = seg.slot;
+-        var out: [16]pf.Replayed = undefined;
++        var out: [iface.max_slots]pf.Replayed = undefined;
+         try t.f.replayMulti(slots[0..n], &out);
+         for (out[0..n]) |o| {
+             t.replayed[o.slot] = true;

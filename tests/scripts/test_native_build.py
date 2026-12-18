@@ -39,7 +39,8 @@ def test_build_resolves_pin_and_cleans_private_context(tmp_path, source, kind, d
     source_head = git(repo, 'rev-parse', 'HEAD')
     recipe = tmp_path / 'recipe'
     for name in ('scripts/build-native.sh', 'scripts/safe_exec.py', 'scripts/safe_output.py',
-                 'scripts/redact.py', 'scripts/safe_quote.py', 'scripts/safe_shell.sh', 'scripts/watchdog_io.py', 'docker/zig/Dockerfile', 'docker/zig/fetch-source.sh'):
+                 'scripts/redact.py', 'scripts/safe_quote.py', 'scripts/safe_shell.sh', 'scripts/watchdog_io.py',
+                 'scripts/libproof.sh', 'docker/zig/Dockerfile', 'docker/zig/fetch-source.sh'):
         target = recipe / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, target)
@@ -76,7 +77,7 @@ sys.exit(int(os.environ['DOCKER_EXIT']))
     assert sorted(p.relative_to(capture).as_posix() for p in capture.rglob('*') if p.is_file()) == [
         'call.json', 'docker/zig/Dockerfile', 'docker/zig/fetch-source.sh',
         'docker/zig/source/.keep', 'docker/zig/source/engine.bundle', 'patches/.keep',
-        'scripts/redact.py', 'scripts/safe_exec.py', 'scripts/safe_output.py', 'scripts/safe_quote.py',
+        'scripts/libproof.sh', 'scripts/redact.py', 'scripts/safe_exec.py', 'scripts/safe_output.py', 'scripts/safe_quote.py',
         'scripts/safe_shell.sh', 'scripts/watchdog_io.py']
     output = tmp_path / 'resolved'
     subprocess.run(['bash', str(capture / 'docker/zig/fetch-source.sh'), pin, str(output),
@@ -110,7 +111,7 @@ def _build_recipe(tmp_path, pin):
     recipe = tmp_path / 'recipe'
     for name in ('scripts/build-native.sh', 'scripts/safe_exec.py', 'scripts/safe_output.py',
                  'scripts/redact.py', 'scripts/safe_quote.py', 'scripts/safe_shell.sh', 'scripts/watchdog_io.py',
-                 'docker/zig/Dockerfile', 'docker/zig/fetch-source.sh'):
+                 'scripts/libproof.sh', 'docker/zig/Dockerfile', 'docker/zig/fetch-source.sh'):
         target = recipe / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, target)
@@ -253,3 +254,49 @@ def test_runtime_image_carries_the_compute_lane_interpreter():
     runtime = (ROOT / 'docker/zig/Dockerfile').read_text().split('FROM ${CUDA_RUNTIME}', 1)[1]
     install = runtime.split('RUN apt-get update', 1)[1].split('&& apt-mark', 1)[0]
     assert ' python3 ' in install.replace('\\\n', ' ')
+    assert 'ARG NCCL_VERSION=2.28.9-1+cuda13.0' in runtime
+    assert '"libnccl2=${NCCL_VERSION}"' in install
+    assert 'COPY scripts/libproof.sh /opt/tensorfold/share/libproof.sh' in runtime
+
+
+def test_build_forwards_zig_cpu_opt_and_nccl_version(tmp_path):
+    recipe, tools = _build_recipe(tmp_path, 'b' * 40)
+    argv = tmp_path / 'argv.json'
+    env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'], DOCKER_ARGV=str(argv),
+               ZIG_CPU='x86_64_v3+sha+aes', ZIG_OPT='ReleaseFast', NCCL_VERSION='2.28.9-1+cuda13.0')
+    env.pop('TENSORFOLD_SOURCE', None)
+    result = subprocess.run(['bash', 'scripts/build-native.sh', '-t', 'fixture:local'], cwd=recipe, env=env,
+                            capture_output=True, text=True, timeout=30, check=False)
+    assert result.returncode == 0, result.stderr
+    call = json.loads(argv.read_text())
+    assert 'ZIG_CPU=x86_64_v3+sha+aes' in call
+    assert 'ZIG_OPT=ReleaseFast' in call
+    assert 'NCCL_VERSION=2.28.9-1+cuda13.0' in call
+    dockerfile = (ROOT / 'docker/zig/Dockerfile').read_text()
+    assert 'ARG ZIG_OPT=ReleaseSafe' in dockerfile
+    assert '-Doptimize="$ZIG_OPT"' in dockerfile
+
+
+def test_libproof_rejects_unpinned_cublas_and_honors_prefix_and_ld_library_path(tmp_path):
+    bad = subprocess.run(['bash', str(ROOT / 'scripts/libproof.sh'), str(tmp_path)],
+                         env=dict(os.environ, CUBLAS_VERSION='99.0.0.0'),
+                         capture_output=True, text=True, timeout=15, check=False)
+    assert bad.returncode == 1 and 'no SHA-256 pin recorded' in bad.stderr
+
+    prefix = tmp_path / 'prefix'
+    (prefix / 'bin').mkdir(parents=True)
+    (prefix / 'lib').mkdir(parents=True)
+    extra_lib = tmp_path / 'extra-lib'
+    extra_lib.mkdir()
+    binary = prefix / 'bin/tensorfold-dsv41'
+    binary.write_bytes(b'#!/bin/sh\n# libnccl.so.2 libtfgrammar.so libturbojpeg.so.0 libwebpdecoder.so.3\n')
+    binary.chmod(0o755)
+    (prefix / 'lib/libturbojpeg.so.0').write_bytes(b'libjpeg-turbo version 3.1.4.1 (build test)\n')
+    (prefix / 'lib/libtfgrammar.so').write_bytes(b'stub')
+    (extra_lib / 'libwebpdecoder.so.3').write_bytes(b'stub')
+    result = subprocess.run(['bash', str(ROOT / 'scripts/libproof.sh'), str(prefix)],
+                            env=dict(os.environ, LD_LIBRARY_PATH=str(extra_lib), CUBLAS_VERSION='13.6.0.2'),
+                            capture_output=True, text=True, timeout=15, check=False)
+    assert f'prefix={prefix}' in result.stdout
+    assert f'libwebpdecoder.so.3 -> {extra_lib}/libwebpdecoder.so.3' in result.stdout
+    assert 'UNCOVERED dlopen name' not in result.stdout

@@ -1,0 +1,213 @@
+From a2d5ebf4af9606945c93046935f4c5673c4d54e6 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 09:56:48 +0700
+Subject: [PATCH] cuda: refuse bulk RoCE shapes and MoE combine params outside
+ bounds
+
+Cherry-picked from upstream ashhart/TensorFold PR #8272 (Apache-2.0,
+commit d08b2d379921ef327abf36c7aa32bf547bf477d7), with Error, extent,
+and checkCombine split into roce_bulk_bounds.zig so roce_bulk.zig stays
+under the 600-line lean_check.py limit.
+---
+ zig/src/cuda/roce_bulk.zig           | 22 +++++-----
+ zig/src/cuda/roce_bulk_bounds.zig    | 30 +++++++++++++
+ zig/src/cuda/roce_bulk_test.zig      | 65 ++++++++++++++++++++++++++++
+ zig/src/fabric/tp/roce_bulk_plan.zig |  9 +++-
+ 4 files changed, 113 insertions(+), 13 deletions(-)
+ create mode 100644 zig/src/cuda/roce_bulk_bounds.zig
+
+diff --git a/zig/src/cuda/roce_bulk.zig b/zig/src/cuda/roce_bulk.zig
+index 6e21e3e93c..aba1f231b9 100644
+--- a/zig/src/cuda/roce_bulk.zig
++++ b/zig/src/cuda/roce_bulk.zig
+@@ -51,18 +51,7 @@ pub const c_probe = 64;
+ pub const mode_broadcast: u32 = 0;
+ pub const mode_personalized: u32 = 1;
+ 
+-pub const Error = error{
+-    VerbsUnavailable,
+-    NoHca,
+-    HcaFailed,
+-    PeerRefused,
+-    PeerUnreachable,
+-    ProxyFailed,
+-    ChannelAborted,
+-    ExchangeTimedOut,
+-    InvalidSlot,
+-    InvalidShape,
+-};
++pub const Error = @import("roce_bulk_bounds.zig").Error;
+ pub const Stripe = struct { offset: u32 = 0, len: u32 = 0 };
+ pub const HcaSpec = struct { name: [64]u8 = @splat(0), name_len: usize = 0, gid: ?c_int = null };
+ pub const Options = struct { slot_bytes: usize = default_slot_bytes, hcas: []const HcaSpec = &.{}, traffic_class: u8 = 0 };
+@@ -155,6 +144,9 @@ pub fn accountDirectSwitch(kind: CollectiveKind, world: usize, rank: usize, stri
+     return bal;
+ }
+ 
++pub const extent = @import("roce_bulk_bounds.zig").extent;
++pub const checkCombine = @import("roce_bulk_bounds.zig").checkCombine;
++
+ /// Piece count and launch grid for a bulk collective with piece capacity `cap` and largest share `total_bytes`.
+ pub const PiecePlan = struct {
+     pieces: usize,
+@@ -539,21 +531,27 @@ pub const BulkChannel = struct {
+     /// Pipelined bulk all-gather: arbitrary 1-byte/16-byte aligned shard_bytes per rank into recv[world, shard_bytes].
+     pub fn allGatherBulk(ch: *BulkChannel, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, shard_bytes: usize) !void {
+         if (shard_bytes == 0) return;
++        _ = try extent(&.{ ch.world, shard_bytes });
+         try ch.runWith(ch.f_all_gather, stream, shard_bytes, ch.layout.slot_bytes, .{ send, recv, @as(i64, @intCast(shard_bytes)) });
+     }
+     /// Pipelined bulk row-sharded FP32 reduce-scatter summed in ascending rank order 0..W-1 (optional BF16 rounding).
+     pub fn reduceScatterF32(ch: *BulkChannel, stream: abi.Stream, partial: abi.DevicePtr, out: abi.DevicePtr, rows: usize, cols: usize, out_bf16: bool) !void {
+         if (rows == 0 or cols == 0) return;
++        _ = try extent(&.{ rows, cols, 4 });
+         try ch.runWith(ch.f_reduce_scatter, stream, ((rows + ch.world - 1) / ch.world) * cols * 4, (ch.layout.slot_bytes / 16) * 16, .{ partial, out, @as(i64, @intCast(rows)), @as(i64, @intCast(cols)), @as(i32, @intFromBool(out_bf16)) });
+     }
+     /// Pipelined row-sliced 1-byte all-to-all over [rows, row_bytes] -> [world, rq, row_bytes].
+     pub fn allToAllU8(ch: *BulkChannel, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, rows: usize, row_bytes: usize) !void {
+         if (rows == 0 or row_bytes == 0) return;
++        _ = try extent(&.{ rows, row_bytes });
++        _ = try extent(&.{ ch.world, (rows + ch.world - 1) / ch.world, row_bytes });
+         try ch.runWith(ch.f_all_to_all, stream, ((rows + ch.world - 1) / ch.world) * row_bytes, ch.layout.slot_bytes, .{ send, recv, @as(i64, @intCast(rows)), @as(i64, @intCast(row_bytes)) });
+     }
+     /// Fused MoE combine + reduce-scatter over BF16 dout + shout for column group [col0, col0 + cols).
+     pub fn moeCombineReduceScatter(ch: *BulkChannel, stream: abi.Stream, params: MoeCombineParams) !void {
+         if (params.rows <= 0 or params.cols <= 0) return;
++        try checkCombine(params);
++        _ = try extent(&.{ @intCast(params.rows), @intCast(params.cols), 4 });
+         const bytes = ((@as(usize, @intCast(params.rows)) + ch.world - 1) / ch.world) * @as(usize, @intCast(params.cols)) * 4;
+         try ch.runWith(ch.f_moe_combine_rs, stream, bytes, (ch.layout.slot_bytes / 16) * 16, .{params});
+     }
+diff --git a/zig/src/cuda/roce_bulk_bounds.zig b/zig/src/cuda/roce_bulk_bounds.zig
+new file mode 100644
+index 0000000000..309b67728c
+--- /dev/null
++++ b/zig/src/cuda/roce_bulk_bounds.zig
+@@ -0,0 +1,30 @@
++//! Bounds checks and error set for bulk dual-HCA RoCE collectives and fused MoE combine params.
++const std = @import("std");
++const bulk = @import("roce_bulk.zig");
++
++pub const Error = error{
++    VerbsUnavailable,
++    NoHca,
++    HcaFailed,
++    PeerRefused,
++    PeerUnreachable,
++    ProxyFailed,
++    ChannelAborted,
++    ExchangeTimedOut,
++    InvalidSlot,
++    InvalidShape,
++};
++
++/// Product of `dims` as a device extent: InvalidShape when it overflows the host or the kernels' int64 indexing.
++pub fn extent(dims: []const usize) Error!usize {
++    var n: usize = 1;
++    for (dims) |x| n = std.math.mul(usize, n, x) catch return error.InvalidShape;
++    return if (n > std.math.maxInt(i64)) error.InvalidShape else n;
++}
++
++/// Refuses MoE combine params whose pointers, column group or strides address outside their rows.
++pub fn checkCombine(p: bulk.MoeCombineParams) bulk.Error!void {
++    if (p.dout == 0 or p.out == 0 or p.topk < 0 or p.col0 < 0) return error.InvalidShape;
++    const end = std.math.add(i64, p.col0, p.cols) catch return error.InvalidShape;
++    if (end > p.dout_stride or p.cols > p.out_stride or (p.shout != 0 and end > p.shout_stride)) return error.InvalidShape;
++}
+diff --git a/zig/src/cuda/roce_bulk_test.zig b/zig/src/cuda/roce_bulk_test.zig
+index edf4f4c598..6f475bd1e1 100644
+--- a/zig/src/cuda/roce_bulk_test.zig
++++ b/zig/src/cuda/roce_bulk_test.zig
+@@ -354,3 +354,68 @@ test "deterministic rank_fold FP32 reduce-scatter and fused moe_combine_rs match
+     }
+     try t.expect(order_matters);
+ }
++
++fn shapeChannel(d: *Driver, backing: []align(4096) u8) BulkChannel {
++    d.api.cuLaunchKernel = Seen.launch;
++    Seen.reset(3, false);
++    return fakeChannel(d, backing, 1, 4, 65536);
++}
++
++test "BulkChannel refuses shapes whose extents overflow the host or the kernels' int64 indexing before any launch" {
++    var d: Driver = .{ .lib = undefined, .api = undefined, .func_name = null };
++    const backing = try t.allocator.alignedAlloc(u8, .fromByteUnits(4096), BulkLayout.of(65536, 4).total);
++    defer t.allocator.free(backing);
++    var ch = shapeChannel(&d, backing);
++    const max: usize = std.math.maxInt(usize);
++    const i64_max: usize = std.math.maxInt(i64);
++    try t.expectError(error.InvalidShape, ch.allGatherBulk(null, 0x1000, 0x2000, max));
++    try t.expectError(error.InvalidShape, ch.allGatherBulk(null, 0x1000, 0x2000, i64_max / 4 + 1));
++    try t.expectError(error.InvalidShape, ch.reduceScatterF32(null, 0x1000, 0x2000, max, 16, false));
++    try t.expectError(error.InvalidShape, ch.reduceScatterF32(null, 0x1000, 0x2000, 1 << 40, 1 << 21, true));
++    try t.expectError(error.InvalidShape, ch.allToAllU8(null, 0x1000, 0x2000, max, 8));
++    try t.expectError(error.InvalidShape, ch.allToAllU8(null, 0x1000, 0x2000, 1 << 32, 1 << 31));
++    try t.expectError(error.InvalidShape, ch.allToAllU8(null, 0x1000, 0x2000, 5, i64_max / 5));
++    const mp: MoeCombineParams = .{ .dout = 0x8000, .out = 0xc000, .rows = std.math.maxInt(i64), .cols = 512, .dout_stride = 4096, .out_stride = 512, .topk = 8 };
++    try t.expectError(error.InvalidShape, ch.moeCombineReduceScatter(null, mp));
++    try t.expectEqual(@as(usize, 0), Seen.calls);
++    try t.expectEqual(@as(u64, 0), ch.ops);
++    // The largest extents that still fit launch unchanged.
++    try ch.allGatherBulk(null, 0x1000, 0x2000, i64_max / 4);
++    try ch.allToAllU8(null, 0x1000, 0x2000, 1 << 20, 1 << 20);
++    try ch.reduceScatterF32(null, 0x1000, 0x2000, 1 << 20, 1 << 20, false);
++    try t.expectEqual(@as(usize, 3), Seen.calls);
++}
++
++test "BulkChannel refuses MoE combine params that address outside their rows before any launch" {
++    var d: Driver = .{ .lib = undefined, .api = undefined, .func_name = null };
++    const backing = try t.allocator.alignedAlloc(u8, .fromByteUnits(4096), BulkLayout.of(65536, 4).total);
++    defer t.allocator.free(backing);
++    var ch = shapeChannel(&d, backing);
++    const ok: MoeCombineParams = .{ .dout = 0x8000, .wts = 0xa000, .order = 0xb000, .shout = 0x9000, .out = 0xc000, .rows = 16, .col0 = 256, .cols = 512, .dout_stride = 768, .shout_stride = 768, .out_stride = 512, .topk = 8 };
++    const Bad = struct { field: []const u8, value: i64 };
++    const bad = [_]Bad{
++        .{ .field = "dout", .value = 0 },          .{ .field = "out", .value = 0 },
++        .{ .field = "col0", .value = -1 },         .{ .field = "col0", .value = 257 },
++        .{ .field = "dout_stride", .value = 767 }, .{ .field = "shout_stride", .value = 767 },
++        .{ .field = "out_stride", .value = 511 },  .{ .field = "topk", .value = -1 },
++    };
++    for (bad) |b| {
++        var mp = ok;
++        inline for (@typeInfo(MoeCombineParams).@"struct".field_names) |name| if (std.mem.eql(u8, name, b.field)) {
++            @field(mp, name) = @intCast(b.value);
++        };
++        Seen.reset(1, true);
++        try t.expectError(error.InvalidShape, ch.moeCombineReduceScatter(null, mp));
++        try t.expectEqual(@as(usize, 0), Seen.calls);
++    }
++    // A missing shared-expert tensor needs no stride; valid params launch byte-for-byte.
++    var no_shout = ok;
++    no_shout.shout = 0;
++    no_shout.shout_stride = 0;
++    for ([_]MoeCombineParams{ ok, no_shout }) |mp| {
++        Seen.reset(1, true);
++        try ch.moeCombineReduceScatter(null, mp);
++        try t.expectEqual(@as(usize, 1), Seen.calls);
++        try t.expect(std.mem.eql(u8, std.mem.asBytes(&mp), std.mem.asBytes(&Seen.combine)));
++    }
++}
+diff --git a/zig/src/fabric/tp/roce_bulk_plan.zig b/zig/src/fabric/tp/roce_bulk_plan.zig
+index b30a5aee81..784ba2d03e 100644
+--- a/zig/src/fabric/tp/roce_bulk_plan.zig
++++ b/zig/src/fabric/tp/roce_bulk_plan.zig
+@@ -118,7 +118,7 @@ pub const FabricSim = struct {
+     stats: [max_world]HcaStats = @splat(.{}),
+ 
+     pub fn init(gpa: std.mem.Allocator, plan: SequencePlan) !FabricSim {
+-        if (plan.world < 2 or plan.world > max_world or plan.slot_bytes < 16 or plan.n_hca == 0 or plan.n_hca > max_hcas) return error.InvalidPlan;
++        if (plan.world < 2 or plan.world > max_world or plan.slot_bytes < 16 or plan.slot_bytes > std.math.maxInt(u32) or plan.n_hca == 0 or plan.n_hca > max_hcas) return error.InvalidPlan;
+         const peers = plan.world - 1;
+         const total = plan.world * slots * peers * plan.slot_bytes;
+         const send_buf = try gpa.alloc(u8, total);
+@@ -590,3 +590,10 @@ test "moe_combine_rs: 0-ULP bit-identity vs separate FP32 combine + whole-tensor
+         }
+     };
+ }
++
++test "FabricSim refuses slot sizes past its u32 piece lengths before sizing or allocating its buffers" {
++    const gpa = std.testing.allocator;
++    for ([_]usize{ std.math.maxInt(usize) / 2, @as(usize, std.math.maxInt(u32)) + 1 }) |slot| try std.testing.expectError(error.InvalidPlan, FabricSim.init(gpa, .{ .world = 8, .rows = 8, .slot_bytes = slot }));
++    var sim = try FabricSim.init(gpa, .{ .world = 2, .rows = 2, .slot_bytes = 1 << 20 });
++    sim.deinit();
++}

@@ -1,0 +1,271 @@
+From 3c879baff0d91751cdd61c1328eb1dab1b1ee318 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 13:47:38 +0700
+Subject: [PATCH 27/27] dsv41: widen op_rows wire buffer to rows_max, guard
+ grammar limit, refine pred_sep
+
+Addresses Wave 3 code review findings:
+- Widen Batch op_rows encode/decode buffers from 64 to rowtab.rows_max (128) so TP>=2 shared verify forwards past 64 rows succeed; add 128/129-row round-trip test.
+- Add Staged.setWithin and decodeWithin so Masks.stage and Masks.follow reject row counts above x.rows before mutating staged state; add regression test.
+- Move lookup.pred_sep (and matching chat.zig sentinel) to maxInt(u32), disjoint from vision_prep.vid [vbase, maxInt(u32) - 1].
+- Log a warning in serve_engine and serve_lanes when TF_DSV41_PREDICTION=1 is combined with TF_DSV41_LOOKUP=0.
+---
+ zig/src/families/deepseek_v41/batch.zig       | 79 ++++++++++++++-----
+ .../families/deepseek_v41/draft/lookup.zig    |  4 +-
+ zig/src/families/deepseek_v41/grammar_gpu.zig | 18 +++--
+ .../deepseek_v41/grammar_gpu_test.zig         | 23 ++++++
+ .../families/deepseek_v41/serve_engine.zig    |  1 +
+ zig/src/families/deepseek_v41/serve_lanes.zig |  1 +
+ zig/src/server/chat.zig                       |  4 +-
+ 7 files changed, 100 insertions(+), 30 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+index 31aea5d195..831fca101c 100644
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -434,19 +434,42 @@ pub const Batch = struct {
+     pub const keepPath = batch_target.keepPath;
+     pub const beginPrefill = batch_target.beginPrefill;
+ 
+-    fn send(b: *Batch, mix: []const rowtab.Seg, ids: []const u32, more: bool) !void {
+-        var msg: [2 + 3 * iface.max_slots + 64]i64 = undefined;
+-        if (mix.len > iface.max_slots or ids.len > 64) return error.BadWindow;
+-        msg[0] = slots_mod.op_rows;
+-        msg[1] = @as(i64, @intCast(mix.len)) | (@as(i64, @intFromBool(more)) << 8);
++    pub const op_rows_max_words = 2 + 3 * iface.max_slots + rowtab.rows_max;
++
++    pub fn encodeRows(mix: []const rowtab.Seg, ids: []const u32, more: bool, buf: *[op_rows_max_words]i64) ![]const i64 {
++        if (mix.len > iface.max_slots or ids.len > rowtab.rows_max) return error.BadWindow;
++        buf[0] = slots_mod.op_rows;
++        buf[1] = @as(i64, @intCast(mix.len)) | (@as(i64, @intFromBool(more)) << 8);
+         for (mix, 0..) |m, i| {
+-            msg[2 + 3 * i] = m.slot;
+-            msg[3 + 3 * i] = @intCast(m.start);
+-            msg[4 + 3 * i] = m.rows;
++            buf[2 + 3 * i] = m.slot;
++            buf[3 + 3 * i] = @intCast(m.start);
++            buf[4 + 3 * i] = m.rows;
+         }
+         const at = 2 + 3 * mix.len;
+-        for (ids, msg[at .. at + ids.len]) |t, *y| y.* = t;
+-        try b.f.link.?.send(msg[0 .. at + ids.len]);
++        for (ids, buf[at .. at + ids.len]) |t, *y| y.* = t;
++        return buf[0 .. at + ids.len];
++    }
++
++    pub const DecodedRows = struct { mix: []rowtab.Seg, ids: []u32, more: bool };
++
++    pub fn decodeRows(msg: []const i64, mix_buf: *[iface.max_slots]rowtab.Seg, ids_buf: *[rowtab.rows_max]u32) !DecodedRows {
++        if (msg.len < 2 or msg[0] != slots_mod.op_rows or msg[1] < 0) return error.BadPlan;
++        const k: usize = @intCast(msg[1] & 0xff);
++        const more = (msg[1] >> 8) & 1 == 1;
++        if (k == 0 or k > iface.max_slots or msg.len < 2 + 3 * k) return error.BadPlan;
++        for (mix_buf[0..k], 0..) |*m, i| m.* = .{ .slot = @intCast(msg[2 + 3 * i]), .start = @intCast(msg[3 + 3 * i]), .rows = @intCast(msg[4 + 3 * i]) };
++        const rest = msg[2 + 3 * k ..];
++        if (rest.len > ids_buf.len) return error.BadPlan;
++        for (rest, ids_buf[0..rest.len]) |t, *y| {
++            if (t < 0 or t > std.math.maxInt(u32)) return error.BadPlan;
++            y.* = @intCast(t);
++        }
++        return .{ .mix = mix_buf[0..k], .ids = ids_buf[0..rest.len], .more = more };
++    }
++
++    fn send(b: *Batch, mix: []const rowtab.Seg, ids: []const u32, more: bool) !void {
++        var msg: [op_rows_max_words]i64 = undefined;
++        try b.f.link.?.send(try encodeRows(mix, ids, more, &msg));
+     }
+ 
+     /// A follower: the leader's op_rows / op_rows_keep / op_select (Forward.follow's extension).
+@@ -462,16 +485,10 @@ pub const Batch = struct {
+                 b.warmLocal(asks[0..n]);
+             },
+             slots_mod.op_rows => {
+-                const k: usize = @intCast(msg[1] & 0xff);
+-                const more = (msg[1] >> 8) & 1 == 1;
+-                if (k == 0 or k > iface.max_slots or msg.len < 2 + 3 * k) return error.BadPlan;
+-                var mix: [iface.max_slots]rowtab.Seg = undefined;
+-                for (mix[0..k], 0..) |*m, i| m.* = .{ .slot = @intCast(msg[2 + 3 * i]), .start = @intCast(msg[3 + 3 * i]), .rows = @intCast(msg[4 + 3 * i]) };
+-                var ids: [64]u32 = undefined;
+-                const rest = msg[2 + 3 * k ..];
+-                if (rest.len > ids.len) return error.BadPlan;
+-                for (rest, ids[0..rest.len]) |t, *y| y.* = @intCast(t);
+-                try b.runRows(mix[0..k], ids[0..rest.len], more);
++                var mix_buf: [iface.max_slots]rowtab.Seg = undefined;
++                var ids_buf: [rowtab.rows_max]u32 = undefined;
++                const d = try decodeRows(msg, &mix_buf, &ids_buf);
++                try b.runRows(d.mix, d.ids, d.more);
+             },
+             else => return error.BadPlan,
+         }
+@@ -541,3 +558,25 @@ pub const WinProf = batch_prof.WinProf;
+ test {
+     _ = @import("batch_prof.zig");
+ }
++
++test "op_rows wire codec round-trips 128 rows across 32 slots and rejects 129" {
++    const t = std.testing;
++    var mix: [iface.max_slots]rowtab.Seg = undefined;
++    for (&mix, 0..) |*m, i| m.* = .{ .slot = @intCast(i), .start = 100 + i, .rows = 4 };
++    var ids: [rowtab.rows_max]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(1000 + i);
++    var buf: [Batch.op_rows_max_words]i64 = undefined;
++    const wire = try Batch.encodeRows(&mix, &ids, true, &buf);
++    var dmix: [iface.max_slots]rowtab.Seg = undefined;
++    var dids: [rowtab.rows_max]u32 = undefined;
++    const dec = try Batch.decodeRows(wire, &dmix, &dids);
++    try t.expect(dec.more);
++    try t.expectEqualDeep(&mix, dec.mix);
++    try t.expectEqualSlices(u32, &ids, dec.ids);
++    var too_many: [rowtab.rows_max + 1]u32 = @splat(1);
++    try t.expectError(error.BadWindow, Batch.encodeRows(&mix, &too_many, false, &buf));
++    var over: [Batch.op_rows_max_words + 1]i64 = undefined;
++    @memcpy(over[0..wire.len], wire);
++    over[wire.len] = 9;
++    try t.expectError(error.BadPlan, Batch.decodeRows(over[0 .. wire.len + 1], &dmix, &dids));
++}
+diff --git a/zig/src/families/deepseek_v41/draft/lookup.zig b/zig/src/families/deepseek_v41/draft/lookup.zig
+index 61459d610c..c71f2b361f 100644
+--- a/zig/src/families/deepseek_v41/draft/lookup.zig
++++ b/zig/src/families/deepseek_v41/draft/lookup.zig
+@@ -23,8 +23,8 @@ pub const copy_span_base: f64 = 0.75;
+ pub const copy_span_slope: f64 = 0.25;
+ /// An image row's virtual id base: never a token to draft
+ pub const vbase: u32 = 1 << 24;
+-/// OpenAI `prediction` boundary sentinel (>= vbase, so proposeRanked stops cleanly before it; 0072).
+-pub const pred_sep: u32 = vbase + 1;
++/// OpenAI `prediction` boundary sentinel (outside real vocab and `vision_prep.vid`'s `[vbase, maxInt-1]`; 0072).
++pub const pred_sep: u32 = std.math.maxInt(u32);
+ pub const max_rows = depth.slot_rows; // 16
+ /// TF_DSV41_COPY_SKIP_DRAFT's verbatim bar (bare-engine lookup.rs): a match of this much context carries the window
+ pub const skip_match: i64 = 10;
+diff --git a/zig/src/families/deepseek_v41/grammar_gpu.zig b/zig/src/families/deepseek_v41/grammar_gpu.zig
+index e2eba2151a..c27a3bf1f8 100644
+--- a/zig/src/families/deepseek_v41/grammar_gpu.zig
++++ b/zig/src/families/deepseek_v41/grammar_gpu.zig
+@@ -43,6 +43,10 @@ pub const Staged = struct {
+ 
+     /// Replaces the staged rows with `rows` (one width of bits); a row that allows every token is left out.
+     pub fn set(st: *Staged, gpa: Allocator, rows: []const Row) !void {
++        return st.setWithin(gpa, rows, max_rows);
++    }
++
++    pub fn setWithin(st: *Staged, gpa: Allocator, rows: []const Row, limit: usize) !void {
+         var words: usize = 0;
+         var n: usize = 0;
+         for (rows) |r| {
+@@ -51,7 +55,7 @@ pub const Staged = struct {
+             words = r.bits.len;
+             n += 1;
+         }
+-        if (n > max_rows) return error.InvalidGrammarMasks;
++        if (n > @min(max_rows, limit)) return error.InvalidGrammarMasks;
+         try st.rows.ensureTotalCapacity(gpa, n);
+         try st.bits.ensureTotalCapacity(gpa, n * words);
+         try st.done.ensureTotalCapacity(gpa, n);
+@@ -79,7 +83,11 @@ pub const Staged = struct {
+ 
+     /// The rows a follower received in `encode`'s message; a malformed one is error.BadPlan.
+     pub fn decode(st: *Staged, gpa: Allocator, msg: []const i64) !void {
+-        if (msg.len < 3 or msg[1] < 0 or msg[1] > max_rows or msg[2] < 0 or msg[2] > 1 << 20) return error.BadPlan;
++        return st.decodeWithin(gpa, msg, max_rows);
++    }
++
++    pub fn decodeWithin(st: *Staged, gpa: Allocator, msg: []const i64, limit: usize) !void {
++        if (msg.len < 3 or msg[1] < 0 or msg[1] > @min(max_rows, limit) or msg[2] < 0 or msg[2] > 1 << 20) return error.BadPlan;
+         const n: usize = @intCast(msg[1]);
+         const words: usize = @intCast(msg[2]);
+         const total = n * words;
+@@ -198,8 +206,7 @@ pub const Masks = struct {
+     /// Rank 0: the next picks' masked rows (none: unconstrained), sent to the followers whenever something is staged.
+     pub fn stage(x: *Masks, rows: []const Row) !void {
+         const had = x.st.count() > 0;
+-        try x.st.set(x.gpa, rows);
+-        if (x.st.count() > x.rows) return error.InvalidGrammarMasks;
++        try x.st.setWithin(x.gpa, rows, x.rows);
+         if (!had and x.st.count() == 0) return;
+         if (!x.f.leads()) return;
+         try x.st.encode(x.gpa, &x.msg);
+@@ -208,8 +215,7 @@ pub const Masks = struct {
+ 
+     fn follow(ptr: *anyopaque, msg: []const i64) anyerror!void {
+         const x = self(ptr);
+-        try x.st.decode(x.gpa, msg);
+-        if (x.st.count() > x.rows) return error.BadPlan;
++        try x.st.decodeWithin(x.gpa, msg, x.rows);
+     }
+ 
+     /// Before a pick of rows [row0, row0 + n): the staged rows there, masked once in the pinned copy and written back.
+diff --git a/zig/src/families/deepseek_v41/grammar_gpu_test.zig b/zig/src/families/deepseek_v41/grammar_gpu_test.zig
+index 095571ec38..cd66329d5c 100644
+--- a/zig/src/families/deepseek_v41/grammar_gpu_test.zig
++++ b/zig/src/families/deepseek_v41/grammar_gpu_test.zig
+@@ -87,3 +87,26 @@ test "a pick copies the masked rows, not their span: adjacent rows go as one run
+     st.done.items[1] = true;
+     try std.testing.expectEqualDeep(@as([]const gg.Run, &.{ .{ .at = 0, .row = 0, .len = 1 }, .{ .at = 2, .row = 2, .len = 1 }, .{ .at = 3, .row = 5, .len = 1 }, .{ .at = 4, .row = 63, .len = 1 } }), gg.runs(&st, 0, 64, &buf));
+ }
++
++test "setWithin and decodeWithin reject rows past the caller limit without mutating prior staged rows" {
++    const b = [_]u32{1};
++    var st: gg.Staged = .{};
++    defer st.deinit(gpa);
++    try st.setWithin(gpa, &.{.{ .row = 7, .bits = &b }}, 64);
++    var big: [65]gg.Row = undefined;
++    for (&big, 0..) |*r, i| r.* = .{ .row = @intCast(i), .bits = &b };
++    try std.testing.expectError(error.InvalidGrammarMasks, st.setWithin(gpa, &big, 64));
++    try std.testing.expectEqual(@as(usize, 1), st.count());
++    try std.testing.expectEqual(@as(u32, 7), st.rows.items[0]);
++    var wide: gg.Staged = .{};
++    defer wide.deinit(gpa);
++    try wide.setWithin(gpa, &big, 128);
++    var msg: std.ArrayList(i64) = .empty;
++    defer msg.deinit(gpa);
++    try wide.encode(gpa, &msg);
++    try std.testing.expectError(error.BadPlan, st.decodeWithin(gpa, msg.items, 64));
++    try std.testing.expectEqual(@as(usize, 1), st.count());
++    try std.testing.expectEqual(@as(u32, 7), st.rows.items[0]);
++    try st.decodeWithin(gpa, msg.items, 128);
++    try std.testing.expectEqual(@as(usize, 65), st.count());
++}
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index cd43fea084..ba10385bca 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -211,6 +211,7 @@ pub const Served = struct {
+             };
+             s.host.info_.prediction = pred_on and ls.lookup;
+             s.host.info_.prediction_max = pred_max;
++            if (pred_on and !ls.lookup) std.log.warn("dsv41 prediction: TF_DSV41_PREDICTION=1 requires TF_DSV41_LOOKUP=1; disabled", .{});
+             std.log.info("dsv41 lookup: Python's priced plan (min match {d}, up to {d} rows{s}{s}{s})", .{ ls.min_match, ls.max_rows, if (ls.copy_drafter) ", copy drafter" else "", if (pred_on and ls.lookup) ", prediction" else "", if (ls.lookup) "" else ", lookup off" });
+         } else if (pred_on) {
+             std.log.warn("dsv41 prediction: TF_DSV41_PREDICTION=1 requires TF_DSV41_COPY_DRAFTER=1 or TF_DSV41_LOOKUP_PLAN=1; disabled", .{});
+diff --git a/zig/src/families/deepseek_v41/serve_lanes.zig b/zig/src/families/deepseek_v41/serve_lanes.zig
+index 2cb73a0757..fba544134a 100644
+--- a/zig/src/families/deepseek_v41/serve_lanes.zig
++++ b/zig/src/families/deepseek_v41/serve_lanes.zig
+@@ -205,6 +205,7 @@ pub const Served = struct {
+             };
+             s.host.info_.prediction = pred_on and ls.lookup;
+             s.host.info_.prediction_max = pred_max;
++            if (pred_on and !ls.lookup) std.log.warn("dsv41 prediction: TF_DSV41_PREDICTION=1 requires TF_DSV41_LOOKUP=1; disabled", .{});
+             std.log.info("dsv41 lookup: Python's priced plan (min match {d}, up to {d} rows{s}{s}{s})", .{ ls.min_match, ls.max_rows, if (ls.copy_drafter) ", copy drafter" else "", if (pred_on and ls.lookup) ", prediction" else "", if (ls.lookup) "" else ", lookup off" });
+         } else if (pred_on) {
+             std.log.warn("dsv41 prediction: TF_DSV41_PREDICTION=1 requires TF_DSV41_COPY_DRAFTER=1 or TF_DSV41_LOOKUP_PLAN=1; disabled", .{});
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 6612ab3058..a628faf2d0 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -418,9 +418,9 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+             request.memory_strip = @intCast(srv.empty_system_prefix.len);
+         }
+     }
+-    // OpenAI `prediction` copy-drafting (0072): tokenize parts without BOS, separated by >= vbase sentinel.
++    // OpenAI `prediction` copy-drafting (0072): tokenize without BOS, separated by maxInt(u32) (lookup.pred_sep).
+     if (srv.info.prediction and input.prediction.len > 0 and drafts and rendered.images.len == 0 and rendered.audios.len == 0 and !background) {
+-        const pred_sep: u32 = (1 << 24) + 1;
++        const pred_sep: u32 = std.math.maxInt(u32);
+         const cap: usize = srv.info.prediction_max;
+         if (cap > 0) {
+             var pred_ids: std.ArrayList(u32) = .empty;
+-- 
+2.56.0
+

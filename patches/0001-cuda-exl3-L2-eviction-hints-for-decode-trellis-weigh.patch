@@ -1,0 +1,190 @@
+From 5bb19d12758a00bca554e67934697f3bc26b3ff0 Mon Sep 17 00:00:00 2001
+From: JJ Eaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 03:37:36 +0700
+Subject: [PATCH 1/9] cuda(exl3): L2 eviction hints for decode trellis weights
+ and reused activations
+
+---
+ tools/zig/cuda_common_allowlist.json  |  1 -
+ zig/kernels/cuda/common/cp_async.cuh  | 33 +++++++++++++++++++++++++++
+ zig/kernels/cuda/exl3_block/dense3.cu | 11 +++++----
+ zig/kernels/cuda/exl3_block/linear.cu |  5 ++--
+ zig/kernels/cuda/exl3_block/x3ld.cu   |  5 ++--
+ zig/kernels/cuda/exl3_block/x3seg.cu  |  5 ++--
+ 6 files changed, 48 insertions(+), 12 deletions(-)
+
+diff --git a/tools/zig/cuda_common_allowlist.json b/tools/zig/cuda_common_allowlist.json
+index 5a181fef43..3454c6a39f 100644
+--- a/tools/zig/cuda_common_allowlist.json
++++ b/tools/zig/cuda_common_allowlist.json
+@@ -24,7 +24,6 @@
+ {"path":"zig/kernels/cuda/drama3_staged_gemv.cu","kind":"asm:cp.async.cg.shared.global","fingerprint":"afb8861a39d11238a44e4d90131b7c5c16ee69e0137202cd75d827ed71f3d9b3","count":1,"reason":"This cp.async.cg.shared.global copy preserves its cache selector and address constraints; a helper substitution needs the same scheduling and machine code."},
+ {"path":"zig/kernels/cuda/drama3_staged_gemv.cu","kind":"asm:cp.async.commit_group","fingerprint":"9cc0ab67b4c9b77a24adb5594a372947e997ef20926e3a5b822fa2bead653c2b","count":2,"reason":"This cp.async.commit_group commits copies at the current dependency boundary; a helper substitution needs the same scheduling and machine code."},
+ {"path":"zig/kernels/cuda/drama3_staged_gemv.cu","kind":"asm:cp.async.wait_group","fingerprint":"c151062ef642c2391bcf38ddd5d4dffd5db7a1a28bab5df91944bc5bc3b76254","count":1,"reason":"This cp.async.wait_group uses its literal pending-group count at this dependency boundary; a helper substitution needs the same immediate, scheduling and machine code."},
+-{"path":"zig/kernels/cuda/exl3_block/x3ld.cu","kind":"asm:ld.global.nc.u32","fingerprint":"6ff8592ad4cbcf267aba7fc442c5276b5af848b461660bdac5cc841bd7efb35c","count":1,"reason":"EXL3 block kernels retain the ld.global.nc.u32 load with its cache modifiers and operand constraints; a shared substitution has no machine-code receipt."},
+ {"path":"zig/kernels/cuda/flashnext_gdn_tpr.cuh","kind":"asm:cp.async.ca.shared.global","fingerprint":"5648f533ed159b8a34b812be058fe21cd2e472a88b4f06744c9d3c57f6f0d3ab","count":1,"reason":"This cp.async.ca.shared.global copy preserves its cache selector and address constraints; a helper substitution needs the same scheduling and machine code."},
+ {"path":"zig/kernels/cuda/flashnext_gdn_tpr.cuh","kind":"asm:cp.async.cg.shared.global","fingerprint":"f51ac4506764863b41607f3bbbc468f5c4902f056ca50176f44de6cba9801d88","count":1,"reason":"This cp.async.cg.shared.global copy preserves its cache selector and address constraints; a helper substitution needs the same scheduling and machine code."},
+ {"path":"zig/kernels/cuda/flashnext_gdn_tpr.cuh","kind":"asm:cp.async.commit_group","fingerprint":"e060611275c2eeb347249f98ebe17791506f932bcf43b1bcbe35f80fd16b5757","count":1,"reason":"This cp.async.commit_group commits copies at the current dependency boundary; a helper substitution needs the same scheduling and machine code."},
+diff --git a/zig/kernels/cuda/common/cp_async.cuh b/zig/kernels/cuda/common/cp_async.cuh
+index 7c9475785a..adef699f43 100644
+--- a/zig/kernels/cuda/common/cp_async.cuh
++++ b/zig/kernels/cuda/common/cp_async.cuh
+@@ -89,6 +89,39 @@ __device__ __forceinline__ uint32_t ld_nc32(const void* p) {
+     return r;
+ }
+ 
++__device__ __forceinline__ uint4 ld_nc_evict_first(const uint4* p) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    return ld_nc_evict(p, ld_nc_evict_pol());
++#else
++    return ld_nc(p);
++#endif
++}
++
++__device__ __forceinline__ uint32_t ld_nc_evict_first32(const uint32_t* p) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    uint32_t r;
++    const uint64_t pol = ld_nc_evict_pol();
++    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;\n" : "=r"(r) : "l"(p), "l"(pol));
++    return r;
++#else
++    return ld_nc32(p);
++#endif
++}
++
++__device__ __forceinline__ uint32_t ld_nc_evict_last32(const void* p) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    uint64_t pol;
++    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol));
++    uint32_t r;
++    asm volatile("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;\n" : "=r"(r) : "l"(p), "l"(pol));
++    return r;
++#else
++    uint32_t r;
++    asm volatile("ld.global.nc.u32 %0, [%1];\n" : "=r"(r) : "l"(p));
++    return r;
++#endif
++}
++
+ #endif
+ 
+ } // namespace tf_common
+diff --git a/zig/kernels/cuda/exl3_block/dense3.cu b/zig/kernels/cuda/exl3_block/dense3.cu
+index 7afcbf4e45..00a255b6c4 100644
+--- a/zig/kernels/cuda/exl3_block/dense3.cu
++++ b/zig/kernels/cuda/exl3_block/dense3.cu
+@@ -9,6 +9,7 @@
+ 
+ #define DSV41_X3SEG_NO_TORCH          // x3seg.cu's device code only (its tables, helpers and statements)
+ #include "x3seg.cu"
++#include "common/cp_async.cuh"
+ #ifndef DSV41_DENSE3_NO_TORCH         // the kernels alone (nvcc without torch)
+ #include <ATen/ATen.h>
+ #include <ATen/cuda/CUDAContext.h>
+@@ -69,16 +70,16 @@ template <int GW>
+ __device__ __forceinline__ void load_group(const uint32_t* lane_base, uint32_t (&R)[GW]) {
+ #pragma unroll
+     for (int c = 0; c < GW / 4; ++c) {
+-        const uint4 u = __ldg(reinterpret_cast<const uint4*>(lane_base + c * 128));
++        const uint4 u = tf_common::ld_nc_evict_first(reinterpret_cast<const uint4*>(lane_base + c * 128));
+         R[4 * c] = u.x; R[4 * c + 1] = u.y; R[4 * c + 2] = u.z; R[4 * c + 3] = u.w;
+     }
+ }
+ 
+ __device__ __forceinline__ void load_a(const half* x0, const half* x1, int kt, int t, uint32_t (&a)[4]) {
+-    a[0] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t));
+-    a[1] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t));
+-    a[2] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t + 8));
+-    a[3] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t + 8));
++    a[0] = tf_common::ld_nc_evict_last32(x0 + kt * 16 + 2 * t);
++    a[1] = tf_common::ld_nc_evict_last32(x1 + kt * 16 + 2 * t);
++    a[2] = tf_common::ld_nc_evict_last32(x0 + kt * 16 + 2 * t + 8);
++    a[3] = tf_common::ld_nc_evict_last32(x1 + kt * 16 + 2 * t + 8);
+ }
+ 
+ // x3seg's seg_linear_kernel with the lanes layout's loads, the rest verbatim; needs per_warp % group_steps(K2) == 0
+diff --git a/zig/kernels/cuda/exl3_block/linear.cu b/zig/kernels/cuda/exl3_block/linear.cu
+index 03702147a2..88be1254e3 100644
+--- a/zig/kernels/cuda/exl3_block/linear.cu
++++ b/zig/kernels/cuda/exl3_block/linear.cu
+@@ -8,6 +8,7 @@
+ #include <algorithm>
+ 
+ #include "../exl3_decode.cuh"
++#include "common/cp_async.cuh"
+ 
+ using namespace tf_exl3;
+ 
+@@ -76,14 +77,14 @@ __device__ __forceinline__ void load_step(const uint32_t* step, int lane, uint32
+     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+     if constexpr (step_shuffled<K2>()) {
+ #pragma unroll
+-        for (int c = 0; c < step_regs<K2>(); ++c) raw[c] = __ldg(step + c * 32 + lane);
++        for (int c = 0; c < step_regs<K2>(); ++c) raw[c] = tf_common::ld_nc_evict_first32(step + c * 32 + lane);
+     } else {
+         int word, offset;
+         lane_start<K2>(lane, word, offset);
+ #pragma unroll
+         for (int j = 0; j < 8; ++j)
+ #pragma unroll
+-            for (int q = 0; q < LW; ++q) raw[j * LW + q] = __ldg(step + j * TW + (word + q) % TW);
++            for (int q = 0; q < LW; ++q) raw[j * LW + q] = tf_common::ld_nc_evict_first32(step + j * TW + (word + q) % TW);
+     }
+ }
+ 
+diff --git a/zig/kernels/cuda/exl3_block/x3ld.cu b/zig/kernels/cuda/exl3_block/x3ld.cu
+index 213203dc37..973699cb80 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld.cu
+@@ -10,6 +10,7 @@
+ 
+ #include "experts_grouped.cuh"
+ #include "common/qmm_frag.cuh"
++#include "common/cp_async.cuh"
+ 
+ namespace dsv41_x3ld {
+ 
+@@ -20,12 +21,12 @@ using tf_exl3x::mma16816;
+ 
+ constexpr int W = 4;   // warps a CTA: upstream's default_config, which fixes the K ranges
+ 
+-__device__ __forceinline__ uint4 ldg_v4(const uint32_t* p) { return tf_common::ld_nc(reinterpret_cast<const uint4*>(p)); }
++__device__ __forceinline__ uint4 ldg_v4(const uint32_t* p) { return tf_common::ld_nc_evict_first(reinterpret_cast<const uint4*>(p)); }
+ 
+ // load_pair's value (ok ? *(const uint32_t*)x : 0), the load pinned where it stands
+ __device__ __forceinline__ uint32_t ldg_pair(const half* x, bool ok) {
+     uint32_t v = 0u;
+-    if (ok) asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(v) : "l"(x));
++    if (ok) v = tf_common::ld_nc_evict_last32(x);
+     return v;
+ }
+ 
+diff --git a/zig/kernels/cuda/exl3_block/x3seg.cu b/zig/kernels/cuda/exl3_block/x3seg.cu
+index b9832c6e58..e3e11b5b8e 100644
+--- a/zig/kernels/cuda/exl3_block/x3seg.cu
++++ b/zig/kernels/cuda/exl3_block/x3seg.cu
+@@ -15,6 +15,7 @@
+ #include <vector>
+ 
+ #include "../exl3_decode.cuh"
++#include "common/cp_async.cuh"
+ #include "common/qmm_frag.cuh"
+ 
+ using namespace tf_exl3;
+@@ -84,14 +85,14 @@ __device__ __forceinline__ void load_step(const uint32_t* step, int lane, uint32
+     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+     if constexpr (step_shuffled<K2>()) {
+ #pragma unroll
+-        for (int c = 0; c < step_regs<K2>(); ++c) raw[c] = __ldg(step + c * 32 + lane);
++        for (int c = 0; c < step_regs<K2>(); ++c) raw[c] = tf_common::ld_nc_evict_first32(step + c * 32 + lane);
+     } else {
+         int word, offset;
+         lane_start<K2>(lane, word, offset);
+ #pragma unroll
+         for (int j = 0; j < 8; ++j)
+ #pragma unroll
+-            for (int q = 0; q < LW; ++q) raw[j * LW + q] = __ldg(step + j * TW + (word + q) % TW);
++            for (int q = 0; q < LW; ++q) raw[j * LW + q] = tf_common::ld_nc_evict_first32(step + j * TW + (word + q) % TW);
+     }
+ }
+ 

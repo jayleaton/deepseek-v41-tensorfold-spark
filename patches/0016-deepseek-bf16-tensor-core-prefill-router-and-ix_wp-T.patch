@@ -1,0 +1,626 @@
+From 3a17e5bcbf622b603867bad149285aacdc2850ab Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:08:58 +0700
+Subject: [PATCH 16/21] deepseek: bf16 tensor-core prefill router and ix_wp
+ (TF_DSV41_RG_TC)
+
+Cold 32K prefill spent ~6% in two scalar launches: the router's
+gemv_kernel (fp32 FMA chains) and the indexer's ix_wp `_plain` (fp64 sums).
+router_tc.cuh adds two bf16 mma.sync.m16n8k16 kernels (fp32 accumulators,
+64 x 64 tile a 128-thread CTA, register-staged padded shared rows, no
+LDGSTS):
+
+- route_tc_kernel: logits [R, E] on tensor cores, then gemv_kernel's tail
+  unchanged (select_row, prune, kit, self-cleaning counter).
+- ix_wp_tc_kernel: [R, IH] fp32 = bf16(x . W^T); W is fp32 holding bf16
+  values, so its bf16 cast is exact. Replaces `_plain` + glue ix_w.
+
+TF_DSV41_RG_TC=1 (default off: the sums differ from the reference order,
+so exactness and KL are A/B gated) sets block.Options.rg_tc. Prefill
+router chunks and segments of 64+ rows then emit route with rt 64 (the
+tensor-core tile) and tf_dsv41_router_gemv_v2.ix_wp. Both kernels: 0 B
+spills on sm_80 / 90 / 120 / 121 (route 105 registers, ix_wp 98 on sm_121).
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/kernels/cuda/deepseek_v41/router_gemv.cu  |   2 +
+ zig/kernels/cuda/deepseek_v41/router_tc.cuh   | 139 ++++++++++++++++++
+ zig/src/core/contract/dsv41_pending_2.zig     |   2 +
+ zig/src/families/deepseek_v41/aot_needs.zig   |   1 +
+ zig/src/families/deepseek_v41/block.zig       |   2 +
+ .../families/deepseek_v41/block_prefill.zig   |   2 +
+ .../deepseek_v41/block_prefill_attn.zig       |  26 ++--
+ .../deepseek_v41/block_prefill_moe.zig        |   3 +-
+ zig/src/families/deepseek_v41/block_test.zig  |  30 ++++
+ .../deepseek_v41/catalog_geometry.zig         |   1 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ zig/src/families/deepseek_v41/kernels_ops.zig |  15 +-
+ .../families/deepseek_v41/kernels_replay.zig  |   1 +
+ .../deepseek_v41/kernels_replay_ops.zig       |  14 ++
+ .../families/deepseek_v41/kernels_rg_tc.zig   |  34 +++++
+ .../families/deepseek_v41/kernels_shapes.zig  |  20 +++
+ zig/src/families/deepseek_v41/serve_knobs.zig |   5 +
+ .../deepseek_v41/serve_knobs_apply.zig        |   2 +
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 21 files changed, 283 insertions(+), 21 deletions(-)
+ create mode 100644 zig/kernels/cuda/deepseek_v41/router_tc.cuh
+ create mode 100644 zig/src/families/deepseek_v41/kernels_rg_tc.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index aeba85c03a..653275b28b 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -458,6 +458,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_HYBRID_SPARK` | tool, test | other |
+ | `TF_DSV41_IMAGES` | tool, test | other |
+ | `TF_DSV41_INDEX_BOUND` | tool, test | other |
++| `TF_DSV41_RG_TC` | tool, test | other |
+ | `TF_DSV41_INDEX_BUDGET_MIB` | tool, test | other |
+ | `TF_DSV41_JOIN_DRAFTS` | tool, test | other |
+ | `TF_DSV41_KV_CHECK_PARK` | tool | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index b2ac1b1de2..e103e8045d 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -670,6 +670,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_OVERLAP_SITE` | 0 or 1 |
+ | `TF_DSV41_PF_TBO` | 0 or 1 |
+ | `TF_DSV41_INDEX_BOUND` | 0 or 1 |
++| `TF_DSV41_RG_TC` | 0 or 1 |
+ | `TF_DSV41_X3LD_EPI` | 0 or 1 |
+ | `TF_DSV41_PF_DENSE` | off or 0 or no or false or fused (case-insensitive) |
+ | `TF_DSV41_GM_V2` | 0 or 1 or split |
+diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv.cu b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+index 595cf04d45..693a379013 100644
+--- a/zig/kernels/cuda/deepseek_v41/router_gemv.cu
++++ b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+@@ -5,6 +5,7 @@
+ 
+ // DeepSeek-V4.1 MoE router, one GEMV + top-K launch: each logit is one fp32 FMA chain + xor butterfly, any tiling
+ #include <cstdint>
++#include <cuda_bf16.h>
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+ #include "common/cp_async.cuh"
+@@ -352,6 +353,7 @@ __global__ void __launch_bounds__(NW * 32) gemv_kernel(const Args a) {
+ }
+ 
+ #include "router_narrow.cuh"
++#include "router_tc.cuh"
+ 
+ template <int RT, int NW>
+ cudaError_t launch_narrow(const Args& a, cudaStream_t stream) {
+diff --git a/zig/kernels/cuda/deepseek_v41/router_tc.cuh b/zig/kernels/cuda/deepseek_v41/router_tc.cuh
+new file mode 100644
+index 0000000000..2fd7dfa756
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/router_tc.cuh
+@@ -0,0 +1,139 @@
++// TF_DSV41_RG_TC: prefill's router logits and the indexer's head weights on bf16 mma.sync (fp32 accumulators).
++
++// A 64 x 64 tile a CTA of 4 warps (32 x 32 each), k steps of 32 staged through registers into padded shared rows.
++
++// route_tc_kernel: logits [R, E] = x [R, D] . W [E, D]^T, then gemv_kernel's tail (select_row, prune, kit) unchanged.
++
++// ix_wp_tc_kernel: [R, IH] fp32 = bf16(x . W^T), W fp32 rows that hold bf16 values (the binding's bf16 cast of fp64).
++
++constexpr int TC_BM = 64, TC_BN = 64, TC_BK = 32, TC_LD = TC_BK + 8, TC_NT = 128;
++constexpr int TC_KS = D / TC_BK;
++static_assert(D % TC_BK == 0, "whole k steps");
++
++struct WpArgs {
++    const uint16_t* x;      // [R, xs] bf16, rows 16-byte aligned
++    long long xs;
++    const float* w;         // [N, D] fp32 holding bf16 values
++    float* out;             // [R, N] fp32
++    int R, N;
++};
++
++__device__ __forceinline__ void tc_mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
++    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++}
++
++__device__ __forceinline__ void tc_ldsm4(uint32_t (&r)[4], const uint16_t* p) {
++    const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(p));
++    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
++                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
++}
++
++// two fp32 holding bf16 values -> one bf16x2 word (truncation is exact on them), the lower k in the low half
++__device__ __forceinline__ uint32_t tc_pack(float lo, float hi) {
++    return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xffff0000u);
++}
++
++// A CTA's 64 x 64 tile of x . B^T into acc (warp: rows 32 wm, cols 32 wn); bload(row, k8): B's 8 bf16 at k 8 k8 or 0
++template <typename BLoad>
++__device__ __forceinline__ void tc_tile(const uint16_t* x, long long xs, int R, int r0, int n0, BLoad bload,
++                                        uint16_t (*as)[TC_BM][TC_LD], uint16_t (*bs)[TC_BN][TC_LD], float (&acc)[2][4][4]) {
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 1, wn = warp & 1;
++#pragma unroll
++    for (int i = 0; i < 2; ++i)
++#pragma unroll
++        for (int j = 0; j < 4; ++j)
++#pragma unroll
++            for (int q = 0; q < 4; ++q) acc[i][j][q] = 0.0f;
++    uint4 ra[2], rb[2];                                       // this thread's 2 x 8 bf16 of each operand a k step
++    auto load = [&](int ks) {
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int u = tid + TC_NT * h, row = u >> 2, k8 = ks * (TC_BK / 8) + (u & 3);
++            ra[h] = make_uint4(0u, 0u, 0u, 0u);
++            if (r0 + row < R) ra[h] = __ldg(reinterpret_cast<const uint4*>(x + (size_t)(r0 + row) * xs + k8 * 8));
++            rb[h] = bload(n0 + row, k8);
++        }
++    };
++    auto store = [&](int buf) {
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int u = tid + TC_NT * h, row = u >> 2, c = (u & 3) * 8;
++            *reinterpret_cast<uint4*>(&as[buf][row][c]) = ra[h];
++            *reinterpret_cast<uint4*>(&bs[buf][row][c]) = rb[h];
++        }
++    };
++    load(0);
++    store(0);
++    __syncthreads();
++    for (int ks = 0; ks < TC_KS; ++ks) {
++        const int buf = ks & 1;
++        if (ks + 1 < TC_KS) load(ks + 1);
++#pragma unroll
++        for (int kk = 0; kk < TC_BK; kk += 16) {
++            uint32_t af[2][4], bf[2][4];
++#pragma unroll
++            for (int i = 0; i < 2; ++i)
++                tc_ldsm4(af[i], &as[buf][wm * 32 + i * 16 + (lane & 15)][kk + (lane >> 4) * 8]);
++#pragma unroll
++            for (int j = 0; j < 2; ++j)                       // n8 tiles 2j, 2j + 1: lanes 16-31 the second
++                tc_ldsm4(bf[j], &bs[buf][wn * 32 + j * 16 + (lane >> 4) * 8 + (lane & 7)][kk + ((lane >> 3) & 1) * 8]);
++#pragma unroll
++            for (int i = 0; i < 2; ++i)
++#pragma unroll
++                for (int j = 0; j < 4; ++j) tc_mma(acc[i][j], af[i], bf[j >> 1][(j & 1) * 2], bf[j >> 1][(j & 1) * 2 + 1]);
++        }
++        if (ks + 1 < TC_KS) store(buf ^ 1);                   // the other buffer: every warp is past its last read
++        __syncthreads();
++    }
++}
++
++// The accumulator element (i, j, q) of this lane: (row, col) within the CTA's tile
++__device__ __forceinline__ int tc_row(int i, int q) { return ((threadIdx.x >> 5) >> 1) * 32 + i * 16 + ((threadIdx.x & 31) >> 2) + (q >> 1) * 8; }
++__device__ __forceinline__ int tc_col(int j, int q) { return ((threadIdx.x >> 5) & 1) * 32 + j * 8 + (threadIdx.x & 3) * 2 + (q & 1); }
++
++__global__ void __launch_bounds__(TC_NT) route_tc_kernel(const Args a) {
++    __shared__ __align__(16) uint16_t as[2][TC_BM][TC_LD];
++    __shared__ __align__(16) uint16_t bs[2][TC_BN][TC_LD];
++    const int r0 = blockIdx.y * TC_BM, n0 = blockIdx.x * TC_BN, nr = min(TC_BM, a.R - r0);
++    auto bload = [&](int e, int k8) -> uint4 {
++        return e < a.E ? ldg_stream(a.w + (size_t)e * D + k8 * 8) : make_uint4(0u, 0u, 0u, 0u);
++    };
++    float acc[2][4][4];
++    tc_tile(a.x, a.xs, a.R, r0, n0, bload, as, bs, acc);
++#pragma unroll
++    for (int i = 0; i < 2; ++i)
++#pragma unroll
++        for (int j = 0; j < 4; ++j)
++#pragma unroll
++            for (int q = 0; q < 4; ++q) {
++                const int r = tc_row(i, q), e = n0 + tc_col(j, q);
++                if (r < nr && e < a.E) a.lg[(size_t)(r0 + r) * a.E + e] = acc[i][j][q];
++            }
++    static_assert(sizeof(as) >= TC_BM * (KMAX + 1) * sizeof(int), "the tail's picks fit the staged x");
++    if (a.select) tail<TC_NT / 32, false>(a, r0, nr, threadIdx.x, reinterpret_cast<int*>(&as[0][0][0]));
++}
++
++__global__ void __launch_bounds__(TC_NT) ix_wp_tc_kernel(const WpArgs a) {
++    __shared__ __align__(16) uint16_t as[2][TC_BM][TC_LD];
++    __shared__ __align__(16) uint16_t bs[2][TC_BN][TC_LD];
++    const int r0 = blockIdx.y * TC_BM, n0 = blockIdx.x * TC_BN;
++    auto bload = [&](int n, int k8) -> uint4 {
++        if (n >= a.N) return make_uint4(0u, 0u, 0u, 0u);
++        const float4* p = reinterpret_cast<const float4*>(a.w + (size_t)n * D + k8 * 8);
++        const float4 u = __ldg(p), v = __ldg(p + 1);
++        return make_uint4(tc_pack(u.x, u.y), tc_pack(u.z, u.w), tc_pack(v.x, v.y), tc_pack(v.z, v.w));
++    };
++    float acc[2][4][4];
++    tc_tile(a.x, a.xs, a.R, r0, n0, bload, as, bs, acc);
++#pragma unroll
++    for (int i = 0; i < 2; ++i)
++#pragma unroll
++        for (int j = 0; j < 4; ++j)
++#pragma unroll
++            for (int q = 0; q < 4; ++q) {
++                const int r = r0 + tc_row(i, q), n = n0 + tc_col(j, q);
++                if (r < a.R && n < a.N) a.out[(size_t)r * a.N + n] = __bfloat162float(__float2bfloat16_rn(acc[i][j][q]));
++            }
++}
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index 6ab3a835cc..c5146026e5 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -169,6 +169,8 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13narrow_kernelILi8ELi4EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13narrow_kernelILi8ELi4EEEvNS_4ArgsE", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 20484, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13narrow_kernelILi8ELi8EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13narrow_kernelILi8ELi8EEEvNS_4ArgsE", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 142, .static = 40964, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg11gemv_kernelILi16ELi8ELi1EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg11gemv_kernelILi16ELi8ELi1EEEvNS_4ArgsE", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 120, .static = 32772, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg15route_tc_kernelENS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg15route_tc_kernelENS_4ArgsE", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 105, .static = 20484, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg15ix_wp_tc_kernelENS_6WpArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg15ix_wp_tc_kernelENS_6WpArgsE", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 98, .static = 20480, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg11gemv_kernelILi16ELi4ELi1EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg11gemv_kernelILi16ELi4ELi1EEEvNS_4ArgsE", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 204, .static = 32772, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg11gemv_kernelILi16ELi8ELi2EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg11gemv_kernelILi16ELi8ELi2EEEvNS_4ArgsE", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 180, .static = 32772, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg11gemv_kernelILi16ELi4ELi2EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg11gemv_kernelILi16ELi4ELi2EEEvNS_4ArgsE", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 216, .static = 32772, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/aot_needs.zig b/zig/src/families/deepseek_v41/aot_needs.zig
+index e4872cac24..a2f8d31769 100644
+--- a/zig/src/families/deepseek_v41/aot_needs.zig
++++ b/zig/src/families/deepseek_v41/aot_needs.zig
+@@ -192,6 +192,7 @@ pub const Served = struct {
+         o.pf_overlap_site = o.pf_overlap > 0 and try knobs.pfOverlapSite(&knobs.env); // the site pieces' `_finish_k`
+         o.stream_rb = try knobs.streamRb(&knobs.env); // TF_DSV41_STREAM_RB: the twin's variants
+         o.index_bound = try knobs.indexBound(&knobs.env); // TF_DSV41_INDEX_BOUND: `_scores_b` / `_dtopk_b` variants
++        o.rg_tc = try knobs.rgTc(&knobs.env); // TF_DSV41_RG_TC: prefill's ix_wp leaves `_plain`
+         o.idx_split = try @import("idx_split.zig").mode(&knobs.env); // TF_DSV41_IDX_SPLIT: each rank's own row blocks
+         o.mhc_site_rows = try knobs.mhcSiteRows(&knobs.env); // the site pieces' `_finish_k` rows
+         if (o.pf_overlap > 0) o.branches = (try @import("branches.zig").settings()).on;
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 5123e44833..74a14dd1ae 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -97,6 +97,8 @@ pub const Options = struct {
+     stream_rb: i64 = 0,
+     /// TF_DSV41_INDEX_BOUND: decode index scores and top-k as row-bounded twins that stop at each row's visible end
+     index_bound: bool = false,
++    /// TF_DSV41_RG_TC: prefill router logits and ix_wp of block_prefill.rg_tc_rows+ rows on bf16 mma.sync (fp32 sums)
++    rg_tc: bool = false,
+     /// TF_DSV41_IDX_IOTA: an index layer whose top-k takes every entry it reads skips its query and scores (same bits)
+     idx_iota: bool = false,
+     /// TF_DSV41_ROT_FOLD mask (same bits): bit 0 wo_a writes wo_b's rotated rows, bit 1 the merge wo_a's (block_attn)
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index 79e2eb0c44..d63435f7c1 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -33,6 +33,8 @@ pub const stream_min = @import("forward_types.zig").stream_min;
+ pub const bmq: i64 = 32; // TF_DSV41_PREFILL_ATTN_BMQ
+ pub const kt: i64 = 32; // csa2.attn.KT
+ pub const router_chunk: i64 = 2048; // router_gemv.CHUNK: rows a route launch
++/// TF_DSV41_RG_TC: a router chunk or segment of at least this many rows runs router_tc.cuh (one 64-row tile)
++pub const rg_tc_rows: i64 = 64;
+ pub const gm_bm: i64 = 64; // x3gm: members a pass of the gate/up (cfg 1) and down (cfg 0) tiles below 3,072 rows
+ pub const gm_widths: u32 = 7; // x3gm.MAX_WIDTHS: the ticket's down half starts there
+ const index_budget: i64 = 256 << 20; // TF_DSV41_INDEX_BUDGET_MIB's default: block.Options.index_budget is the run's
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index f2e552cb60..e0580b7b9b 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -209,16 +209,22 @@ pub fn attention(s: *Seg, L: u32) !void {
+     try ropeAt(e, q, H, hd, positions, pdl);
+     if (indexer) {
+         try ropeAt(e, qi, IH, ID, positions, pdl);
+-        // the head weights: `_plain`'s fp64 sums, cast to bf16 then fp32 by torch
+-        const w64 = try e.buf("L.ix_w64", .{}, .f64, &.{ n, IH });
+-        try e.triton("_plain", .{ n, IH, 1 }, &.{
+-            .{ .name = "X", .arg = x },                                                        .{ .name = "x_rs", .arg = .{ .i = D } },
+-            .{ .name = "W", .arg = try e.weight("L{d}.attn.ix_wp", .{L}, .f32, &.{ IH, D }) }, .{ .name = "w_rs", .arg = .{ .i = D } },
+-            .{ .name = "OUT", .arg = w64 },                                                    .{ .name = "K", .arg = .{ .i = D } },
+-            .{ .name = "N", .arg = .{ .i = IH } },                                             .{ .name = "BK", .arg = .{ .i = 256 } },
+-            .{ .name = "PDL", .arg = .{ .b = pdl } },                                          .{ .name = "BF16", .arg = .{ .b = false } },
+-        });
+-        try e.glue("ix_w", &.{ w64, try e.buf("L.ix_w", .{}, .f32, &.{ n, IH }) });
++        const wp = "L{d}.attn.ix_wp";
++        if (e.o.rg_tc and n >= prefill.rg_tc_rows) {
++            // TF_DSV41_RG_TC: router_tc.cuh's bf16 mma.sync, fp32 sums rounded to bf16 (the same rounding, other sums)
++            try e.ext("tf_dsv41_router_gemv_v2.ix_wp", &.{ x, try e.weight(wp, .{L}, .f32, &.{ IH, D }), try e.buf("L.ix_w", .{}, .f32, &.{ n, IH }) });
++        } else {
++            // the head weights: `_plain`'s fp64 sums, cast to bf16 then fp32 by torch
++            const w64 = try e.buf("L.ix_w64", .{}, .f64, &.{ n, IH });
++            try e.triton("_plain", .{ n, IH, 1 }, &.{
++                .{ .name = "X", .arg = x },                                         .{ .name = "x_rs", .arg = .{ .i = D } },
++                .{ .name = "W", .arg = try e.weight(wp, .{L}, .f32, &.{ IH, D }) }, .{ .name = "w_rs", .arg = .{ .i = D } },
++                .{ .name = "OUT", .arg = w64 },                                     .{ .name = "K", .arg = .{ .i = D } },
++                .{ .name = "N", .arg = .{ .i = IH } },                              .{ .name = "BK", .arg = .{ .i = 256 } },
++                .{ .name = "PDL", .arg = .{ .b = pdl } },                           .{ .name = "BF16", .arg = .{ .b = false } },
++            });
++            try e.glue("ix_w", &.{ w64, try e.buf("L.ix_w", .{}, .f32, &.{ n, IH }) });
++        }
+     }
+     // the CSA2 steps a segment at a time, into the group-major core output
+     const groups: i64 = try e.rankGroups();
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index 6fc5f4635e..6702d5f137 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -66,7 +66,8 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+     while (c0 < n) : (c0 += router_chunk) {
+         const m = @min(router_chunk, n - c0);
+         const whole = m == n;
+-        const tile: i64 = for ([_]i64{ 1, 2, 4, 8, 16 }) |t| {
++        // TF_DSV41_RG_TC: rt 64 is router_tc.cuh's 64-row tensor-core tile (nw / ew unused)
++        const tile: i64 = if (e.o.rg_tc and m >= prefill.rg_tc_rows) prefill.rg_tc_rows else for ([_]i64{ 1, 2, 4, 8, 16 }) |t| {
+             if (t >= @min(m, 16)) break t;
+         } else 16;
+         const cfg: [2]i64 = if (n <= 16) .{ 2, 0 } else if (m > 16) .{ 8, 2 } else .{ 8, 1 };
+diff --git a/zig/src/families/deepseek_v41/block_test.zig b/zig/src/families/deepseek_v41/block_test.zig
+index 8b1bdca391..da7ba8e63c 100644
+--- a/zig/src/families/deepseek_v41/block_test.zig
++++ b/zig/src/families/deepseek_v41/block_test.zig
+@@ -438,3 +438,33 @@ test "TF_DSV41_INDEX_BOUND past 126,976 keys: 1-64 rows at 192K select on topk_b
+         try t.expect(n * end * 12 <= o.index_budget);
+     };
+ }
++
++test "TF_DSV41_RG_TC: prefill segments of 64+ rows route on the 64-row tensor-core tile and ix_wp leaves `_plain`" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w = try widths(a);
++    const c: Config = .{};
++    const pf = @import("block_prefill.zig");
++    for ([_]u32{ 2, 3 }) |layer| try w.gm.put(a, layer, .{ (1 << 4) | (1 << 6) | (1 << 8), (1 << 4) | (1 << 10) });
++    for ([_]i64{ 16, 63, 64, 200 }) |n| for ([_]bool{ false, true }) |tc| {
++        const cs = try pf.emitPrefill(a, &c, &w, .{ .rg_tc = tc }, &.{ 2, 3 }, n, 0, false);
++        var routes: usize = 0;
++        var tiles: usize = 0;
++        var tc_wp: usize = 0;
++        var plain_wp: usize = 0;
++        for (cs) |call| {
++            if (std.mem.eql(u8, call.name, "tf_dsv41_router_gemv_v2.route")) {
++                routes += 1;
++                tiles += @intFromBool(call.args[10].arg.i == pf.rg_tc_rows);
++            }
++            if (std.mem.eql(u8, call.name, "tf_dsv41_router_gemv_v2.ix_wp")) tc_wp += 1;
++            if (std.mem.eql(u8, call.name, "glue.ix_w")) plain_wp += 1;
++        }
++        const on = tc and n >= pf.rg_tc_rows;
++        try t.expect(routes > 0 and tc_wp + plain_wp > 0);
++        try t.expectEqual(if (on) routes else 0, tiles);
++        try t.expectEqual(on, plain_wp == 0);
++        try t.expectEqual(!on, tc_wp == 0);
++    };
++}
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index d75cb3b33f..8a57c27c1b 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -22,6 +22,7 @@ pub fn operators(f: dk.ops.Functions) void {
+     for (f.mhc_pf, 0..) |fun, i| note(fun, o.mhc_pf.NT, o.mhc_pf.smem(o.mhc_pf.instances[i].fn32), 1);
+     for (f.gemv) |row| for (row, 0..) |fun, i| note(fun, o.rg.wide[i][0] * 32, 0, 1);
+     for (f.narrow) |row| for (row, 0..) |fun, i| note(fun, o.rg.narrow[i] * 32, 0, 1);
++    for ([_]cuda.Function{ f.rg_tc.route, f.rg_tc.ix_wp }) |fun| note(fun, o.rg.tc_threads, 0, 1);
+     for (f.pfd, 0..) |width, ki| for (width) |row| for (row, 0..) |fun, i| if (fun) |value| {
+         note(value, o.pfd.threads(i), o.pfd.smem(i, o.pfd.k2s[ki]), 1);
+     };
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 750b2bfc38..ab462564ba 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 97, 52, 34, 53 }, counts);
++    try t.expectEqual([4]usize{ 98, 52, 34, 53 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 1575d61182..4c75dcc9a1 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -34,6 +34,7 @@ pub const Functions = struct {
+     mhc_coef: cuda.Function,
+     mhc_pf: [mhc_pf.instances.len]cuda.Function,
+     gemv: [rg.rts.len][rg.wide.len]cuda.Function,
++    rg_tc: @import("kernels_rg_tc.zig").Set, // TF_DSV41_RG_TC: router_tc.cuh's route and ix_wp
+     narrow: [rg.rts.len][rg.narrow.len]cuda.Function,
+     pfd: [pfd.k2s.len][2][pfd.cfgs.len]?cuda.Function, // [k2][lanes][cfg]; K2 16 has no lanes kernels
+     pfd_dequant: [pfd.k2s.len][2]?cuda.Function,
+@@ -91,6 +92,7 @@ pub const Functions = struct {
+             f.mhc[ti][i] = try m_mhc.function(mhc.symbol(i, tail));
+         };
+         f.mhc_coef = try m_mhc.function(mhc.coef_symbol);
++        f.rg_tc = try @import("kernels_rg_tc.zig").Set.resolve(m_rg);
+         inline for (0..mhc_pf.instances.len) |i| {
+             f.mhc_pf[i] = try m_mhc_pf.function(mhc_pf.symbol(i));
+             if (!try fitShared(f.mhc_pf[i], mhc_pf.symbol(i), mhc_pf.smem(mhc_pf.instances[i].fn32), optin)) return error.SharedMemoryTooSmall;
+@@ -358,6 +360,7 @@ pub const Ops = struct {
+     pub fn route(o: Ops, a: rg.Args, rt: u32, nw: u32, ew: u32, lg_len: usize, cnt_len: usize) !void {
+         try rg.check(a, rt, nw, ew, lg_len, cnt_len);
+         if (a.R == 0) return;
++        if (rt == rg.tc_rows) return @import("kernels_rg_tc.zig").route(o, a);
+         const ri = std.mem.indexOfScalar(u32, &rg.rts, rt).?;
+         const E: usize = @intCast(a.E);
+         const R: usize = @intCast(a.R);
+@@ -374,6 +377,8 @@ pub const Ops = struct {
+         try o.go(o.f.gemv[ri][wi], .{ (E + nw * ew - 1) / (nw * ew), (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
+     }
+ 
++    pub const ixWp = @import("kernels_rg_tc.zig").ixWp;
++
+     /// pfdense.cpp gemm: out [M, N] = xh [M, K] (rotated, fp16) through the trellis decoded in the kernel.
+     pub fn pfdGemm(o: Ops, a: pfd.Args, k2: u32, lanes: bool, cfg: usize, words: usize) !void {
+         try pfd.check(a, k2, lanes, cfg, words);
+@@ -405,15 +410,7 @@ pub const Ops = struct {
+         const units: i64 = if (vec) (nbytes + 15) >> 4 else nbytes;
+         const blocks: usize = @intCast(std.math.clamp(@divTrunc(units + 255, 256), 1, 64));
+         var args: cuda.Args = .{};
+-        args.add(ctl);
+-        args.add(ready);
+-        args.add(err_slot);
+-        args.add(base);
+-        args.add(stride);
+-        args.add(dst);
+-        args.add(nbytes);
+-        args.add(timeout_ns);
+-        args.add(@as(c_int, @intFromBool(vec)));
++        inline for (.{ ctl, ready, err_slot, base, stride, dst, nbytes, timeout_ns, @as(c_int, @intFromBool(vec)) }) |v| args.add(v);
+         try o.go(o.f.gate_copy, .{ blocks, 1, 1 }, 256, 0, null, &args);
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index 702fb1cf67..ba5c9556db 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -202,6 +202,7 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
+     if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "coef")) return mhcCoef(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_mhc_pf_v1") and is(func, "run")) return mhcPfRun(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_router_gemv_v2") and is(func, "route")) return route(k.others(s), args, kwargs);
++    if (is(ext, "tf_dsv41_router_gemv_v2") and is(func, "ix_wp")) return replay_ops.ixWp(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_pfdense_v1")) return pfdenseExt(k.others(s), func, args, kwargs);
+     if (is(ext, "tf_dsv41_l2pace_v1") and is(func, "paced")) return paced(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_l2pf_v1") and is(func, "segments")) return segments(k.others(s), args, kwargs);
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index 379c98d009..1bc3ead3b1 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -288,6 +288,20 @@ pub fn route(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+     return true;
+ }
+ 
++// tf_dsv41_router_gemv_v2.ix_wp (TF_DSV41_RG_TC): L.ix_w [R, IH] = bf16(x . ix_wp^T) on router_tc.cuh
++pub fn ixWp(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
++    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "X", "W", "OUT" } };
++    const x = try c.tensor(0);
++    const w = try c.tensor(1);
++    const out = try c.tensor(2);
++    const R = try dim(x, 0);
++    const N = try dim(w, 0);
++    if (try dim(x, 1) != ops.rg.D or try dim(w, 1) != ops.rg.D or try dim(out, 0) != R or try dim(out, 1) != N) return error.WrongArgument;
++    if (out.stride[0] != N or w.stride[0] != ops.rg.D) return error.WrongArgument;
++    try o.ixWp(.{ .x = x.ptr, .xs = x.stride[0], .w = w.ptr, .out = out.ptr, .R = @intCast(R), .N = @intCast(N) });
++    return true;
++}
++
+ // tf_dsv41_pfdense_v1 (pfdense.cpp)
+ pub fn pfdenseExt(o: ops.Ops, func: []const u8, args: []const Arg, kwargs: []const Kw) !bool {
+     if (is(func, "gemm")) {
+diff --git a/zig/src/families/deepseek_v41/kernels_rg_tc.zig b/zig/src/families/deepseek_v41/kernels_rg_tc.zig
+new file mode 100644
+index 0000000000..189b0365d8
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kernels_rg_tc.zig
+@@ -0,0 +1,34 @@
++//! router_tc.cuh (TF_DSV41_RG_TC): the prefill router's tensor-core logits and selection, and the indexer's ix_wp.
++
++const cuda = @import("cuda");
++const rg = @import("kernels_shapes.zig").rg;
++const Ops = @import("kernels_ops.zig").Ops;
++
++pub const Set = struct {
++    route: cuda.Function,
++    ix_wp: cuda.Function,
++
++    pub fn resolve(m: cuda.Module) !Set {
++        return .{ .route = try m.function(rg.tc_symbol), .ix_wp = try m.function(rg.wp_symbol) };
++    }
++};
++
++/// route_tc_kernel (rt = rg.tc_rows, after rg.check): a CTA a 64-row x 64-expert tile, the row tile's last selects.
++pub fn route(o: Ops, a: rg.Args) !void {
++    const R: usize = @intCast(a.R);
++    const E: usize = @intCast(a.E);
++    var args: cuda.Args = .{};
++    args.add(a);
++    try o.go(o.f.rg_tc.route, .{ (E + rg.tc_cols - 1) / rg.tc_cols, (R + rg.tc_rows - 1) / rg.tc_rows, 1 }, rg.tc_threads, 0, null, &args);
++}
++
++/// ix_wp_tc_kernel: out [R, N] fp32 = bf16(x [R, D] . W [N, D]^T), W fp32 rows holding bf16 values.
++pub fn ixWp(o: Ops, a: rg.WpArgs) !void {
++    if (a.R < 0 or a.N < 1 or a.xs < rg.D or @rem(a.xs, 8) != 0) return error.Shape;
++    if (a.R == 0) return;
++    const R: usize = @intCast(a.R);
++    const N: usize = @intCast(a.N);
++    var args: cuda.Args = .{};
++    args.add(a);
++    try o.go(o.f.rg_tc.ix_wp, .{ (N + rg.tc_cols - 1) / rg.tc_cols, (R + rg.tc_rows - 1) / rg.tc_rows, 1 }, rg.tc_threads, 0, null, &args);
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index 59b22f4c0b..2a0b3a55c4 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -142,6 +142,17 @@ pub const topk = struct {
+     }
+ };
+ 
++test "rg: rt 64 is router_tc's tensor-core tile (no grouping, a counter a 64-row tile); other rts keep their instances" {
++    const a: rg.Args = .{ .R = 200, .E = 384, .K = 6, .slots = 7, .select = 1 };
++    try rg.check(a, rg.tc_rows, 0, 0, 200 * 384, 4);
++    try std.testing.expectError(error.Shape, rg.check(a, rg.tc_rows, 0, 0, 200 * 384, 3));
++    var g = a;
++    g.group = 1;
++    try std.testing.expectError(error.Shape, rg.check(g, rg.tc_rows, 0, 0, 200 * 384, 4));
++    try std.testing.expectError(error.Unsupported, rg.check(a, 32, 8, 1, 200 * 384, 7));
++    try std.testing.expect(@sizeOf(rg.WpArgs) == 40);
++}
++
+ test "topk: the bound twin streams past 31 entries a thread, up to 512 (2,097,152 keys); the served kernel stops at 31" {
+     try std.testing.expectEqual(topk.Kind.bound, topk.kernel(.bound, 31).?);
+     try std.testing.expectEqual(topk.Kind.stream, topk.kernel(.bound, 33).?);
+@@ -303,6 +314,14 @@ pub const rg = struct {
+     pub const rts = [_]u32{ 1, 2, 4, 8, 16 };
+     pub const wide = [_][2]u32{ .{ 8, 1 }, .{ 4, 1 }, .{ 8, 2 }, .{ 4, 2 } };
+     pub const narrow = [_]u32{ 1, 2, 4, 8 };
++    /// router_tc.cuh (TF_DSV41_RG_TC): rt `tc_rows` is route_tc_kernel's 64-row tile of 64 experts (nw / ew unused)
++    pub const tc_rows: u32 = 64;
++    pub const tc_cols: usize = 64;
++    pub const tc_threads: usize = 128;
++    pub const tc_symbol = "_ZN8dsv41_rg15route_tc_kernelENS_4ArgsE";
++    pub const wp_symbol = "_ZN8dsv41_rg15ix_wp_tc_kernelENS_6WpArgsE";
++    /// ix_wp_tc_kernel: out [R, N] fp32 = bf16(x [R, xs] bf16 . w [N, D]^T), w fp32 holding bf16 values
++    pub const WpArgs = extern struct { x: u64 = 0, xs: i64 = 0, w: u64 = 0, out: u64 = 0, R: c_int = 0, N: c_int = 0 };
+ 
+     pub const Args = extern struct {
+         x: u64 = 0,
+@@ -361,6 +380,7 @@ pub const rg = struct {
+         if (E < 1 or E > 32 * EPL or a.K < 1 or a.K > KMAX or a.K > a.E or a.slots < a.K or a.slots > a.K + 1) return error.Shape;
+         if (lg_len < R * E) return error.Shape;
+         if (a.select != 0 and cnt_len < (R + rt - 1) / rt) return error.Shape;
++        if (rt == tc_rows) return if (a.group != 0) error.Shape else {};
+         const is_wide = (nw == 4 or nw == 8) and (ew == 1 or ew == 2);
+         const is_narrow = ew == 0 and (nw == 1 or nw == 2 or nw == 4 or nw == 8);
+         if (std.mem.indexOfScalar(u32, &rts, rt) == null or !(is_wide or is_narrow)) return error.Unsupported;
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index 3843dbe566..bc941c225e 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -101,6 +101,11 @@ pub fn indexBound(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_INDEX_BOUND", get("TF_DSV41_INDEX_BOUND"), false);
+ }
+ 
++/// TF_DSV41_RG_TC (0 by default): prefill router logits and ix_wp on bf16 mma.sync (block.Options.rg_tc).
++pub fn rgTc(get: Get) !bool {
++    return @import("sys").environment.value(bool, "TF_DSV41_RG_TC", get("TF_DSV41_RG_TC"), false);
++}
++
+ /// TF_DSV41_IDX_IOTA (unset / 0 off, 1 on, else refused): block_index.iotaSelects' layers skip their index scores.
+ pub fn idxIota(get: Get) !bool {
+     const raw = std.mem.trim(u8, get("TF_DSV41_IDX_IOTA") orelse "0", " ");
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index ba6e0b0afc..ca633d61b3 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -57,6 +57,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     // TF_DSV41_IDX_SPLIT: the ranks agreed on it at the TP bootstrap (cuda_model.zig: tp.Config.family)
+     f.opts.idx_split = try idx_split.mode(&env);
+     f.opts.idx_iota = try idxIota(&env);
++    f.opts.rg_tc = try pk.rgTc(&env);
+     f.opts.rot_fold = try rotFold(&env);
+     // TF_DSV41_BRANCHES: the side stream exists before any capture
+     if (f.branches == null) f.branches = try @import("branches.zig").install(f.gpa, f, rank);
+@@ -105,6 +106,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     if (f.opts.rot_fold & 1 != 0) log.info("rot fold: wo_a's epilogue writes wo_b's rotated rows (no wo_b rot_in launch)", .{});
+     if (f.opts.rot_fold & 2 != 0) log.info("rot fold: {s}", .{if (f.opts.r1) "R1's attention merge writes wo_a's rotated rows (no wo_a rot_in launch)" else "bit 1 folds R1's split attention only; without R1 wo_a keeps its rot_in launch"});
+     if (f.opts.index_bound) log.info("index bound: decode index scores stop at each row's own keys (_scores_b)", .{});
++    if (f.opts.rg_tc) log.info("router tc: prefill router logits and indexer head weights of 64+ rows on bf16 tensor cores (TF_DSV41_RG_TC)", .{});
+     if (f.opts.idx_iota) log.info("index iota: an index layer whose top-k takes all its entries skips its query and scores", .{});
+     if (f.opts.x3ld_epi) log.info("x3ld epilogues: gateup_epilogue / down_combine fused into the decode expert streamer (TF_DSV41_X3LD_EPI)", .{});
+     if (f.opts.idx_split != .off) log.info("index split: prefill selections split by rows over the two ranks ({t}: {s}), int32 rows gathered", .{ f.opts.idx_split, if (f.opts.idx_split == .auto) "rows x keys past 4,096 x 65,536" else "every segment of 256 rows or more" });
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index a00f9fe88f..06ed9b3112 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -9,6 +9,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_LOOKUP_PLAN", .scope = .dsv41, .kind = .toggle, .trim = " \t", .forms = "0, 1, true, false, on, off, yes or no (any case)" },
+     .{ .name = "TF_DSV41_COPY_DRAFTER", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GM_V3", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_RG_TC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_OWN_PREFILL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFTS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GRAPHS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

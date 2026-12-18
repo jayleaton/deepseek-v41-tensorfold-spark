@@ -1,0 +1,89 @@
+From 40a448af724c1845d05c1e0db0e21e0da1e689b5 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:31:58 +0700
+Subject: [PATCH 46/67] deepseek_v41: await deferred mHC coefficients before
+ ced_stash in encoderEnd
+
+Backported verbatim from upstream ashhart/TensorFold PR #9460 (open head commit 1703bfc2ba424c812eda2dff8dbd2c0f8be7f1c0, Apache-2.0, author wojo).
+
+Under TF_DSV41_PREFILL=replay and TF_DSV41_MHC_DEFER=1, short encoder segments (n <= 16) launch deferred mHC coefficient computation asynchronously at the decoder boundary layer, and Seg.encoderEnd previously emitted glue.ced_stash on the main stream without calling moe.awaitCoefs(e). Call moe.awaitCoefs(e) immediately before glue.ced_stash in both the single-segment and multi-segment paths (keeping overlap across compProj and compress), and add the CED encoder replay regression test in branches_test.zig.
+
+Also inspected MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks PR #217 (head cf9dadc1f37df7ee4a44d1d7b75355cfc321bd96, Apache-2.0): its companion per-stream PlainBlas workspace change applies only to plain_blas.zig (from patch 0005), which is not present in this tree, so it is omitted.
+---
+ .../deepseek_v41/block_prefill_attn.zig       |  3 ++
+ .../families/deepseek_v41/branches_test.zig   | 37 +++++++++++++++++++
+ 2 files changed, 40 insertions(+)
+
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index e0580b7b9b..b19c034916 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -1,6 +1,7 @@
+ //! A prefill segment's attention: rope, the KV stores, the compressor, CSA2's core over the selected blocks.
+ 
+ const calls = @import("block_calls.zig");
++const moe = @import("block_moe.zig");
+ const prefill = @import("block_prefill.zig");
+ const E = prefill.E;
+ const Arg = calls.Arg;
+@@ -155,6 +156,7 @@ pub fn encoderEnd(s: *Seg, L: u32) !void {
+     const p = try s.compProj(L);
+     const segs = s.multi orelse {
+         try s.compress(L, p);
++        moe.awaitCoefs(e);
+         return e.glue("ced_stash", &try stashArgs(e));
+     };
+     // blocks.compress_rows: the projection over every row, then each segment's compressor and stash (replay.encode)
+@@ -162,6 +164,7 @@ pub fn encoderEnd(s: *Seg, L: u32) !void {
+     for (segs, 0..) |sp, j| {
+         try s.enter(sp, j);
+         try s.compress(L, try rowsOf(e, p, .f32, e.row0, e.n, p.t.stride[0]));
++        moe.awaitCoefs(e);
+         try e.glue("ced_stash", &try stashArgs(e));
+     }
+     try s.leave(total);
+diff --git a/zig/src/families/deepseek_v41/branches_test.zig b/zig/src/families/deepseek_v41/branches_test.zig
+index ab9d7c9317..5cf92fe886 100644
+--- a/zig/src/families/deepseek_v41/branches_test.zig
++++ b/zig/src/families/deepseek_v41/branches_test.zig
+@@ -73,3 +73,40 @@ test "TF_DSV41_BRANCHES on the decode emitter: the same launches in the same ord
+     }
+     try testing.expectEqual(@as(usize, 0), dseen.count()); // the deferred coefficients share nothing before their join
+ }
++
++test "TF_DSV41_MHC_DEFER on CED encoder replay: ced_stash joins deferred coefs before reading them" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w: block.Widths = .{};
++    try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    const cfg: Config = .{};
++    const dec = try @import("ced.zig").decoderStart(&cfg);
++    const enc = try a.alloc(u32, dec + 1);
++    for (enc, 0..) |*l, i| {
++        l.* = @intCast(i);
++        try w.gm.put(a, @intCast(i), .{ (1 << 3) | (1 << 4), (1 << 3) | (1 << 4) });
++    }
++    const ob: block.Options = .{
++        .world = 2,
++        .limit = 8192,
++        .r1 = true,
++        .expert_topp = 0.85,
++        .branches = true,
++        .mhc_defer = true,
++        .coef_late = true,
++        .branch_rows = 24,
++    };
++    for ([_]i64{ 1, 6, 12, 16 }) |n| {
++        const cs = try @import("block_prefill.zig").emitReplay(a, &cfg, &w, ob, enc, n, 4000, .encoder);
++        const shared_d = try br.sharedDeferred(a, cs);
++        try testing.expectEqual(@as(usize, 0), shared_d.len);
++        var saw_stash = false;
++        for (cs) |c| if (std.mem.eql(u8, c.name, "glue.ced_stash")) {
++            try testing.expect(c.defer_join);
++            saw_stash = true;
++        };
++        try testing.expect(saw_stash);
++    }
++}

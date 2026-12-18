@@ -1,0 +1,353 @@
+From 51310b603753cdf10410bc5e23061d141f9609bf Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 13:01:04 +0700
+Subject: [PATCH 113/119] dsv41: bit-exact dequant, barrier, and epilogue bank
+ fixes in attn_pf
+
+Optimize tf_dsv41_attn_pf_{swa,comp} (TF_DSV41_ATTN_PF_CUDA=1) with zero
+ABI, SMEM (88,832 B), or numerical changes vs the existing 256-thread kernel
+(default TF_DSV41_ATTN_PF_CUDA=0 is untouched; 0 new env flags):
+
+- Replace fp32-roundtrip e4m3 dequantization in pf_dequant_tile with
+  pf_deq2_ue8m0 (cvt.rn.f16x2.e4m3x2 + exact f16x2->bf16x2 bit shift with
+  zero/NaN handling + mul.rn.bf16x2), verified 0/65,536 mismatches across
+  all (e4m3, ue8m0) pairs (eliminates 112 cvt.f32.f16 and 109 mul.rn.f32
+  in PTX).
+- Keep per-row online softmax (rm0/rm1, rl0/rl1) in registers and have all
+  warps compute row maxima/alphas directly from sm_tmax, removing the
+  warp-0 serial __syncthreads() (5 -> 4 barriers per active tile) and the
+  epilogue af/den barrier while preserving exact reduction order.
+- Skip the 64-FMUL acc rescale when al0 == 1.0f && al1 == 1.0f (IEEE exact).
+- Pack tile key-validity into a 32-bit __ballot_sync mask (sm_vmask) to
+  avoid per-key sm_phys loads in softmax.
+- Swizzle epilogue OUT stores/loads via pf_swz512 (8-way -> 1-way bank
+  access) and declare extern __shared__ as uint4 so Clang keeps 16B/4B
+  shared stores instead of splitting to st.shared.b8 (136 -> 0).
+---
+ zig/kernels/cuda/deepseek_v41/attn_pf.cuh | 173 ++++++++++++----------
+ 1 file changed, 91 insertions(+), 82 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_pf.cuh b/zig/kernels/cuda/deepseek_v41/attn_pf.cuh
+index b21ff1e056..5b4588cd0a 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_pf.cuh
++++ b/zig/kernels/cuda/deepseek_v41/attn_pf.cuh
+@@ -12,10 +12,10 @@ constexpr int PF_SM_SC = PF_SM_KVRAW + 18432;     // [32, 8] u8 ue8m0 scale byte
+ constexpr int PF_SM_P = PF_SM_SC + 256;           // [32, 32] bf16 softmax weights, swizzled 16B chunks      2,048
+ constexpr int PF_SM_TMAX = PF_SM_P + 2048;        // [2 wm][4 wn][16] fp32 tile maxima                         512
+ constexpr int PF_SM_WSUM = PF_SM_TMAX + 512;      // [2 wm][4 wn][16] fp32 warp row sums                       512
+-constexpr int PF_SM_ROW = PF_SM_WSUM + 512;       // [3][32] fp32: nm, alpha, active                           384
++constexpr int PF_SM_ROW = PF_SM_WSUM + 512;       // reserved padding (keeps 88,832 B ABI)                     384
+ constexpr int PF_SM_PHYS = PF_SM_ROW + 384;       // [2][32] int32 ping-pong physical rows (-1: masked)        256
+-constexpr int PF_SM_HAS = PF_SM_PHYS + 256;       // [2] int32 non-empty tile flags + pad                      128
+-constexpr int PF_SM_ML = PF_SM_HAS + 128;         // [4][32] fp32: m, l, af, den                               512
++constexpr int PF_SM_VMASK = PF_SM_PHYS + 256;     // [2] uint32 valid-key bitmasks + pad                       128
++constexpr int PF_SM_ML = PF_SM_VMASK + 128;       // reserved padding                                          512
+ constexpr int PF_SM_CS = PF_SM_ML + 512;          // [64] fp32 cos/sin pairs at pos[0] + r                     256
+ constexpr int PF_SMEM = PF_SM_CS + 256;           // 88,832 B (<= 101,376 B on sm_120/sm_121)
+ static_assert(PF_SMEM == 88832 && PF_SMEM <= 101376, "attn_pf shared memory exceeds sm_120/sm_121 limit");
+@@ -53,8 +53,29 @@ static_assert(sizeof(PfArgs) == 176, "PfArgs ABI size");
+ __device__ __forceinline__ int pf_swz512(int r, int c) { return (r * 64 + (c ^ (r & 7))) << 4; }
+ __device__ __forceinline__ int pf_swz32(int r, int c) { return (r * 4 + (c ^ ((r >> 1) & 3))) << 4; }
+ 
++__device__ __forceinline__ uint32_t pf_scale_bf16x2(uint32_t sb) {
++    const uint32_t s = sb << 7;
++    return s | (s << 16);
++}
++
++// Bit-exact e4m3x2 * 2^(sb - 127) -> bf16x2 across all 65,536 (byte, scale) pairs (no f16->f32 or f32->bf16).
++__device__ __forceinline__ uint32_t pf_deq2_ue8m0(uint32_t two, uint32_t s_bf2) {
++    uint32_t h2;
++    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(static_cast<unsigned short>(two)));
++    const uint32_t mag = h2 & 0x7fff7fffu;
++    const uint32_t sgn = h2 & 0x80008000u;
++    const uint32_t nz = (mag + 0x7fff7fffu) & 0x80008000u;
++    const uint32_t nz_m = (nz - (nz >> 15)) & 0x7fff7fffu;
++    const uint32_t nan = (mag + 0x02000200u) & 0x80008000u;
++    const uint32_t nan_m = (nan - (nan >> 15)) & 0x7fc07fc0u;
++    const uint32_t b_raw = ((((h2 >> 3) & 0x0fff0fffu) + 0x38003800u) & nz_m) | sgn | nan_m;
++    uint32_t out;
++    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(out) : "r"(b_raw), "r"(s_bf2));
++    return out;
++}
++
+ template <bool COMP>
+-__device__ __forceinline__ void pf_resolve(const PfArgs& a, int* sm_phys, int* sm_has, int tid, int r, int qpos,
++__device__ __forceinline__ void pf_resolve(const PfArgs& a, int* sm_phys, uint32_t* sm_vmask, int tid, int r, int qpos,
+                                            int lo, int ring_mask, int n_comp, int n_comp_tiles, int total_tiles,
+                                            int tile, int slot) {
+     if (tid < PF_KT) {
+@@ -81,8 +102,8 @@ __device__ __forceinline__ void pf_resolve(const PfArgs& a, int* sm_phys, int* s
+             }
+         }
+         sm_phys[slot * PF_KT + tid] = row;
+-        const int any = __any_sync(FULL, row >= 0) ? 1 : 0;
+-        if (tid == 0) sm_has[slot] = any;
++        const uint32_t vmask = __ballot_sync(FULL, row >= 0);
++        if (tid == 0) sm_vmask[slot] = vmask;
+     }
+ }
+ 
+@@ -114,13 +135,13 @@ __device__ __forceinline__ void pf_dequant_tile(uint8_t* sm, int tid) {
+ #pragma unroll
+     for (int blk = 0; blk < 7; ++blk) {
+         const uint32_t sb = ((blk < 4 ? sc0 : sc1) >> ((blk & 3) * 8)) & 0xffu;
+-        const float s = pow2b(sb);
++        const uint32_t s_bf2 = pf_scale_bf16x2(sb);
+         const uint2 raw = *reinterpret_cast<const uint2*>(sm + PF_SM_KVRAW + key * VB + blk * 64 + lane8 * 8);
+         uint4 out8;
+-        out8.x = deq2(raw.x & 0xffffu, s, s);
+-        out8.y = deq2(raw.x >> 16, s, s);
+-        out8.z = deq2(raw.y & 0xffffu, s, s);
+-        out8.w = deq2(raw.y >> 16, s, s);
++        out8.x = pf_deq2_ue8m0(raw.x & 0xffffu, s_bf2);
++        out8.y = pf_deq2_ue8m0(raw.x >> 16, s_bf2);
++        out8.z = pf_deq2_ue8m0(raw.y & 0xffffu, s_bf2);
++        out8.w = pf_deq2_ue8m0(raw.y >> 16, s_bf2);
+         *reinterpret_cast<uint4*>(sm + PF_SM_KVBF + pf_swz512(key, blk * 8 + lane8)) = out8;
+     }
+     const uint4 rope8 = *reinterpret_cast<const uint4*>(sm + PF_SM_KVRAW + key * VB + NOPE + lane8 * 16);
+@@ -129,7 +150,8 @@ __device__ __forceinline__ void pf_dequant_tile(uint8_t* sm, int tid) {
+ 
+ template <bool COMP>
+ __device__ __forceinline__ void pf_body(PfArgs a) {
+-    extern __shared__ __align__(16) uint8_t sm[];
++    extern __shared__ __align__(16) uint4 sm_raw[];
++    uint8_t* sm = reinterpret_cast<uint8_t*>(sm_raw);
+     const int r = blockIdx.x, hb = blockIdx.y;
+     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+     const int wm = warp >> 2, wn = warp & 3, g = lane >> 2, tq = lane & 3;
+@@ -145,15 +167,8 @@ __device__ __forceinline__ void pf_body(PfArgs a) {
+ 
+     float* sm_tmax = reinterpret_cast<float*>(sm + PF_SM_TMAX);
+     float* sm_wsum = reinterpret_cast<float*>(sm + PF_SM_WSUM);
+-    float* sm_nm = reinterpret_cast<float*>(sm + PF_SM_ROW);
+-    float* sm_al = sm_nm + PF_BMQ;
+-    float* sm_act = sm_al + PF_BMQ;
+     int* sm_phys = reinterpret_cast<int*>(sm + PF_SM_PHYS);
+-    int* sm_has = reinterpret_cast<int*>(sm + PF_SM_HAS);
+-    float* sm_m = reinterpret_cast<float*>(sm + PF_SM_ML);
+-    float* sm_l = sm_m + PF_BMQ;
+-    float* sm_af = sm_l + PF_BMQ;
+-    float* sm_den = sm_af + PF_BMQ;
++    uint32_t* sm_vmask = reinterpret_cast<uint32_t*>(sm + PF_SM_VMASK);
+     float* sm_cs = reinterpret_cast<float*>(sm + PF_SM_CS);
+     const float NINF = -INFINITY;
+ 
+@@ -161,46 +176,46 @@ __device__ __forceinline__ void pf_body(PfArgs a) {
+         const int hl = tid >> 3, lane8 = tid & 7;
+         const uint4* q4 = reinterpret_cast<const uint4*>(
+             a.q + (static_cast<long long>(r) * a.H + hb * PF_BMQ + hl) * D);
++        uint4* sq4 = sm_raw + (PF_SM_Q >> 4);
+ #pragma unroll
+         for (int blk = 0; blk < 8; ++blk) {
+             const int c = blk * 8 + lane8;
+-            *reinterpret_cast<uint4*>(sm + PF_SM_Q + pf_swz512(hl, c)) = tf_common::ld_global_l2(q4 + c, evict_pol);
++            sq4[pf_swz512(hl, c) >> 4] = tf_common::ld_global_l2(q4 + c, evict_pol);
+         }
+     }
+-    if (tid < PF_BMQ) {
+-        sm_m[tid] = NINF;
+-        sm_l[tid] = 0.0f;
+-    }
+     if (tid < 64) sm_cs[tid] = a.cs[static_cast<long long>(qpos) * a.csst + tid];
+-    pf_resolve<COMP>(a, sm_phys, sm_has, tid, r, qpos, lo, ring_mask, n_comp, n_comp_tiles, total_tiles, 0, 0);
++    pf_resolve<COMP>(a, sm_phys, sm_vmask, tid, r, qpos, lo, ring_mask, n_comp, n_comp_tiles, total_tiles, 0, 0);
+     __syncthreads();
+ 
+-    if (sm_has[0]) {
++    if (sm_vmask[0] != 0u) {
+         pf_issue_cp<COMP>(a, sm_base, sm_phys, tid, n_comp_tiles, 0, 0);
+         tf_common::cp_wait<0>();
+         __syncthreads();
+         pf_dequant_tile(sm, tid);
+     }
+-    pf_resolve<COMP>(a, sm_phys, sm_has, tid, r, qpos, lo, ring_mask, n_comp, n_comp_tiles, total_tiles, 1, 1);
++    pf_resolve<COMP>(a, sm_phys, sm_vmask, tid, r, qpos, lo, ring_mask, n_comp, n_comp_tiles, total_tiles, 1, 1);
+     __syncthreads();
+ 
+     float acc[16][4];
+ #pragma unroll
+     for (int j = 0; j < 16; ++j)
+         for (int e = 0; e < 4; ++e) acc[j][e] = 0.0f;
++    float rm0 = NINF, rm1 = NINF, rl0 = 0.0f, rl1 = 0.0f;
+ 
+     const int qr = 16 * wm + ((lane >> 3) & 1) * 8 + (lane & 7);
+     const int kr = 8 * wn + (lane & 7);
+     const int vr_off = ((lane >> 3) & 1) * 8 + (lane & 7);
+     const int q_sub = lane >> 4;
+     const int k_sub = (lane >> 3) & 1;
++    const int h0 = 16 * wm + g, h1 = h0 + 8;
+ 
+     for (int tile = 0; tile < total_tiles; ++tile) {
+         const int cur = tile & 1, nxt = cur ^ 1;
+-        const bool fetch_nxt = (tile + 1 < total_tiles) && (sm_has[nxt] != 0);
++        const uint32_t vmask = sm_vmask[cur];
++        const bool fetch_nxt = (tile + 1 < total_tiles) && (sm_vmask[nxt] != 0u);
+         if (fetch_nxt) pf_issue_cp<COMP>(a, sm_base, sm_phys, tid, n_comp_tiles, tile + 1, nxt);
+ 
+-        if (sm_has[cur]) {
++        if (vmask != 0u) {
+             float sv[4] = {};
+             uint32_t qa[4], kb[2];
+ #pragma unroll 4
+@@ -212,8 +227,8 @@ __device__ __forceinline__ void pf_body(PfArgs a) {
+                 else qmm_frag::mma(sv, qa, kb[0], kb[1]);
+             }
+             const int kc = 8 * wn + 2 * tq;
+-            const bool v0 = sm_phys[cur * PF_KT + kc] >= 0;
+-            const bool v1 = sm_phys[cur * PF_KT + kc + 1] >= 0;
++            const bool v0 = ((vmask >> kc) & 1u) != 0u;
++            const bool v1 = ((vmask >> (kc + 1)) & 1u) != 0u;
+             const float sc = __int_as_float(0x3D3504F3);
+             sv[0] = v0 ? __fmul_rn(sv[0], sc) : NINF;
+             sv[1] = v1 ? __fmul_rn(sv[1], sc) : NINF;
+@@ -230,22 +245,17 @@ __device__ __forceinline__ void pf_body(PfArgs a) {
+             }
+             __syncthreads();
+ 
+-            if (tid < PF_BMQ) {
+-                const float* tm4 = sm_tmax + (tid >> 4) * 64 + (tid & 15);
+-                const float tm = fmaxf(fmaxf(tm4[0], tm4[16]), fmaxf(tm4[32], tm4[48]));
+-                const bool act = tm != NINF;
+-                const float om = sm_m[tid];
+-                const float nm = act ? fmaxf(om, tm) : om;
+-                sm_nm[tid] = nm;
+-                sm_al[tid] = act ? (om == NINF ? 0.0f : texp(__fsub_rn(om, nm))) : 1.0f;
+-                sm_act[tid] = act ? 1.0f : 0.0f;
+-                sm_m[tid] = nm;
+-            }
+-            __syncthreads();
++            const float* tm4_0 = sm_tmax + wm * 64 + g;
++            const float tm0 = fmaxf(fmaxf(tm4_0[0], tm4_0[16]), fmaxf(tm4_0[32], tm4_0[48]));
++            const float tm1 = fmaxf(fmaxf(tm4_0[8], tm4_0[24]), fmaxf(tm4_0[40], tm4_0[56]));
++            const bool act0 = tm0 != NINF, act1 = tm1 != NINF;
++            const float nm0 = act0 ? fmaxf(rm0, tm0) : rm0;
++            const float nm1 = act1 ? fmaxf(rm1, tm1) : rm1;
++            const float al0 = act0 ? (rm0 == NINF ? 0.0f : texp(__fsub_rn(rm0, nm0))) : 1.0f;
++            const float al1 = act1 ? (rm1 == NINF ? 0.0f : texp(__fsub_rn(rm1, nm1))) : 1.0f;
++            rm0 = nm0;
++            rm1 = nm1;
+ 
+-            const int h0 = 16 * wm + g, h1 = h0 + 8;
+-            const bool act0 = sm_act[h0] != 0.0f, act1 = sm_act[h1] != 0.0f;
+-            const float nm0 = sm_nm[h0], nm1 = sm_nm[h1];
+             const float p0 = (v0 && act0) ? texp(__fsub_rn(sv[0], nm0)) : 0.0f;
+             const float p1 = (v1 && act0) ? texp(__fsub_rn(sv[1], nm0)) : 0.0f;
+             const float p2 = (v0 && act1) ? texp(__fsub_rn(sv[2], nm1)) : 0.0f;
+@@ -261,24 +271,25 @@ __device__ __forceinline__ void pf_body(PfArgs a) {
+             }
+             const __nv_bfloat162 lo2 = __floats2bfloat162_rn(p0, p1);
+             const __nv_bfloat162 hi2 = __floats2bfloat162_rn(p2, p3);
+-            reinterpret_cast<uint32_t*>(sm + PF_SM_P + pf_swz32(h0, wn))[tq] =
++            reinterpret_cast<uint32_t*>(sm_raw)[(PF_SM_P + pf_swz32(h0, wn)) >> 2 | tq] =
+                 *reinterpret_cast<const uint32_t*>(&lo2);
+-            reinterpret_cast<uint32_t*>(sm + PF_SM_P + pf_swz32(h1, wn))[tq] =
++            reinterpret_cast<uint32_t*>(sm_raw)[(PF_SM_P + pf_swz32(h1, wn)) >> 2 | tq] =
+                 *reinterpret_cast<const uint32_t*>(&hi2);
+             __syncthreads();
+ 
+-            if (tid < PF_BMQ) {
+-                const float* w4 = sm_wsum + (tid >> 4) * 64 + (tid & 15);
+-                const float sum = __fadd_rn(__fadd_rn(w4[0], w4[32]), __fadd_rn(w4[16], w4[48]));
+-                sm_l[tid] = __fmaf_rn(sm_l[tid], sm_al[tid], sum);
+-            }
+-            const float al0 = sm_al[h0], al1 = sm_al[h1];
++            const float* w4_0 = sm_wsum + wm * 64 + g;
++            const float sum0 = __fadd_rn(__fadd_rn(w4_0[0], w4_0[32]), __fadd_rn(w4_0[16], w4_0[48]));
++            const float sum1 = __fadd_rn(__fadd_rn(w4_0[8], w4_0[40]), __fadd_rn(w4_0[24], w4_0[56]));
++            rl0 = __fmaf_rn(rl0, al0, sum0);
++            rl1 = __fmaf_rn(rl1, al1, sum1);
++            if (al0 != 1.0f || al1 != 1.0f) {
+ #pragma unroll
+-            for (int j = 0; j < 16; ++j) {
+-                acc[j][0] = __fmul_rn(acc[j][0], al0);
+-                acc[j][1] = __fmul_rn(acc[j][1], al0);
+-                acc[j][2] = __fmul_rn(acc[j][2], al1);
+-                acc[j][3] = __fmul_rn(acc[j][3], al1);
++                for (int j = 0; j < 16; ++j) {
++                    acc[j][0] = __fmul_rn(acc[j][0], al0);
++                    acc[j][1] = __fmul_rn(acc[j][1], al0);
++                    acc[j][2] = __fmul_rn(acc[j][2], al1);
++                    acc[j][3] = __fmul_rn(acc[j][3], al1);
++                }
+             }
+             uint32_t pa[4], vb[4];
+ #pragma unroll
+@@ -296,34 +307,32 @@ __device__ __forceinline__ void pf_body(PfArgs a) {
+         }
+ 
+         if (fetch_nxt) tf_common::cp_wait<0>();
+-        __syncthreads();
+         if (tile + 1 < total_tiles) {
++            __syncthreads();
+             if (fetch_nxt) pf_dequant_tile(sm, tid);
+-            pf_resolve<COMP>(a, sm_phys, sm_has, tid, r, qpos, lo, ring_mask, n_comp, n_comp_tiles, total_tiles,
++            pf_resolve<COMP>(a, sm_phys, sm_vmask, tid, r, qpos, lo, ring_mask, n_comp, n_comp_tiles, total_tiles,
+                              tile + 2, cur);
+             __syncthreads();
++        } else if (vmask == 0u) {
++            __syncthreads();
+         }
+     }
+ 
+-    if (tid < PF_BMQ) {
+-        const float m = sm_m[tid], l = sm_l[tid];
+-        const float sink = a.sink[hb * PF_BMQ + tid];
+-        const float top = fmaxf(m, sink);
+-        const float af = (m == NINF) ? 0.0f : texp(__fsub_rn(m, top));
+-        const float ev = (sink == NINF) ? 0.0f : texp(__fsub_rn(sink, top));
+-        sm_af[tid] = af;
+-        sm_den[tid] = __fmaf_rn(l, af, ev);
+-    }
+-    __syncthreads();
+-
+     {
+-        const int h0 = 16 * wm + g, h1 = h0 + 8;
+-        const float af0 = sm_af[h0], den0 = sm_den[h0];
+-        const float af1 = sm_af[h1], den1 = sm_den[h1];
+-        uint32_t* so = reinterpret_cast<uint32_t*>(sm + PF_SM_Q);
++        const float sink0 = a.sink[hb * PF_BMQ + h0];
++        const float sink1 = a.sink[hb * PF_BMQ + h1];
++        const float top0 = fmaxf(rm0, sink0), top1 = fmaxf(rm1, sink1);
++        const float af0 = (rm0 == NINF) ? 0.0f : texp(__fsub_rn(rm0, top0));
++        const float af1 = (rm1 == NINF) ? 0.0f : texp(__fsub_rn(rm1, top1));
++        const float ev0 = (sink0 == NINF) ? 0.0f : texp(__fsub_rn(sink0, top0));
++        const float ev1 = (sink1 == NINF) ? 0.0f : texp(__fsub_rn(sink1, top1));
++        const float den0 = __fmaf_rn(rl0, af0, ev0);
++        const float den1 = __fmaf_rn(rl1, af1, ev1);
++        uint32_t* so = reinterpret_cast<uint32_t*>(sm_raw + (PF_SM_Q >> 4));
+ #pragma unroll
+         for (int j = 0; j < 16; ++j) {
+-            const int d0 = 128 * wn + 8 * j + 2 * tq;
++            const int c = wn * 16 + j;
++            const int d0 = c * 8 + 2 * tq;
+             float x0 = div_full(__fmul_rn(acc[j][0], af0), den0);
+             float x1 = div_full(__fmul_rn(acc[j][1], af0), den0);
+             float y0 = div_full(__fmul_rn(acc[j][2], af1), den1);
+@@ -339,14 +348,14 @@ __device__ __forceinline__ void pf_body(PfArgs a) {
+             }
+             const __nv_bfloat162 b0 = __floats2bfloat162_rn(x0, x1);
+             const __nv_bfloat162 b1 = __floats2bfloat162_rn(y0, y1);
+-            so[h0 * 256 + (d0 >> 1)] = *reinterpret_cast<const uint32_t*>(&b0);
+-            so[h1 * 256 + (d0 >> 1)] = *reinterpret_cast<const uint32_t*>(&b1);
++            so[(pf_swz512(h0, c) >> 2) | tq] = *reinterpret_cast<const uint32_t*>(&b0);
++            so[(pf_swz512(h1, c) >> 2) | tq] = *reinterpret_cast<const uint32_t*>(&b1);
+         }
+     }
+     __syncthreads();
+ 
+     {
+-        const uint4* so4 = reinterpret_cast<const uint4*>(sm + PF_SM_Q);
++        const uint4* so4 = sm_raw + (PF_SM_Q >> 4);
+         const int hl = tid >> 3, lane8 = tid & 7;
+         const int h = hb * PF_BMQ + hl;
+         const long long dst = a.hg > 0 ? (static_cast<long long>(h / a.hg) * a.or_rows + r) * a.hg + (h % a.hg)
+@@ -355,7 +364,7 @@ __device__ __forceinline__ void pf_body(PfArgs a) {
+ #pragma unroll
+         for (int blk = 0; blk < 8; ++blk) {
+             const int c = blk * 8 + lane8;
+-            tf_common::st_global_l2(out4 + c, so4[hl * 64 + c], evict_pol);
++            tf_common::st_global_l2(out4 + c, so4[pf_swz512(hl, c) >> 4], evict_pol);
+         }
+     }
+ }

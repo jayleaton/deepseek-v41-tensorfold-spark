@@ -1,0 +1,293 @@
+From 1122d33f6c21c05261dc5fee61ed0db983f25253 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:40:40 +0700
+Subject: [PATCH 65/67] deepseek: opt-in SWA need==1 direct SMEM merge
+ (TF_DSV41_ATTN_SWA_DIRECT)
+
+Port only the SWA need==1 direct SMEM merge from MiaAI-Lab patch 0038
+(Apache-2.0); merge_cols->wo_a.xh is already handled by TF_DSV41_ROT_FOLD
+and a.po L2 discard is omitted.
+
+When !(has_comp && cnt[r] > 0), split_kernel (attn_split.cuh) and
+split_rot_kernel (attn_rot.cuh) scatter accumulators into sm[0..32768),
+merge directly via merge_direct_swa (preserving +0/-0 sign semantics of
+merge_cols and staying below SM_MISC), and skip global a.po/pm/pl traffic,
+threadfences, and ticket atomics.
+
+To preserve dsv41_attn::Args ABI without modifying attn_cuda.cu or
+block_attn.zig, the opt-in flag (default off, TF_DSV41_ATTN_SWA_DIRECT=1)
+is carried in Args.qrope bit 1 for split in {1, 4} only; Q RoPE checks
+bit 0 (a.qrope & 1).
+---
+ docs/environment-names.md                     |  1 +
+ docs/environment.md                           |  1 +
+ zig/kernels/cuda/deepseek_v41/attn_rot.cuh    | 17 +++++-
+ zig/kernels/cuda/deepseek_v41/attn_split.cuh  | 54 ++++++++++++++++++-
+ zig/kernels/cuda/deepseek_v41/attn_split2.cuh |  2 +-
+ .../deepseek_v41/env_validate_test.zig        |  2 +-
+ zig/src/families/deepseek_v41/kernels.zig     |  3 ++
+ .../families/deepseek_v41/kernels_replay.zig  | 18 ++++++-
+ .../deepseek_v41/kernels_replay_ops.zig       | 11 +++-
+ zig/src/platform/environment_dsv41_rules.zig  |  1 +
+ 10 files changed, 103 insertions(+), 7 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index ae34f42dab..8985353825 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -362,6 +362,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_ATTN_SPLIT_P2` | tool, test | other |
+ | `TF_DSV41_ATTN_SPLIT_ROWS` | tool, test | other |
+ | `TF_DSV41_ATTN_SPLIT_SWA_ROWS` | tool, test | other |
++| `TF_DSV41_ATTN_SWA_DIRECT` | tool, test | other |
+ | `TF_DSV41_BATCH_SHORT` | tool, test | other |
+ | `TF_DSV41_BIAS_VL` | tool, test | other |
+ | `TF_DSV41_BOOT_GROWTH_GIB` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index d330260a23..f77ee653d4 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -699,6 +699,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ATTN_SPLIT_SWA_ROWS` | a whole row count from 0 to 128 (default 2) |
+ | `TF_DSV41_ATTN_SPLIT_P2` | 0 or 1 (1 enables the 80.5 KiB 2-CTA-per-chunk split attention kernel at 2 rows; default 0) |
+ | `TF_DSV41_ATTN_ROPE` | 0 or 1 |
++| `TF_DSV41_ATTN_SWA_DIRECT` | 0 or 1 |
+ | `TF_DSV41_MHC_TAIL` | 0 or 1 |
+ | `TF_DSV41_MOE_BF16` | 0 or 1 |
+ | `TF_DSV41_PRUNE_KIT` | 0 or 1 |
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_rot.cuh b/zig/kernels/cuda/deepseek_v41/attn_rot.cuh
+index dbbb62ca5c..478618a4e0 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_rot.cuh
++++ b/zig/kernels/cuda/deepseek_v41/attn_rot.cuh
+@@ -193,7 +193,7 @@ __global__ void __launch_bounds__(NT, 1) split_rot_kernel(Args a, const RotIn ro
+             qv[u].z = *reinterpret_cast<const uint32_t*>(qb + gg * D + k1);
+             qv[u].w = *reinterpret_cast<const uint32_t*>(qb + (gg + 8) * D + k1);
+         }
+-        if (a.qrope) {                                           // the rope dims (k >= 448): their pair's rotation
++        if (a.qrope & 1) {                                       // bit 0: q arrives un-rotated, RoPE'd as it loads
+             const float* csr = a.cs + static_cast<long long>(row_pos<ROWS>(a, r)) * a.csst;
+ #pragma unroll
+             for (int u = 0; u < 32 * 32 / NT; ++u) {
+@@ -465,6 +465,21 @@ __global__ void __launch_bounds__(NT, 1) split_rot_kernel(Args a, const RotIn ro
+             }
+         }
+     }
++    if ((a.qrope & 2) && !(a.has_comp && a.cnt[r] > 0)) {        // bit 1: TF_DSV41_ATTN_SWA_DIRECT (need == 1)
++        static_assert(32768 + 3 * BMQ * static_cast<int>(sizeof(float)) <= G::SM_MISC, "swa direct fits below misc");
++        __syncthreads();
++        float* so = reinterpret_cast<float*>(sm);
++#pragma unroll
++        for (int j = 0; j < G::J; ++j) {
++            const int nl = 64 * j + 8 * warp + 2 * t;
++            *reinterpret_cast<float2*>(so + g * G::W + nl) = make_float2(acc[j][0], acc[j][1]);
++            *reinterpret_cast<float2*>(so + (g + 8) * G::W + nl) = make_float2(acc[j][2], acc[j][3]);
++        }
++        __syncthreads();
++        merge_direct_swa<ROWS, G::W, false>(a, sm, so, reinterpret_cast<const float*>(sm + G::SM_MISC), r, hb, G::W * k);
++        rot_cols<G::W>(a, ro, r, hb, G::W * k);
++        return;
++    }
+     const long long pbase = (static_cast<long long>(c) * R + r) * H + hb * BMQ;
+ #pragma unroll
+     for (int j = 0; j < G::J; ++j) {
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_split.cuh b/zig/kernels/cuda/deepseek_v41/attn_split.cuh
+index 8f52a0eb2c..d74631b1f8 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_split.cuh
++++ b/zig/kernels/cuda/deepseek_v41/attn_split.cuh
+@@ -118,6 +118,45 @@ __device__ __forceinline__ void stage_piece(uint32_t base, int region, int key,
+     }
+ }
+ 
++// Single-chunk direct SMEM merge for SWA-only (need == 1): bypasses a.po/pm/pl, fences and ticket atomics.
++template <bool ROWS, int NC, bool PART>
++__device__ void merge_direct_swa(const Args& a, uint8_t* sm, const float* so, const float* ml, int r, int hb, int c0) {
++    static_assert(BMQ * NC * static_cast<int>(sizeof(float)) <= 32768, "swa direct so fits in 32 KiB");
++    const int tid = threadIdx.x, H = a.H;
++    float *fb = reinterpret_cast<float*>(sm + 32768), *fa = fb + BMQ, *fd = fa + BMQ; // [16] each, all < SM_MISC
++    if (tid < BMQ) {
++        const int h = hb * BMQ + tid; const float cm = ml[tid], cl = ml[BMQ + tid];
++        const bool act = cl > 0.f; const float nm = act ? fmaxf(cm, -INFINITY) : -INFINITY;
++        const float bb = act ? texp(__fsub_rn(cm, nm)) : 0.f, l = __fmaf_rn(bb, cl, 0.f);
++        const float sink = PART && h >= H ? -INFINITY : a.sink[h], top = fmaxf(nm, sink);
++        const float af = nm == -INFINITY ? 0.f : texp(__fsub_rn(nm, top));
++        const float e = sink == -INFINITY ? 0.f : texp(__fsub_rn(sink, top));
++        fb[tid] = bb; fa[tid] = af; fd[tid] = __fmaf_rn(l, af, e);
++    }
++    __syncthreads();
++    const float* csr = a.cs + static_cast<long long>(row_pos<ROWS>(a, r)) * a.csst;
++    constexpr int UB = BMQ * (NC / 4) / NT; static_assert(UB * NT == BMQ * (NC / 4), "whole units");
++#pragma unroll
++    for (int ub = 0; ub < UB; ++ub) {
++        const int u = tid + ub * NT, hl = u / (NC / 4), dloc = (u % (NC / 4)) * 4, d = c0 + dloc, h = hb * BMQ + hl;
++        const float4 v = *reinterpret_cast<const float4*>(so + hl * NC + dloc);
++        const float bb = fb[hl], af = fa[hl], den = fd[hl], raw[4] = {v.x, v.y, v.z, v.w};
++        float x[4]; uint16_t ob[4];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) x[i] = div_full(__fmul_rn(__fadd_rn(__fmul_rn(raw[i], bb), 0.f), af), den);
++#pragma unroll
++        for (int i = 0; i < 4; i += 2) {                         // pair (d + i, d + i + 1): GPT-J, inverse
++            const int p = (d + i) >> 1;
++            const float c = p >= 224 ? csr[p - 224] : 1.f, s = p >= 224 ? csr[32 + p - 224] : 0.f;
++            const __nv_bfloat16 b0 = __float2bfloat16_rn(__fmaf_rn(x[i], c, __fmul_rn(x[i + 1], s)));
++            const __nv_bfloat16 b1 = __float2bfloat16_rn(__fmaf_rn(x[i + 1], c, -__fmul_rn(x[i], s)));
++            ob[i] = *reinterpret_cast<const uint16_t*>(&b0); ob[i + 1] = *reinterpret_cast<const uint16_t*>(&b1);
++        }
++        const uint2 w = {ob[0] | (static_cast<uint32_t>(ob[1]) << 16), ob[2] | (static_cast<uint32_t>(ob[3]) << 16)};
++        if (!PART || h < H) *reinterpret_cast<uint2*>(a.out + (static_cast<long long>(r) * H + h) * D + d) = w;
++    }
++}
++
+ // the merge of columns [c0, c0 + NC) of (row r, head tile hb): attn_kernel's merge per element, loads first
+ template <bool ROWS, int NC, bool PART>
+ __device__ void merge_cols(const Args& a, uint8_t* sm, int smt, int r, int hb, int c0) {
+@@ -246,7 +285,7 @@ __global__ void __launch_bounds__(NT, 1) split_kernel(Args a) {
+             qv[u].z = lo ? *reinterpret_cast<const uint32_t*>(qb + gg * D + k1) : 0u;
+             qv[u].w = hi ? *reinterpret_cast<const uint32_t*>(qb + (gg + 8) * D + k1) : 0u;
+         }
+-        if (a.qrope) {                                           // the rope dims (k >= 448): their pair's rotation
++        if (a.qrope & 1) {                                       // bit 0: q arrives un-rotated, RoPE'd as it loads
+             const float* csr = a.cs + static_cast<long long>(row_pos<ROWS>(a, r)) * a.csst;
+ #pragma unroll
+             for (int u = 0; u < 32 * 32 / NT; ++u) {
+@@ -518,6 +557,19 @@ __global__ void __launch_bounds__(NT, 1) split_kernel(Args a) {
+             }
+         }
+     }
++    if ((a.qrope & 2) && !(a.has_comp && a.cnt[r] > 0)) {        // bit 1: TF_DSV41_ATTN_SWA_DIRECT (need == 1)
++        static_assert(32768 + 3 * BMQ * static_cast<int>(sizeof(float)) <= G::SM_MISC, "swa direct fits below misc");
++        __syncthreads(); float* so = reinterpret_cast<float*>(sm);
++#pragma unroll
++        for (int j = 0; j < G::J; ++j) {
++            const int nl = 64 * j + 8 * warp + 2 * t;
++            *reinterpret_cast<float2*>(so + g * G::W + nl) = make_float2(acc[j][0], acc[j][1]);
++            *reinterpret_cast<float2*>(so + (g + 8) * G::W + nl) = make_float2(acc[j][2], acc[j][3]);
++        }
++        __syncthreads();
++        merge_direct_swa<ROWS, G::W, PART>(a, sm, so, reinterpret_cast<const float*>(sm + G::SM_MISC), r, hb, G::W * k);
++        return;
++    }
+     const long long pbase = (static_cast<long long>(c) * R + r) * HS + hb * BMQ;
+ #pragma unroll
+     for (int j = 0; j < G::J; ++j) {
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_split2.cuh b/zig/kernels/cuda/deepseek_v41/attn_split2.cuh
+index 39c3a897d5..9322823e4d 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_split2.cuh
++++ b/zig/kernels/cuda/deepseek_v41/attn_split2.cuh
+@@ -80,7 +80,7 @@ __device__ __forceinline__ bool split2_partial(const Args& a, uint8_t* sm, int&
+             qv[u].z = lo ? *reinterpret_cast<const uint32_t*>(qb + gg * D + k1) : 0u;
+             qv[u].w = hi ? *reinterpret_cast<const uint32_t*>(qb + (gg + 8) * D + k1) : 0u;
+         }
+-        if (a.qrope) {
++        if (a.qrope & 1) {
+             const float* csr = a.cs + static_cast<long long>(row_pos<ROWS>(a, r)) * a.csst;
+ #pragma unroll
+             for (int u = 0; u < 32 * 32 / NT; ++u) {
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 541faef977..a166728960 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 107, 58, 34, 54 }, counts);
++    try t.expectEqual([4]usize{ 108, 58, 34, 54 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 03ec60fd15..4acde33f82 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -99,6 +99,8 @@ pub const Kernels = struct {
+     rel: ?Release = null,
+     /// TF_DSV41_GM_V3, read once here: prefill's x3gm v2 launches (gateup2 / down2) on gm3's default variants
+     gm_v3: bool = false,
++    /// TF_DSV41_ATTN_SWA_DIRECT, read once here: SWA-only (need == 1) direct SMEM merge in split attention
++    attn_swa_direct: bool = false,
+     /// TF_DSV41_GM_FP8, resolved only when set (an older image still loads)
+     gm_fp8: ?gm_fp8.Set = null,
+ 
+@@ -127,6 +129,7 @@ pub const Kernels = struct {
+         k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
+         k.sms = @intCast(try ctx.attribute(.multiprocessor_count));
+         k.gm_v3 = try exl3.gmV3();
++        k.attn_swa_direct = try @import("sys").environment.value(bool, "TF_DSV41_ATTN_SWA_DIRECT", env("TF_DSV41_ATTN_SWA_DIRECT"), false);
+         try k.loadLin2(d, blk: {
+             var lm = try dense.lin2ModeWk(env("TF_DSV41_LIN2"), env("TF_DSV41_LIN2_PF"), env("TF_DSV41_LIN2_WK"));
+             lm.cluster = try dense.lin2Cluster(env("TF_DSV41_LIN2_CLUSTER"));
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index 1b32c78fb9..bb043d64b3 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -196,7 +196,7 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
+     if (is(ext, "tf_dsv41_x3ld_v1") or is(ext, "tf_dsv41_x3pf_v1")) return groupedExt(k.experts(s), ext, func, args, kwargs);
+     if (is(ext, "tf_dsv41_x3gm_v1")) return x3gmExt(k.experts(s), func, args, kwargs, k.gm_v3, k.gm_fp8);
+     if (is(ext, "tf_dsv41_x3ld_epi_v1")) return x3ldEpiExt(k.experts(s), func, args, kwargs);
+-    if (is(ext, "tf_dsv41_attn_cuda_v1")) return attnExt(k.others(s), func, args, kwargs);
++    if (is(ext, "tf_dsv41_attn_cuda_v1")) return attnExt(k.others(s), func, args, kwargs, k.attn_swa_direct);
+     if (is(ext, "tf_dsv41_topk_b_v1") and is(func, "topk")) return topkCall(k.others(s), args, kwargs, true);
+     if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "run")) return mhcRun(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "coef")) return mhcCoef(k.others(s), args, kwargs);
+@@ -235,3 +235,19 @@ test "arguments by position and keyword" {
+     try std.testing.expect(try c.boolean(3, false));
+     try std.testing.expectError(error.WrongArgument, c.tensor(1));
+ }
++
++test "attention qropeFlags encodes bit 1 only for split 1 or 4 when enabled" {
++    const f = replay_ops.qropeFlags;
++    for ([_]u32{ 0, 1, 2, 4 }) |split| {
++        try std.testing.expectEqual(@as(c_int, 0), f(0, split, false));
++        try std.testing.expectEqual(@as(c_int, @intFromBool(split > 0)), f(1, split, false));
++    }
++    try std.testing.expectEqual(@as(c_int, 0), f(0, 0, true));
++    try std.testing.expectEqual(@as(c_int, 0), f(1, 0, true));
++    try std.testing.expectEqual(@as(c_int, 2), f(0, 1, true));
++    try std.testing.expectEqual(@as(c_int, 3), f(1, 1, true));
++    try std.testing.expectEqual(@as(c_int, 0), f(0, 2, true));
++    try std.testing.expectEqual(@as(c_int, 1), f(1, 2, true));
++    try std.testing.expectEqual(@as(c_int, 2), f(0, 4, true));
++    try std.testing.expectEqual(@as(c_int, 3), f(1, 4, true));
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index c8b95b8725..31b3591bba 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -21,8 +21,15 @@ fn stride0(t: Tensor) i64 {
+     return if (numel(t) == 0 or t.stride.len == 0) 0 else t.stride[0];
+ }
+ 
++/// Encodes split_kernel's qrope field: bit 0 enables Q RoPE, bit 1 enables SWA-only direct SMEM merge (P = 1 or 4).
++pub fn qropeFlags(qrope: i64, split: u32, swa_direct: bool) c_int {
++    const r: c_int = @intFromBool(qrope != 0 and split > 0);
++    const s: c_int = if (swa_direct and (split == 1 or split == 4)) 2 else 0;
++    return r | s;
++}
++
+ // tf_dsv41_attn_cuda_v1 (csa2/attn_cuda.cpp): attn and topk as dsv41_attn_run_cuda / dsv41_topk_run_cuda fill Args
+-pub fn attnExt(o: ops.Ops, func: []const u8, args: []const Arg, kwargs: []const Kw) !bool {
++pub fn attnExt(o: ops.Ops, func: []const u8, args: []const Arg, kwargs: []const Kw, swa_direct: bool) !bool {
+     if (is(func, "attn")) {
+         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "q", "cv", "csc", "tok", "cnt", "sv", "ssc", "lo", "hi", "pos", "sl", "pt", "sink", "cs", "po", "pm", "pl", "out", "ticket", "ring", "psh", "pts", "kw", "split", "qrope", "rsuh", "rxh", "rxh_off" } };
+         const q = try c.tensor(0);
+@@ -76,7 +83,7 @@ pub fn attnExt(o: ops.Ops, func: []const u8, args: []const Arg, kwargs: []const
+             .int => |n| n,
+             else => return error.WrongArgument,
+         } else 0;
+-        b.qrope = @intFromBool(qrope != 0 and split > 0);
++        b.qrope = qropeFlags(qrope, split, swa_direct);
+         // TF_DSV41_ROT_FOLD bit 1: the merge also writes wo_a's rot_in rows, group s at its offset of rxh
+         if ((try c.opt(25)) != null) {
+             const ro = try rotIn(c, b);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 7364328164..cc02d4a268 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -19,6 +19,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ATTN_SPLIT_P2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_DENSE_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GM_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ATTN_SWA_DIRECT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_OWN_PREFILL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFTS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GRAPHS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

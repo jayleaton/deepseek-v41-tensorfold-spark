@@ -1,0 +1,741 @@
+From 2260905e4b40147fcadb71b4d112a3833b05c03b Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 13:53:35 +0700
+Subject: [PATCH 119/119] cuda(roce_bulk): fuse per-row FP8 E4M3FN
+ quant/dequant into TP=2 all-gather
+
+Add roce_all_gather_fp8_bf16 (helper roce_bulk_fp8.cuh) to quantize BF16 rows into E4M3FN plus trailing FP32 scale inside stage(), dequantize the local shard from the warm send slot inside overlap() when write_self=1, and dequantize the peer shard inside consume(). Each CTA maps rows lr === blockIdx.x (mod gridDim.x) in both stage() and overlap()/consume() so overlap() reads only its own CTA's staged rows after publish_piece's __syncthreads() with no grid-wide barrier. Arithmetic matches mhc_pf_fp8.cuh bit-for-bit (0-ULP, with <cuda_fp8.h> fallback below sm_89 and __launch_bounds__(512, 1) for zero spills across sm_80/120/121).
+
+Expose Fp8GatherParams, checkFp8Gather, optional symbol lookup, and BulkChannel.allGatherFp8Bf16. In mhc_split_glue.zig, dispatch to BulkChannel under opt-in TF_DSV41_MHC_PF_FP8_COMM=1 (still default-OFF, zero new env flags) via exact tp.hybrid.Hybrid vtable pointer identity and h.bulkFits(shard_bytes), keeping the separate quantRowE4m3 + allGather + dequantRowE4m3 path as fallback and skipping fp8_send/fp8_recv allocations on the fused path.
+---
+ zig/kernels/cuda/roce_bulk.cu                 |  26 +-
+ zig/kernels/cuda/roce_bulk_fp8.cuh            | 248 ++++++++++++++++++
+ zig/src/cuda/roce_bulk.zig                    |  14 +
+ zig/src/cuda/roce_bulk_bounds.zig             |  17 ++
+ zig/src/cuda/roce_bulk_layout.zig             |  15 ++
+ zig/src/cuda/roce_bulk_test.zig               |  93 +++++++
+ .../families/deepseek_v41/mhc_pf_opt_test.zig |  37 +++
+ .../families/deepseek_v41/mhc_split_glue.zig  |  41 ++-
+ 8 files changed, 478 insertions(+), 13 deletions(-)
+ create mode 100644 zig/kernels/cuda/roce_bulk_fp8.cuh
+
+diff --git a/zig/kernels/cuda/roce_bulk.cu b/zig/kernels/cuda/roce_bulk.cu
+index 84c5beb369..416b9ac707 100644
+--- a/zig/kernels/cuda/roce_bulk.cu
++++ b/zig/kernels/cuda/roce_bulk.cu
+@@ -1,6 +1,7 @@
+ // GPU-driven bulk double-buffered pipelined RoCE collectives and fused MoE combine-RS (clean-room).
+ 
+ #include <cuda_bf16.h>
++#include <cuda_fp8.h>
+ #include <stdint.h>
+ 
+ namespace tf_roce_bulk {
+@@ -263,8 +264,8 @@ __device__ __forceinline__ void run_pipelined(const BulkRegion& reg, int64_t num
+             publish_piece(reg, seq_s, Op::kMode, peer_bytes, static_cast<uint32_t>(ps));
+         }
+         if (pi >= 0) {
+-            op.overlap(pi);
+             const uint32_t seq_cur = base_seq + static_cast<uint32_t>(pi) + 1u;
++            op.overlap(pi, seq_cur & kSlotMask);
+             wait_peer_flags(reg, seq_cur);
+             if (ld_relaxed_gpu(reg.counters + K_POISON) != 0u) return;
+             op.consume(pi, seq_cur & kSlotMask);
+@@ -291,7 +292,7 @@ struct AllGatherOp {
+         for (int32_t p = 0; p < peers; ++p) peer_bytes[p] = static_cast<uint32_t>(len);
+     }
+ 
+-    __device__ __forceinline__ void overlap(int64_t pi) const {
++    __device__ __forceinline__ void overlap(int64_t pi, uint32_t) const {
+         uint8_t* self_dst = out + static_cast<int64_t>(reg.rank) * shard_bytes;
+         if (self_dst == in) return;
+         const int64_t off = pi * reg.slot_bytes;
+@@ -346,7 +347,7 @@ struct ReduceScatterF32Op {
+         }
+     }
+ 
+-    __device__ __forceinline__ void overlap(int64_t) const {}
++    __device__ __forceinline__ void overlap(int64_t, uint32_t) const {}
+ 
+     __device__ __forceinline__ void consume(int64_t pi, uint32_t slot) const {
+         const int64_t e0 = pi * piece_elems;
+@@ -404,7 +405,7 @@ struct AllToAllU8Op {
+         }
+     }
+ 
+-    __device__ __forceinline__ void overlap(int64_t) const {}
++    __device__ __forceinline__ void overlap(int64_t, uint32_t) const {}
+ 
+     __device__ __forceinline__ void consume(int64_t pi, uint32_t slot) const {
+         const int64_t off = pi * reg.slot_bytes;
+@@ -471,7 +472,7 @@ struct MoeCombineRsOp {
+         }
+     }
+ 
+-    __device__ __forceinline__ void overlap(int64_t) const {}
++    __device__ __forceinline__ void overlap(int64_t, uint32_t) const {}
+ 
+     __device__ __forceinline__ void consume(int64_t pi, uint32_t slot) const {
+         const int64_t e0 = pi * piece_elems;
+@@ -502,6 +503,8 @@ struct MoeCombineRsOp {
+     }
+ };
+ 
++#include "roce_bulk_fp8.cuh"
++
+ }  // namespace tf_roce_bulk
+ 
+ // Bulk 1-byte/16-byte aligned pipelined all-gather: [M/W, D] -> [M, D] across arbitrary payloads.
+@@ -554,3 +557,16 @@ extern "C" __global__ void __launch_bounds__(512) roce_moe_combine_rs_f32(
+     const tf_roce_bulk::MoeCombineRsOp op{mp, piece_elems, reg, at, stride};
+     tf_roce_bulk::run_pipelined(reg, num_pieces, op);
+ }
++
++// Fused TP=2 BF16 all-gather with per-row E4M3FN wire quant in stage() and dequant in overlap()/consume().
++extern "C" __global__ void __launch_bounds__(512, 1) roce_all_gather_fp8_bf16(
++    tf_roce_bulk::Fp8GatherParams p, tf_roce_bulk::BulkRegion reg) {
++    if (reg.world != 2 || p.pad_rows <= 0 || p.cols < 16 || (p.cols & 15) != 0 ||
++        p.row_stride < p.cols + 4 || (p.row_stride & 15) != 0 || reg.slot_bytes < p.row_stride) {
++        return;
++    }
++    const int64_t rows_per_piece = reg.slot_bytes / p.row_stride;
++    const int64_t num_pieces = (p.pad_rows + rows_per_piece - 1) / rows_per_piece;
++    const tf_roce_bulk::Fp8GatherOp op{p, reg, rows_per_piece};
++    tf_roce_bulk::run_pipelined(reg, num_pieces, op);
++}
+diff --git a/zig/kernels/cuda/roce_bulk_fp8.cuh b/zig/kernels/cuda/roce_bulk_fp8.cuh
+new file mode 100644
+index 0000000000..d5b0779028
+--- /dev/null
++++ b/zig/kernels/cuda/roce_bulk_fp8.cuh
+@@ -0,0 +1,248 @@
++// Fused per-row FP8 E4M3FN quant/dequant all-gather helper for roce_bulk.cu (clean-room, in tf_roce_bulk).
++#pragma once
++
++struct Fp8GatherParams {
++    const uint16_t* in;
++    uint16_t* out_self;
++    uint16_t* out_peer;
++    int64_t my_rows;
++    int64_t peer_rows;
++    int64_t pad_rows;
++    int64_t cols;
++    int64_t row_stride;
++    int32_t write_self;
++    int32_t pad_;
++};
++
++static_assert(sizeof(Fp8GatherParams) == 72, "Fp8GatherParams ABI size");
++
++namespace fp8 {
++
++constexpr int kNt = 512;
++constexpr int kMaxCacheVecs = 2;
++constexpr float kInvE4m3Max = 1.0f / 448.0f;
++
++__device__ __forceinline__ uint4 ld_nc4(const uint4* p) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    uint4 r;
++    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
++        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
++        : "l"(p));
++    return r;
++#else
++    return __ldg(p);
++#endif
++}
++
++__device__ __forceinline__ void st_cs4(void* p, const uint4 v) {
++    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
++                 ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
++}
++
++__device__ __forceinline__ uint32_t bfbits(float f) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    unsigned short h;
++    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(h) : "f"(f));
++    return h;
++#else
++    return __bfloat16_as_ushort(__float2bfloat16_rn(f));
++#endif
++}
++
++__device__ __forceinline__ void widen8(const uint4 v, float (&f)[8]) {
++    f[0] = __uint_as_float(v.x << 16);
++    f[1] = __uint_as_float(v.x & 0xffff0000u);
++    f[2] = __uint_as_float(v.y << 16);
++    f[3] = __uint_as_float(v.y & 0xffff0000u);
++    f[4] = __uint_as_float(v.z << 16);
++    f[5] = __uint_as_float(v.z & 0xffff0000u);
++    f[6] = __uint_as_float(v.w << 16);
++    f[7] = __uint_as_float(v.w & 0xffff0000u);
++}
++
++__device__ __forceinline__ uint32_t f32x2_to_e4m3(float x0, float x1) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++    unsigned short h;
++    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(h) : "f"(x0), "f"(x1));
++    return h;
++#else
++    const uint32_t b0 = __nv_cvt_float_to_fp8(x0, __NV_SATFINITE, __NV_E4M3);
++    const uint32_t b1 = __nv_cvt_float_to_fp8(x1, __NV_SATFINITE, __NV_E4M3);
++    return b0 | (b1 << 8);
++#endif
++}
++
++__device__ __forceinline__ uint2 quant8(const uint4 v, float inv) {
++    float f[8];
++    widen8(v, f);
++    const uint32_t lo = f32x2_to_e4m3(__fmul_rn(f[0], inv), __fmul_rn(f[1], inv)) |
++                        (f32x2_to_e4m3(__fmul_rn(f[2], inv), __fmul_rn(f[3], inv)) << 16);
++    const uint32_t hi = f32x2_to_e4m3(__fmul_rn(f[4], inv), __fmul_rn(f[5], inv)) |
++                        (f32x2_to_e4m3(__fmul_rn(f[6], inv), __fmul_rn(f[7], inv)) << 16);
++    return make_uint2(lo, hi);
++}
++
++__device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t two, float scale) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++    uint32_t h2;
++    float f0, f1;
++    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(static_cast<unsigned short>(two)));
++    asm("{ .reg .b16 lo, hi; mov.b32 {lo, hi}, %2; cvt.f32.f16 %0, lo; cvt.f32.f16 %1, hi; }"
++        : "=f"(f0), "=f"(f1)
++        : "r"(h2));
++    return bfbits(__fmul_rn(f0, scale)) | (bfbits(__fmul_rn(f1, scale)) << 16);
++#else
++    const __half_raw h0 = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(two & 0xffu), __NV_E4M3);
++    const __half_raw h1 = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>((two >> 8) & 0xffu), __NV_E4M3);
++    float f0, f1;
++    asm("cvt.f32.f16 %0, %1;" : "=f"(f0) : "h"(h0.x));
++    asm("cvt.f32.f16 %0, %1;" : "=f"(f1) : "h"(h1.x));
++    return bfbits(__fmul_rn(f0, scale)) | (bfbits(__fmul_rn(f1, scale)) << 16);
++#endif
++}
++
++__device__ __forceinline__ uint4 dequant8(uint32_t lo, uint32_t hi, float scale) {
++    return make_uint4(e4m3x2_to_bf16x2(lo & 0xffffu, scale), e4m3x2_to_bf16x2(lo >> 16, scale),
++                      e4m3x2_to_bf16x2(hi & 0xffffu, scale), e4m3x2_to_bf16x2(hi >> 16, scale));
++}
++
++__device__ __forceinline__ float amax8(const uint4 v, float cur) {
++    float f[8];
++    widen8(v, f);
++#pragma unroll
++    for (int i = 0; i < 8; ++i) cur = fmaxf(cur, fabsf(f[i]));
++    return cur;
++}
++
++__device__ __forceinline__ float warp_max(float v) {
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
++    return v;
++}
++
++__device__ __forceinline__ float block_max(float v, float* sm_max) {
++    const int lane = threadIdx.x & 31;
++    const int w = threadIdx.x >> 5;
++    v = warp_max(v);
++    if (lane == 0) sm_max[w] = v;
++    __syncthreads();
++    v = warp_max(lane < (kNt / 32) ? sm_max[lane] : -__int_as_float(0x7f800000));
++    __syncthreads();
++    return v;
++}
++
++// Each CTA handles rows lr === blockIdx.x (mod gridDim.x), matching stage() so overlap() needs no grid barrier.
++template <bool SysSrc>
++__device__ __forceinline__ void dequant_rows(uint16_t* dst_base, const uint8_t* src_base, int64_t nrows, int64_t cols,
++                                             int64_t row_stride) {
++    const int64_t rg = threadIdx.x >> 7;
++    const int64_t rt = threadIdx.x & 127;
++    const int64_t g = gridDim.x;
++    const int64_t n16 = cols >> 4;
++    for (int64_t lr = static_cast<int64_t>(blockIdx.x) + rg * g; lr < nrows; lr += 4 * g) {
++        const uint8_t* in = src_base + lr * row_stride;
++        uint16_t* out = dst_base + lr * cols;
++        const float* sp = reinterpret_cast<const float*>(in + cols);
++        const float scale = SysSrc ? ld_relaxed_sys_f32(sp) : *sp;
++        const uint4* in4 = reinterpret_cast<const uint4*>(in);
++        for (int64_t q = rt; q < n16; q += 128) {
++            const uint4 v = SysSrc ? ld_relaxed_sys4(in4 + q) : in4[q];
++            st_cs4(out + q * 16, dequant8(v.x, v.y, scale));
++            st_cs4(out + q * 16 + 8, dequant8(v.z, v.w, scale));
++        }
++    }
++}
++
++}  // namespace fp8
++
++struct Fp8GatherOp {
++    static constexpr uint32_t kMode = kModeBroadcast;
++    Fp8GatherParams p;
++    BulkRegion reg;
++    int64_t rows_per_piece;
++
++    __device__ __forceinline__ void stage(int64_t pi, uint32_t slot, uint32_t peer_bytes[kMaxPeers]) const {
++        __shared__ float sm_max[fp8::kNt / 32];
++        const int64_t r0 = pi * rows_per_piece;
++        const int64_t rem = p.pad_rows - r0;
++        const int64_t cnt = rem < rows_per_piece ? rem : rows_per_piece;
++        const int t = threadIdx.x;
++        uint8_t* dst_base = send_slot(reg, slot, 0);
++        const int64_t n8 = p.cols >> 3;
++        const bool cached = n8 <= static_cast<int64_t>(fp8::kNt * fp8::kMaxCacheVecs);
++        for (int64_t lr = blockIdx.x; lr < cnt; lr += gridDim.x) {
++            const int64_t r = r0 + lr;
++            uint8_t* out = dst_base + lr * p.row_stride;
++            if (r >= p.my_rows) {
++                const int64_t n16 = p.row_stride >> 4;
++                uint4* out4 = reinterpret_cast<uint4*>(out);
++                for (int64_t q = t; q < n16; q += fp8::kNt) out4[q] = make_uint4(0u, 0u, 0u, 0u);
++                continue;
++            }
++            const uint4* in = reinterpret_cast<const uint4*>(p.in + r * p.cols);
++            uint4 cache[fp8::kMaxCacheVecs];
++            float amax = 0.0f;
++            if (cached) {
++#pragma unroll
++                for (int k = 0; k < fp8::kMaxCacheVecs; ++k) {
++                    const int64_t q = t + static_cast<int64_t>(k * fp8::kNt);
++                    if (q < n8) {
++                        cache[k] = fp8::ld_nc4(in + q);
++                        amax = fp8::amax8(cache[k], amax);
++                    }
++                }
++            } else {
++                for (int64_t q = t; q < n8; q += fp8::kNt) amax = fp8::amax8(fp8::ld_nc4(in + q), amax);
++            }
++            const float row_max = fp8::block_max(amax, sm_max);
++            float scale = 0.0f;
++            float inv = 0.0f;
++            if (isfinite(row_max) && row_max > 0.0f) {
++                const float cand = __fmul_rn(row_max, fp8::kInvE4m3Max);
++                const float icand = __fdiv_rn(1.0f, cand);
++                if (isfinite(icand) && cand > 0.0f) {
++                    scale = cand;
++                    inv = icand;
++                } else {
++                    scale = 1.0f;
++                    inv = 1.0f;
++                }
++            } else if (!isfinite(row_max)) {
++                scale = 1.0f;
++                inv = 1.0f;
++            }
++            uint2* out2 = reinterpret_cast<uint2*>(out);
++            if (cached) {
++#pragma unroll
++                for (int k = 0; k < fp8::kMaxCacheVecs; ++k) {
++                    const int64_t q = t + static_cast<int64_t>(k * fp8::kNt);
++                    if (q < n8) out2[q] = fp8::quant8(cache[k], inv);
++                }
++            } else {
++                for (int64_t q = t; q < n8; q += fp8::kNt) out2[q] = fp8::quant8(fp8::ld_nc4(in + q), inv);
++            }
++            if (t == 0) {
++                *reinterpret_cast<float*>(out + p.cols) = scale;
++                for (int64_t b = p.cols + 4; b < p.row_stride; b += 4) *reinterpret_cast<uint32_t*>(out + b) = 0u;
++            }
++        }
++        peer_bytes[0] = static_cast<uint32_t>(cnt * p.row_stride);
++    }
++
++    __device__ __forceinline__ void overlap(int64_t pi, uint32_t slot) const {
++        if (p.write_self == 0) return;
++        const int64_t r0 = pi * rows_per_piece;
++        const int64_t rem = p.my_rows - r0;
++        if (rem <= 0) return;
++        const int64_t cnt = rem < rows_per_piece ? rem : rows_per_piece;
++        fp8::dequant_rows<false>(p.out_self + r0 * p.cols, send_slot(reg, slot, 0), cnt, p.cols, p.row_stride);
++    }
++
++    __device__ __forceinline__ void consume(int64_t pi, uint32_t slot) const {
++        const int64_t r0 = pi * rows_per_piece;
++        const int64_t rem = p.peer_rows - r0;
++        if (rem <= 0) return;
++        const int64_t cnt = rem < rows_per_piece ? rem : rows_per_piece;
++        fp8::dequant_rows<true>(p.out_peer + r0 * p.cols, recv_slot(reg, slot, 0), cnt, p.cols, p.row_stride);
++    }
++};
+diff --git a/zig/src/cuda/roce_bulk.zig b/zig/src/cuda/roce_bulk.zig
+index ba91361226..cb113d208f 100644
+--- a/zig/src/cuda/roce_bulk.zig
++++ b/zig/src/cuda/roce_bulk.zig
+@@ -48,6 +48,7 @@ pub const CollectiveKind = lay.CollectiveKind;
+ pub const HcaBalance = lay.HcaBalance;
+ pub const BulkRegion = lay.BulkRegion;
+ pub const MoeCombineParams = lay.MoeCombineParams;
++pub const Fp8GatherParams = lay.Fp8GatherParams;
+ pub const BulkLayout = lay.BulkLayout;
+ pub const PiecePlan = lay.PiecePlan;
+ pub const splitBalanced = lay.splitBalanced;
+@@ -55,6 +56,7 @@ pub const cyclicPeer = lay.cyclicPeer;
+ pub const accountDirectSwitch = lay.accountDirectSwitch;
+ pub const extent = @import("roce_bulk_bounds.zig").extent;
+ pub const checkCombine = @import("roce_bulk_bounds.zig").checkCombine;
++pub const checkFp8Gather = @import("roce_bulk_bounds.zig").checkFp8Gather;
+ 
+ const send_depth: u32 = 256;
+ const port_num: u8 = 1;
+@@ -112,6 +114,7 @@ pub const BulkChannel = struct {
+     f_reduce_scatter: Function,
+     f_all_to_all: Function,
+     f_moe_combine_rs: Function,
++    f_all_gather_fp8: ?Function = null,
+     peer_addr: [max_peers]u64 = @splat(0),
+     peer_rkey: [max_peers][max_hcas]u32 = @splat(@splat(0)),
+     traffic_class: u8 = 0,
+@@ -205,6 +208,7 @@ pub const BulkChannel = struct {
+         ch.f_reduce_scatter = try ch.module.function("roce_reduce_scatter_f32");
+         ch.f_all_to_all = try ch.module.function("roce_all_to_all_u8");
+         ch.f_moe_combine_rs = try ch.module.function("roce_moe_combine_rs_f32");
++        ch.f_all_gather_fp8 = ch.module.function("roce_all_gather_fp8_bf16") catch null;
+         errdefer ch.closeHcas();
+         for (0..ch.n_hca) |h| try ch.openHca(io, ch.gpa, h, names[h][0..lens[h]], gids[h]);
+     }
+@@ -498,6 +502,16 @@ pub const BulkChannel = struct {
+         const bytes = ((@as(usize, @intCast(params.rows)) + ch.world - 1) / ch.world) * @as(usize, @intCast(params.cols)) * 4;
+         try ch.runWith(ch.f_moe_combine_rs, stream, bytes, (ch.layout.slot_bytes / 16) * 16, .{params});
+     }
++    /// Fused TP=2 BF16 all-gather with per-row E4M3FN wire quant in stage() and dequant in overlap()/consume().
++    pub fn allGatherFp8Bf16(ch: *BulkChannel, stream: abi.Stream, params: Fp8GatherParams) !void {
++        if (params.pad_rows == 0 and params.my_rows == 0 and params.peer_rows == 0) return;
++        try checkFp8Gather(params, ch.layout.slot_bytes, ch.world);
++        const f = ch.f_all_gather_fp8 orelse return error.InvalidSlot;
++        const rs: usize = @intCast(params.row_stride);
++        const rows_per_piece = ch.layout.slot_bytes / rs;
++        const total = @as(usize, @intCast(params.pad_rows)) * rs;
++        try ch.runWith(f, stream, total, rows_per_piece * rs, .{params});
++    }
+     pub fn supportedBytes(shard_bytes: usize) bool {
+         return shard_bytes > 0 and shard_bytes <= std.math.maxInt(i64);
+     }
+diff --git a/zig/src/cuda/roce_bulk_bounds.zig b/zig/src/cuda/roce_bulk_bounds.zig
+index 73bf55b564..45afd7dc83 100644
+--- a/zig/src/cuda/roce_bulk_bounds.zig
++++ b/zig/src/cuda/roce_bulk_bounds.zig
+@@ -30,6 +30,23 @@ pub fn checkCombine(p: bulk.MoeCombineParams) bulk.Error!void {
+     if (end > p.dout_stride or p.cols > p.out_stride or (p.shout != 0 and end > p.shout_stride)) return error.InvalidShape;
+ }
+ 
++/// Refuses fused FP8 gather params whose shape, alignment, or slot capacity violate kernel invariants.
++pub fn checkFp8Gather(p: bulk.Fp8GatherParams, slot_bytes: usize, world: u8) bulk.Error!void {
++    if (world != 2 or p.pad_rows <= 0 or p.my_rows < 0 or p.peer_rows < 0) return error.InvalidShape;
++    if (p.my_rows > p.pad_rows or p.peer_rows > p.pad_rows) return error.InvalidShape;
++    if (p.cols < 16 or @mod(p.cols, 16) != 0) return error.InvalidShape;
++    const min_stride = std.math.add(i64, p.cols, 4) catch return error.InvalidShape;
++    if (p.row_stride < min_stride or @mod(p.row_stride, 16) != 0) return error.InvalidShape;
++    if (p.write_self != 0 and p.write_self != 1) return error.InvalidShape;
++    const rs: usize = @intCast(p.row_stride);
++    if (slot_bytes < rs) return error.InvalidShape;
++    if (p.my_rows > 0 and (p.in == 0 or (p.in & 15) != 0)) return error.InvalidShape;
++    if (p.peer_rows > 0 and (p.out_peer == 0 or (p.out_peer & 15) != 0)) return error.InvalidShape;
++    if (p.write_self != 0 and p.my_rows > 0 and (p.out_self == 0 or (p.out_self & 15) != 0)) return error.InvalidShape;
++    _ = try extent(&.{ @intCast(p.pad_rows), rs });
++    _ = try extent(&.{ @intCast(p.pad_rows), @intCast(p.cols), 2 });
++}
++
+ /// Best-effort pins the current bulk proxy thread to `cpu` on Linux (no-op off Linux or past cpu_set_t).
+ pub fn pinCpu(cpu: u32) void {
+     if (comptime builtin.os.tag != .linux) return;
+diff --git a/zig/src/cuda/roce_bulk_layout.zig b/zig/src/cuda/roce_bulk_layout.zig
+index 7ddab45888..00ce431576 100644
+--- a/zig/src/cuda/roce_bulk_layout.zig
++++ b/zig/src/cuda/roce_bulk_layout.zig
+@@ -74,9 +74,24 @@ pub const MoeCombineParams = extern struct {
+     out_bf16: i32 = 1,
+ };
+ 
++/// Device ABI struct for fused TP=2 FP8 E4M3FN row-wise all-gather (must match tf_roce_bulk::Fp8GatherParams).
++pub const Fp8GatherParams = extern struct {
++    in: abi.DevicePtr,
++    out_self: abi.DevicePtr = 0,
++    out_peer: abi.DevicePtr,
++    my_rows: i64,
++    peer_rows: i64,
++    pad_rows: i64,
++    cols: i64,
++    row_stride: i64,
++    write_self: i32 = 0,
++    pad_: i32 = 0,
++};
++
+ comptime {
+     std.debug.assert(@sizeOf(BulkRegion) == 72 and @offsetOf(BulkRegion, "slot_bytes") == 40);
+     std.debug.assert(@sizeOf(MoeCombineParams) == 96 and @offsetOf(MoeCombineParams, "topk") == 88);
++    std.debug.assert(@sizeOf(Fp8GatherParams) == 72 and @offsetOf(Fp8GatherParams, "write_self") == 64);
+     std.debug.assert(c_slot_meta + slots * c_meta_stride <= c_probe and c_probe + max_peers * probe_stride <= ctrl_bytes / 4);
+ }
+ 
+diff --git a/zig/src/cuda/roce_bulk_test.zig b/zig/src/cuda/roce_bulk_test.zig
+index f9350998cb..56e51489ca 100644
+--- a/zig/src/cuda/roce_bulk_test.zig
++++ b/zig/src/cuda/roce_bulk_test.zig
+@@ -10,6 +10,7 @@ const BulkChannel = bulk.BulkChannel;
+ const BulkLayout = bulk.BulkLayout;
+ const BulkRegion = bulk.BulkRegion;
+ const MoeCombineParams = bulk.MoeCombineParams;
++const Fp8GatherParams = bulk.Fp8GatherParams;
+ const PiecePlan = bulk.PiecePlan;
+ const t = std.testing;
+ 
+@@ -22,6 +23,8 @@ const Seen = struct {
+     var region_idx: usize = 0;
+     var combine: MoeCombineParams = std.mem.zeroes(MoeCombineParams);
+     var got_combine: bool = false;
++    var fp8: Fp8GatherParams = std.mem.zeroes(Fp8GatherParams);
++    var got_fp8: bool = false;
+ 
+     fn reset(reg_arg_index: usize, expect_combine: bool) void {
+         calls = 0;
+@@ -32,6 +35,8 @@ const Seen = struct {
+         region_idx = reg_arg_index;
+         combine = std.mem.zeroes(MoeCombineParams);
+         got_combine = expect_combine;
++        fp8 = std.mem.zeroes(Fp8GatherParams);
++        got_fp8 = false;
+     }
+ 
+     fn launch(
+@@ -56,6 +61,9 @@ const Seen = struct {
+         if (got_combine) {
+             combine = @as(*align(1) const MoeCombineParams, @ptrCast(argv.?[0].?)).*;
+         }
++        if (got_fp8) {
++            fp8 = @as(*align(1) const Fp8GatherParams, @ptrCast(argv.?[0].?)).*;
++        }
+         return abi.success;
+     }
+ };
+@@ -79,6 +87,7 @@ fn fakeChannel(d: *Driver, region_mem: []align(4096) u8, rank: u8, world: u8, sl
+         .f_reduce_scatter = .{ .d = d, .handle = @ptrFromInt(12) },
+         .f_all_to_all = .{ .d = d, .handle = @ptrFromInt(13) },
+         .f_moe_combine_rs = .{ .d = d, .handle = @ptrFromInt(14) },
++        .f_all_gather_fp8 = .{ .d = d, .handle = @ptrFromInt(15) },
+         .plan = .{ .stripes = 2 },
+         .running = .init(true),
+     };
+@@ -425,3 +434,87 @@ test "BulkChannel refuses MoE combine params that address outside their rows bef
+         try t.expect(std.mem.eql(u8, std.mem.asBytes(&mp), std.mem.asBytes(&Seen.combine)));
+     }
+ }
++
++test "BulkChannel allGatherFp8Bf16 validates ABI, shape, alignment, missing symbol, and launches exact params" {
++    try t.expectEqual(@as(usize, 72), @sizeOf(Fp8GatherParams));
++    var d: Driver = .{ .lib = undefined, .api = undefined, .func_name = null };
++    d.api.cuLaunchKernel = Seen.launch;
++    const backing = try t.allocator.alignedAlloc(u8, .fromByteUnits(4096), BulkLayout.of(1 << 20, 2).total);
++    defer t.allocator.free(backing);
++    var ch = fakeChannel(&d, backing, 0, 2, 1 << 20);
++    const ok: Fp8GatherParams = .{ .in = 0x1000, .out_self = 0x2000, .out_peer = 0x4000, .my_rows = 256, .peer_rows = 257, .pad_rows = 257, .cols = 5120, .row_stride = 5136, .write_self = 1 };
++    const zero: Fp8GatherParams = .{ .in = 0, .out_self = 0, .out_peer = 0, .my_rows = 0, .peer_rows = 0, .pad_rows = 0, .cols = 5120, .row_stride = 5136, .write_self = 0 };
++    Seen.reset(1, false);
++    try ch.allGatherFp8Bf16(null, zero);
++    try t.expectEqual(@as(usize, 0), Seen.calls);
++    Seen.reset(1, false);
++    Seen.got_fp8 = true;
++    try ch.allGatherFp8Bf16(null, ok);
++    const rpp = (1 << 20) / 5136;
++    try t.expectEqual(@as(usize, 204), rpp);
++    try t.expectEqual(@as(usize, 1), Seen.calls);
++    try t.expectEqual(@as(usize, 15), Seen.f);
++    try t.expectEqual(PiecePlan.of(257 * 5136, rpp * 5136).grid, Seen.grid);
++    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ok), std.mem.asBytes(&Seen.fp8)));
++    // swap mode (write_self=0) permits out_self=0.
++    var swap_p = ok;
++    swap_p.write_self = 0;
++    swap_p.out_self = 0;
++    Seen.reset(1, false);
++    try ch.allGatherFp8Bf16(null, swap_p);
++    try t.expectEqual(@as(usize, 1), Seen.calls);
++    // Refuses unaligned pointers, null required buffers, bad cols/stride/rows/write_self, and missing symbol.
++    const bad = [_]Fp8GatherParams{
++        blk: {
++            var p = ok;
++            p.in = 0x1008;
++            break :blk p;
++        },
++        blk: {
++            var p = ok;
++            p.out_self = 0;
++            break :blk p;
++        },
++        blk: {
++            var p = ok;
++            p.out_peer = 0x4004;
++            break :blk p;
++        },
++        blk: {
++            var p = ok;
++            p.cols = 5112;
++            break :blk p;
++        },
++        blk: {
++            var p = ok;
++            p.row_stride = 5128;
++            break :blk p;
++        },
++        blk: {
++            var p = ok;
++            p.row_stride = 5120;
++            break :blk p;
++        },
++        blk: {
++            var p = ok;
++            p.my_rows = 258;
++            break :blk p;
++        },
++        blk: {
++            var p = ok;
++            p.peer_rows = -1;
++            break :blk p;
++        },
++        blk: {
++            var p = ok;
++            p.write_self = 2;
++            break :blk p;
++        },
++    };
++    for (bad) |p| try t.expectError(error.InvalidShape, ch.allGatherFp8Bf16(null, p));
++    ch.world = 4;
++    try t.expectError(error.InvalidShape, ch.allGatherFp8Bf16(null, ok));
++    ch.world = 2;
++    ch.f_all_gather_fp8 = null;
++    try t.expectError(error.InvalidSlot, ch.allGatherFp8Bf16(null, ok));
++}
+diff --git a/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig b/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig
+index bdbab883ef..fb2823e17f 100644
+--- a/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig
++++ b/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig
+@@ -1,6 +1,8 @@
+ //! Host tests for opt-in prefill mHC fused site+finish (TF_DSV41_MHC_PF_FUSED) and CUDA post-only.
+ const std = @import("std");
+ const testing = std.testing;
++const cuda = @import("cuda");
++const tp = @import("tp");
+ const calls = @import("block_calls.zig");
+ const block = @import("block.zig");
+ const bp = @import("block_prefill.zig");
+@@ -8,6 +10,7 @@ const buffers = @import("buffers.zig");
+ const check = @import("calls_check.zig");
+ const pk = @import("serve_knobs.zig");
+ const mhc_split = @import("mhc_split.zig");
++const mhc_split_glue = @import("mhc_split_glue.zig");
+ const Config = @import("config.zig").Config;
+ 
+ test {
+@@ -262,3 +265,37 @@ test "TF_DSV41_MHC_PF_SPLIT: both-rank emission parity, zero-copy g0/g1 order, t
+         }
+     }
+ }
++
++test "mhc_split_glue.bulkFor: rejects fake .roce vtables and returns bulk only for matching Hybrid" {
++    const Dummy = struct {
++        fn rank(_: *anyopaque) u32 {
++            return 0;
++        }
++        fn world(_: *anyopaque) u32 {
++            return 2;
++        }
++        fn ar(_: *anyopaque, _: tp.collective.DevicePtr, _: tp.collective.DevicePtr, _: usize, _: tp.DType, _: tp.Op, _: tp.collective.Stream) tp.collective.Error!void {}
++        fn ag(_: *anyopaque, _: tp.collective.DevicePtr, _: tp.collective.DevicePtr, _: usize, _: tp.DType, _: tp.collective.Stream) tp.collective.Error!void {}
++        fn ex(_: *anyopaque, _: tp.collective.DevicePtr, _: tp.collective.DevicePtr, _: usize, _: tp.DType, _: u32, _: tp.collective.Stream) tp.collective.Error!void {}
++        fn sr(_: *anyopaque, _: tp.collective.DevicePtr, _: usize, _: tp.DType, _: u32, _: tp.collective.Stream) tp.collective.Error!void {}
++        fn noop(_: *anyopaque) tp.collective.Error!void {}
++        fn ab(_: *anyopaque) void {}
++        const vt: tp.Collective.VTable = .{ .kind = .roce, .rank = rank, .world = world, .all_reduce = ar, .all_gather = ag, .exchange = ex, .send = sr, .recv = sr, .barrier = noop, .check = noop, .abort = ab };
++    };
++    var tag: u8 = 0;
++    const fake: tp.Collective = .{ .ptr = &tag, .vtable = &Dummy.vt };
++    try testing.expect(mhc_split_glue.bulkFor(fake, 1 << 20) == null);
++    var nccl: tp.nccl.Nccl = undefined;
++    nccl.me = 0;
++    nccl.size = 2;
++    var ch: cuda.roce_bulk.BulkChannel = undefined;
++    ch.rank = 0;
++    ch.world = 2;
++    var h: tp.hybrid.Hybrid = .{ .small = .{ .roce = undefined }, .nccl = &nccl, .bulk = null, .max_bytes = 262144 };
++    try testing.expect(mhc_split_glue.bulkFor(h.iface(), 1 << 20) == null);
++    h.bulk = &ch;
++    try testing.expect(mhc_split_glue.bulkFor(h.iface(), 262144) == null);
++    try testing.expectEqual(@as(?*cuda.roce_bulk.BulkChannel, &ch), mhc_split_glue.bulkFor(h.iface(), 262145));
++    var mb: tp.hybrid.Hybrid = .{ .small = .{ .mailbox = undefined }, .nccl = &nccl, .bulk = &ch, .max_bytes = 0 };
++    try testing.expect(mhc_split_glue.bulkFor(mb.iface(), 1 << 20) == null);
++}
+diff --git a/zig/src/families/deepseek_v41/mhc_split_glue.zig b/zig/src/families/deepseek_v41/mhc_split_glue.zig
+index 4eda57c709..a5b6c3e494 100644
+--- a/zig/src/families/deepseek_v41/mhc_split_glue.zig
++++ b/zig/src/families/deepseek_v41/mhc_split_glue.zig
+@@ -1,6 +1,8 @@
+ //! Runtime glue steps for TF_DSV41_MHC_PF_SPLIT: mhc_swap, mhc_gather_out, mhc_sync_tail.
+ 
+ const std = @import("std");
++const cuda = @import("cuda");
++const tp = @import("tp");
+ const dk = @import("dsv41_kernels");
+ const calls = @import("block_calls.zig");
+ const ced = @import("ced.zig");
+@@ -9,6 +11,15 @@ const run = @import("run.zig");
+ const Forward = @import("forward.zig").Forward;
+ const pf_glue = @import("forward_prefill_glue.zig");
+ 
++/// Returns the backing `BulkChannel` when `comm` is a `tp.hybrid.Hybrid` whose bulk path owns `shard_bytes`.
++pub fn bulkFor(comm: tp.Collective, shard_bytes: usize) ?*cuda.roce_bulk.BulkChannel {
++    var probe: tp.hybrid.Hybrid = .{ .small = .{ .roce = undefined }, .nccl = undefined, .max_bytes = 0 };
++    if (comm.vtable != probe.iface().vtable) return null;
++    const h: *const tp.hybrid.Hybrid = @ptrCast(@alignCast(comm.ptr));
++    if (!h.bulkFits(shard_bytes)) return null;
++    return h.bulk;
++}
++
+ fn copy(r: *run.Runner, dst: u64, src: u64, bytes: usize) !void {
+     if (bytes == 0) return;
+     try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(dst, src, bytes, r.stream.handle), "cuMemcpyDtoDAsync");
+@@ -36,14 +47,20 @@ pub fn swap(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+         if (@mod(D, 16) != 0) return error.BadGlue;
+         const rs = mhc_split.fp8RowStride(@intCast(D));
+         const shard_bytes: usize = @as(usize, @intCast(sp.count)) * rs;
+-        const fp8_send = try f.sendBuffer(r, shard_bytes);
+-        const fp8_recv = try pf_glue.grow(&f.gathered, r.d, 2 * shard_bytes);
+-        const k = r.kernels.others(r.stream);
+-        try dk.mhc_pf_fused.quantRowE4m3(k, .{ .src = send_addr, .dst = fp8_send, .rows = @intCast(sp.count), .cols = @intCast(D), .row_stride = @intCast(rs), .pad_rows = @intCast(sp.count) });
+-        try f.comm.allGather(fp8_send, fp8_recv, shard_bytes, .u8, r.stream.handle);
+-        const peer_src = fp8_recv + @as(usize, sp.peer_rank) * shard_bytes;
+         const peer_dst = r_addr + @as(usize, sp.peer_rank) * @as(usize, @intCast(big)) * row_bytes;
+-        try dk.mhc_pf_fused.dequantRowE4m3(k, .{ .src = peer_src, .dst = peer_dst, .rows = @intCast(sp.own_rows), .cols = @intCast(D), .row_stride = @intCast(rs), .pad_rows = @intCast(sp.own_rows) });
++        const fused_ok = if (bulkFor(f.comm, shard_bytes)) |b| blk: {
++            b.allGatherFp8Bf16(r.stream.handle, .{ .in = send_addr, .out_peer = peer_dst, .my_rows = sp.count, .peer_rows = sp.own_rows, .pad_rows = sp.count, .cols = D, .row_stride = @intCast(rs), .write_self = 0 }) catch break :blk false;
++            break :blk true;
++        } else false;
++        if (!fused_ok) {
++            const fp8_send = try f.sendBuffer(r, shard_bytes);
++            const fp8_recv = try pf_glue.grow(&f.gathered, r.d, 2 * shard_bytes);
++            const k = r.kernels.others(r.stream);
++            try dk.mhc_pf_fused.quantRowE4m3(k, .{ .src = send_addr, .dst = fp8_send, .rows = @intCast(sp.count), .cols = @intCast(D), .row_stride = @intCast(rs), .pad_rows = @intCast(sp.count) });
++            try f.comm.allGather(fp8_send, fp8_recv, shard_bytes, .u8, r.stream.handle);
++            const peer_src = fp8_recv + @as(usize, sp.peer_rank) * shard_bytes;
++            try dk.mhc_pf_fused.dequantRowE4m3(k, .{ .src = peer_src, .dst = peer_dst, .rows = @intCast(sp.own_rows), .cols = @intCast(D), .row_stride = @intCast(rs), .pad_rows = @intCast(sp.own_rows) });
++        }
+     } else {
+         try f.comm.allGather(send_addr, r_addr, @intCast(sp.count * D), .bf16, r.stream.handle);
+     }
+@@ -72,10 +89,18 @@ pub fn gatherOut(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+     const o_addr = try r.tensorAddr(out);
+     if (f.opts.mhc_pf_fp8_comm) {
+         if (@mod(D, 16) != 0) return error.BadGlue;
+-        const my_rows: usize = @intCast(cut.rows(f.comm.rank()));
++        const rank = f.comm.rank();
++        const my_rows: usize = @intCast(cut.rows(rank));
++        const peer_rows: usize = @intCast(cut.rows(1 - rank));
+         const big_u: usize = @intCast(big);
+         const rs = mhc_split.fp8RowStride(@intCast(D));
+         const shard_bytes = big_u * rs;
++        if (bulkFor(f.comm, shard_bytes)) |b| {
++            const r0_bytes: usize = @intCast(cut.h0 * 2 * D);
++            const out_self = if (rank == 0) o_addr else o_addr + r0_bytes;
++            const out_peer = if (rank == 0) o_addr + r0_bytes else o_addr;
++            if (b.allGatherFp8Bf16(r.stream.handle, .{ .in = s_addr, .out_self = out_self, .out_peer = out_peer, .my_rows = @intCast(my_rows), .peer_rows = @intCast(peer_rows), .pad_rows = big, .cols = D, .row_stride = @intCast(rs), .write_self = 1 })) |_| return else |_| {}
++        }
+         const fp8_send = try f.sendBuffer(r, shard_bytes);
+         const fp8_recv = try pf_glue.grow(&f.gathered, r.d, 2 * shard_bytes);
+         const k = r.kernels.others(r.stream);

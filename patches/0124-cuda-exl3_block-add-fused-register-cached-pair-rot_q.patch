@@ -1,0 +1,245 @@
+From b877f3427f47deec75d10234294d7c996547f428 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 18:10:51 +0700
+Subject: [PATCH 124/127] cuda(exl3_block): add fused register-cached pair
+ rot_quant fast path (K <= 5120)
+
+Add rot_quant_fast.cuh for paired 256-thread FWHT+E4M3 quantization when K <= 5120 (up to 5 warps*8 blocks, falling back to existing SMEM path for K > 5120 or unaligned x). Fuses both sibling projections into one unrolled pass keeping fp16 outputs in registers (eliminating xs/xh SMEM round-trips), unpacks x once, prefetches next block ahead of fwht128, uses max.f16x2 (IEEE maxNum) over sign-masked halves, merges both amax reductions into 2 barriers via red[2][8], and keeps L1::no_allocate on suh0/suh1 in x3gm_rot_quant (x stays __ldg) and on x in pfd_rot_quant2 (suh0/suh1 stay __ldg). Leaves pfd_rot_quant_e4m3 untouched (232.98 GB/s, at DRAM roof). Strictly bit-exact, 0 new env flags, 48r / 0-0-0 spills on sm_121a and sm_120a.
+---
+ zig/kernels/cuda/exl3_block/pfdense_fp8.cuh   |  26 +++-
+ .../cuda/exl3_block/rot_quant_fast.cuh        | 121 ++++++++++++++++++
+ .../cuda/exl3_block/x3gm_fp8_decode.cuh       |  19 ++-
+ 3 files changed, 157 insertions(+), 9 deletions(-)
+ create mode 100644 zig/kernels/cuda/exl3_block/rot_quant_fast.cuh
+
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh b/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
+index 4800ffc955..e28b704a26 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
+@@ -5,6 +5,7 @@
+ #include <cuda_fp8.h>
+ #include "pfdense.cuh"
+ #include "pfdense_fp8_dec.cuh"
++#include "rot_quant_fast.cuh"
+ 
+ namespace dsv41_pfd {
+ 
+@@ -189,14 +190,31 @@ __device__ __forceinline__ void rot_quant2_body(const void* __restrict__ x, int
+                                                 float* __restrict__ xsc_0, uint8_t* __restrict__ x8_1,
+                                                 float* __restrict__ xsc_1, int M, int K) {
+     extern __shared__ __align__(128) unsigned char smem[];
+-    __shared__ float red[fp8::ROT_THREADS / 32];
+-    half* xh = reinterpret_cast<half*>(smem);
+-    uint2* xs = reinterpret_cast<uint2*>(smem + (size_t)K * 2);
++    __shared__ float red[2][fp8::ROT_THREADS / 32];
+     const int row = blockIdx.x;
+     if (row >= M) return;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     constexpr int NWR = fp8::ROT_THREADS / 32;
+     const uint16_t* xrow = static_cast<const uint16_t*>(x) + (size_t)row * K;
++    if (K <= 5120) {
++        auto pack = [](float a, float b, float c, float d, float inv, int ln) {
++            const uint32_t p = e4m3x4_f32(a * inv, b * inv, c * inv, d * inv);
++            const int q = ln & 3, base = ln & ~3;
++            const uint32_t pa = __shfl_sync(0xffffffffu, p, base | (q >> 1));
++            const uint32_t pb = __shfl_sync(0xffffffffu, p, base | ((q >> 1) + 2));
++            return __byte_perm(pa, pb, (q & 1) ? 0x7632 : 0x5410);
++        };
++        auto store = [](uint32_t* dst, uint32_t v) { *dst = v; };
++        if (x_dtype == 1)
++            dsv41_rot::pair_fast<true, true>(xrow, suh0, suh1, x8_0 + (size_t)row * K, x8_1 + (size_t)row * K,
++                                             xsc_0 + row, xsc_1 + row, red, K, warp, lane, pack, store);
++        else
++            dsv41_rot::pair_fast<false, true>(xrow, suh0, suh1, x8_0 + (size_t)row * K, x8_1 + (size_t)row * K,
++                                              xsc_0 + row, xsc_1 + row, red, K, warp, lane, pack, store);
++        return;
++    }
++    half* xh = reinterpret_cast<half*>(smem);
++    uint2* xs = reinterpret_cast<uint2*>(smem + (size_t)K * 2);
+     const half* suhs[2] = {suh0, suh1};
+     uint8_t* outs[2] = {x8_0, x8_1};
+     float* scs[2] = {xsc_0, xsc_1};
+@@ -212,7 +230,7 @@ __device__ __forceinline__ void rot_quant2_body(const void* __restrict__ x, int
+             rot_quant_unpack16(u, x_dtype, v);
+             rot_quant_block(v, suhs[m], col, xh, lane, amax);
+         }
+-        rot_quant_finish(xh, red, amax, outs[m], scs[m], row, K, warp, lane);
++        rot_quant_finish(xh, red[0], amax, outs[m], scs[m], row, K, warp, lane);
+     }
+ }
+ 
+diff --git a/zig/kernels/cuda/exl3_block/rot_quant_fast.cuh b/zig/kernels/cuda/exl3_block/rot_quant_fast.cuh
+new file mode 100644
+index 0000000000..d0bcb780df
+--- /dev/null
++++ b/zig/kernels/cuda/exl3_block/rot_quant_fast.cuh
+@@ -0,0 +1,121 @@
++// Fused register-cached paired FWHT+E4M3 quantize fast path for 256-thread CTAs (K <= 5120, bit-exact, 0 flags).
++#pragma once
++
++namespace dsv41_rot {
++
++__device__ __forceinline__ uint2 rot_step(float2 xa, float2 xb, uint2 su, int lane, float& amax, uint32_t& amh) {
++    const float2 sa = __half22float2(*reinterpret_cast<const half2*>(&su.x));
++    const float2 sb = __half22float2(*reinterpret_cast<const half2*>(&su.y));
++    float v[4] = {xa.x * sa.x, xa.y * sa.y, xb.x * sb.x, xb.y * sb.y};
++    tf_exl3::fwht128(v, lane);
++    const half2 h0 = __floats2half2_rn(v[0] * tf_exl3::HAD_SCALE, v[1] * tf_exl3::HAD_SCALE);
++    const half2 h1 = __floats2half2_rn(v[2] * tf_exl3::HAD_SCALE, v[3] * tf_exl3::HAD_SCALE);
++    const uint32_t u0 = *reinterpret_cast<const uint32_t*>(&h0);
++    const uint32_t u1 = *reinterpret_cast<const uint32_t*>(&h1);
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    (void)amax;
++    const uint32_t a0 = u0 & 0x7fff7fffu, a1 = u1 & 0x7fff7fffu;
++    uint32_t t;
++    asm("max.f16x2 %0, %1, %2;\n" : "=r"(t) : "r"(a0), "r"(a1));
++    asm("max.f16x2 %0, %0, %1;\n" : "+r"(amh) : "r"(t));
++#else
++    (void)amh;
++    const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
++    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))));
++#endif
++    return make_uint2(u0, u1);
++}
++
++template <bool BF16, bool NC_X, int MAX_IT = 5, typename PackFn, typename StoreFn>
++__device__ __forceinline__ void pair_fast(const uint16_t* xrow, const half* s0_row, const half* s1_row, uint8_t* o0,
++                                          uint8_t* o1, float* sc0_out, float* sc1_out, float (&red)[2][8], int K,
++                                          int warp, int lane, PackFn&& pack, StoreFn&& store) {
++    constexpr int NWR = 8;
++    const int KB = K >> 7;
++    auto load_x = [&](int col) -> uint2 {
++        if constexpr (NC_X) return tf_common::ld_nc2(xrow + col);
++        else return __ldg(reinterpret_cast<const uint2*>(xrow + col));
++    };
++    auto load_s = [&](const half* s, int col) -> uint2 {
++        if constexpr (NC_X) return __ldg(reinterpret_cast<const uint2*>(s + col));
++        else return tf_common::ld_nc2(s + col);
++    };
++    uint2 xh0[MAX_IT], xh1[MAX_IT];
++    float am0 = 0.f, am1 = 0.f;
++    uint32_t amh0 = 0u, amh1 = 0u;
++    uint2 xc{}, s0c{}, s1c{};
++    if (warp < KB) {
++        const int col0 = warp * 128 + 4 * lane;
++        xc = load_x(col0);
++        s0c = load_s(s0_row, col0);
++        s1c = load_s(s1_row, col0);
++    }
++#pragma unroll
++    for (int it = 0; it < MAX_IT; ++it) {
++        const int blk = warp + it * NWR;
++        if (blk >= KB) break;
++        const int nblk = blk + NWR;
++        uint2 xn{}, s0n{}, s1n{};
++        if (it + 1 < MAX_IT && nblk < KB) {
++            const int ncol = nblk * 128 + 4 * lane;
++            xn = load_x(ncol);
++            s0n = load_s(s0_row, ncol);
++            s1n = load_s(s1_row, ncol);
++        }
++        float2 xa, xb;
++        if constexpr (BF16) {
++            xa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xc.x));
++            xb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xc.y));
++        } else {
++            xa = __half22float2(*reinterpret_cast<const half2*>(&xc.x));
++            xb = __half22float2(*reinterpret_cast<const half2*>(&xc.y));
++        }
++        xh0[it] = rot_step(xa, xb, s0c, lane, am0, amh0);
++        xh1[it] = rot_step(xa, xb, s1c, lane, am1, amh1);
++        xc = xn;
++        s0c = s0n;
++        s1c = s1n;
++    }
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    const float2 af0 = __half22float2(*reinterpret_cast<const half2*>(&amh0));
++    const float2 af1 = __half22float2(*reinterpret_cast<const half2*>(&amh1));
++    am0 = fmaxf(af0.x, af0.y);
++    am1 = fmaxf(af1.x, af1.y);
++#endif
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, off));
++        am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, off));
++    }
++    if (lane == 0) {
++        red[0][warp] = am0;
++        red[1][warp] = am1;
++    }
++    __syncthreads();
++    if (warp < 2) {
++        float mv = lane < NWR ? red[warp][lane] : 0.f;
++#pragma unroll
++        for (int off = NWR / 2; off > 0; off >>= 1) mv = fmaxf(mv, __shfl_xor_sync(0xffffffffu, mv, off));
++        if (lane == 0) {
++            const float sc = fmaxf(mv, 1e-12f) / 448.f;
++            red[warp][0] = 1.f / sc;
++            *(warp ? sc1_out : sc0_out) = sc;
++        }
++    }
++    __syncthreads();
++    const float inv0 = red[0][0], inv1 = red[1][0];
++#pragma unroll
++    for (int it = 0; it < MAX_IT; ++it) {
++        const int blk = warp + it * NWR;
++        if (blk >= KB) break;
++        const int col = blk * 128 + 4 * lane;
++        const float2 f00 = __half22float2(*reinterpret_cast<const half2*>(&xh0[it].x));
++        const float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&xh0[it].y));
++        store(reinterpret_cast<uint32_t*>(o0 + col), pack(f00.x, f00.y, f01.x, f01.y, inv0, lane));
++        const float2 f10 = __half22float2(*reinterpret_cast<const half2*>(&xh1[it].x));
++        const float2 f11 = __half22float2(*reinterpret_cast<const half2*>(&xh1[it].y));
++        store(reinterpret_cast<uint32_t*>(o1 + col), pack(f10.x, f10.y, f11.x, f11.y, inv1, lane));
++    }
++}
++
++}  // namespace dsv41_rot
+diff --git a/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh b/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
+index 5ae3709e8b..50458c21fb 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
++++ b/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
+@@ -2,6 +2,7 @@
+ #pragma once
+ 
+ #include <cuda_fp8.h>
++#include "rot_quant_fast.cuh"
+ 
+ namespace dsv41_x3gm {
+ namespace fp8 {
+@@ -277,13 +278,21 @@ __device__ __forceinline__ void rot_quant_body(const __nv_bfloat16* __restrict__
+     const int e = pick[p];
+     if (e < 0) return;
+     extern __shared__ __align__(16) unsigned char smem[];
+-    __shared__ float red[ROT_THREADS / 32];
+-    __nv_bfloat16* xs = reinterpret_cast<__nv_bfloat16*>(smem);
+-    half* xh = reinterpret_cast<half*>(xs + K);
++    __shared__ float red[2][ROT_THREADS / 32];
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, KB = K >> 7;
+     constexpr int NWR = ROT_THREADS / 32;
+     const __nv_bfloat16* xrow = x + (size_t)(p / slots) * (size_t)x_stride;
+     const bool aligned8 = ((reinterpret_cast<size_t>(x) & 7u) == 0u) && ((x_stride & 3) == 0);
++    if (aligned8 && K <= 5120) {
++        auto pack = [](float a, float b, float c, float d, float inv, int ln) { return pack_k16_e4m3(a, b, c, d, inv, ln); };
++        auto store = [](uint32_t* dst, uint32_t v) { st_cs_u32(dst, v); };
++        dsv41_rot::pair_fast<true, false>(reinterpret_cast<const uint16_t*>(xrow), suh0 + (size_t)e * K,
++                                          suh1 + (size_t)e * K, out0 + (size_t)p * K, out1 + (size_t)p * K, sc0 + p,
++                                          sc1 + p, red, K, warp, lane, pack, store);
++        return;
++    }
++    __nv_bfloat16* xs = reinterpret_cast<__nv_bfloat16*>(smem);
++    half* xh = reinterpret_cast<half*>(xs + K);
+ #pragma unroll
+     for (int m = 0; m < 2; ++m) {
+         if (m > 0) __syncthreads();
+@@ -317,8 +326,8 @@ __device__ __forceinline__ void rot_quant_body(const __nv_bfloat16* __restrict__
+             const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+             amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))));
+         }
+-        const float inv = block_amax_scale(amax, warp, lane, red);
+-        if (threadIdx.x == 0) (m ? sc1 : sc0)[p] = red[1];
++        const float inv = block_amax_scale(amax, warp, lane, red[0]);
++        if (threadIdx.x == 0) (m ? sc1 : sc0)[p] = red[0][1];
+         uint8_t* orow = (m ? out1 : out0) + (size_t)p * K;
+         for (int blk = warp; blk < KB; blk += NWR) {
+             const int col = blk * 128 + 4 * lane;

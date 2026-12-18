@@ -1,0 +1,736 @@
+From a54dace3f4716f9f93f7e8cf334daa8e5a925bbf Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 13:40:31 +0700
+Subject: [PATCH 111/119] perf(cuda): cut K-loop overhead and interleave unpack
+ in pfdense_fp8
+
+Extract E4M3 packing and 32-bit EXL3 (mul1) unpack steppers into
+pfdense_fp8_dec.cuh (keeping pfdense_fp8.cuh at 541 lines and
+pfdense_fp8_dec.cuh at 262 lines, <= 600 cap, with MMA inline asm
+kept in pfdense_fp8.cuh for cuda_common_check parity):
+- Fix #20012-D warning on FastLanes default constructor.
+- Pack e4m3x4 and e4m3x4_f32 via inline mov.b32 {lo, hi}.
+- Flatten FastLanes<10,12> with uint32_t fields, load_lanes_words
+  (if off < 2u), and branchless prmt selector sl = bo16 ? 0x4321 : 0x6543.
+- Add FastStrip<10,12> (precomputed w0/w1/w2/off, 3 funnel shifts/tile
+  instead of 5) and DecStep<K2, LANES> interleaving unconditional
+  next-stage tile-pair decode across BM=256's 8 MMA nt groups (6 active
+  slots for lanes, 8 for strips), clamping Wn to fill_off when
+  s + 1 == S so final-step shared reads remain initialized for S < NST.
+- Double-buffer b0/b1 across nt, issue ldmatrix4 + first b0/b1 before
+  cp.async, and advance running a_ptr/w_ptr and stage/bbuf byte offsets
+  in the K-loop (eliminating mul.lo.s64/mul.wide/mad.lo per stage).
+- Stream-store outputs >= 128 MiB via st.global.cs (hoisted outside mt).
+
+With nvcc 13.0.88 on sm_121a and sm_120a (and clang++ 23.1.3 + ptxas
+13.0.88): 0 errors, 0 warnings, 14/14 FP8 kernels at 0/0/0 B spills
+(nvcc: 256_k10 126->122r, 256_k12 126->122r, 256_lanes_k10 124->126r,
+256_lanes_k12 126->122r). K-loop non-MMA PTX ops drop 221->199 (bra
+17->6) on 256_lanes_k10, 209->186 (bra 15->6) on 256_lanes_k12, and
+200->182 (shf 10->6, bra 5->3) on 256_k10 and 256_k12; clang++ brx.idx
+drops 6->0 on 256_lanes_k{10,12}. Strictly bit-exact; live GPU speedup
+unverified.
+---
+ zig/kernels/cuda/exl3_block/pfdense_fp8.cuh   | 285 ++++++++----------
+ .../cuda/exl3_block/pfdense_fp8_dec.cuh       | 262 ++++++++++++++++
+ 2 files changed, 381 insertions(+), 166 deletions(-)
+ create mode 100644 zig/kernels/cuda/exl3_block/pfdense_fp8_dec.cuh
+
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh b/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
+index 2232d08683..4800ffc955 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
+@@ -4,6 +4,7 @@
+ #pragma once
+ #include <cuda_fp8.h>
+ #include "pfdense.cuh"
++#include "pfdense_fp8_dec.cuh"
+ 
+ namespace dsv41_pfd {
+ 
+@@ -37,48 +38,7 @@ struct Lay {
+ };
+ }  // namespace fp8
+ 
+-// two half2 of codebook values (low half first) as 4 e4m3 bytes, lowest byte first
+-__device__ __forceinline__ uint32_t e4m3x4(uint32_t h01, uint32_t h23) {
+-#if __CUDA_ARCH__ >= 890
+-    uint16_t lo, hi;
+-    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(lo) : "r"(h01));
+-    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(hi) : "r"(h23));
+-    return (uint32_t)lo | ((uint32_t)hi << 16);
+-#else
+-    (void)h01; (void)h23; __trap(); return 0u;
+-#endif
+-}
+-
+-__device__ __forceinline__ uint32_t e4m3x4_f32(float v0, float v1, float v2, float v3) {
+-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+-    uint16_t lo, hi;
+-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(lo) : "f"(v0), "f"(v1));
+-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(hi) : "f"(v2), "f"(v3));
+-    return (uint32_t)lo | ((uint32_t)hi << 16);
+-#else
+-    return (uint32_t)__nv_cvt_float_to_fp8(v0, __NV_SATFINITE, __NV_E4M3) |
+-           ((uint32_t)__nv_cvt_float_to_fp8(v1, __NV_SATFINITE, __NV_E4M3) << 8) |
+-           ((uint32_t)__nv_cvt_float_to_fp8(v2, __NV_SATFINITE, __NV_E4M3) << 16) |
+-           ((uint32_t)__nv_cvt_float_to_fp8(v3, __NV_SATFINITE, __NV_E4M3) << 24);
+-#endif
+-}
+-
+-__device__ __forceinline__ uint32_t decode2_mul1(uint32_t s0, uint32_t s1) {
+-    const uint32_t h0 = __dp4a(s0 * 0x83DCD12Du, 0x01010101u, 0x6400u);
+-    const uint32_t h1 = __dp4a(s1 * 0x83DCD12Du, 0x01010101u, 0x6400u);
+-    const uint32_t hh = __byte_perm(h0, h1, 0x5410);
+-    const half2 r = __hfma2(*reinterpret_cast<const half2*>(&hh), __half2half2(__ushort_as_half(0x1eee)),
+-                            __half2half2(__ushort_as_half(0xc931)));
+-    return *reinterpret_cast<const uint32_t*>(&r);
+-}
+-
+-// a lane's 8 states as its e4m3 B fragments: .x the n8 half 0 (k 2t, 2t+1, 2t+8, 2t+9 at column g), .y half 1
+-__device__ __forceinline__ uint2 e4m3_frag(const uint32_t (&s)[8]) {
+-    return make_uint2(e4m3x4(decode2_mul1(s[0], s[1]), decode2_mul1(s[2], s[3])),
+-                      e4m3x4(decode2_mul1(s[4], s[5]), decode2_mul1(s[6], s[7])));
+-}
+-
+-// d += a @ b over k32: a [16 x 32] e4m3 row-major, b [32 x 8] e4m3 col-major
++// d += a @ b over k32: a [16 x 32] e4m3 row-major, b [32 x 8] e4m3 col-major.
+ __device__ __forceinline__ void mma16832_e4m3(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+     asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+@@ -116,84 +76,22 @@ __device__ __forceinline__ void flush_f16x2(float (&acc)[4], const uint32_t (&t)
+     acc[0] += p0.x; acc[1] += p0.y; acc[2] += p1.x; acc[3] += p1.y;
+ }
+ 
+-template <int K2>
+-struct FastLanes {
+-    uint32_t u_off;
+-    uint8_t off;
+-    uint8_t bo16;
+-    __device__ __forceinline__ FastLanes() = default;
+-    __device__ __forceinline__ FastLanes(int ti0, int lane) {
+-        const int kk = ti0 >> 3, j = ti0 & 7;
+-        const int p = ((kk & 1) * 8 + j) * (4 * K2), wi = p >> 5, c0 = wi >> 2;
+-        u_off = (uint32_t)((kk >> 1) * (64 * K2) + (c0 * 32 + lane) * 4) * 4u;
+-        off = (uint8_t)(wi & 3);
+-        bo16 = (uint8_t)((p & 31) != 0);
+-    }
+-};
+-
+-template <int K2>
+-__device__ __forceinline__ uint2 e4m3_lanes_tile(uint32_t hi, uint32_t lo, uint32_t p0) {
+-    if constexpr (K2 == 10) {
+-        return make_uint2(
+-            e4m3x4(decode2_mul1((p0 >> 11) & 0xffffu, (p0 >> 6) & 0xffffu),
+-                   decode2_mul1((p0 >> 1) & 0xffffu, (hi >> 12) & 0xffffu)),
+-            e4m3x4(decode2_mul1((lo >> 15) & 0xffffu, (lo >> 10) & 0xffffu),
+-                   decode2_mul1((lo >> 5) & 0xffffu, lo & 0xffffu)));
+-    } else {
+-        return make_uint2(
+-            e4m3x4(decode2_mul1((p0 >> 10) & 0xffffu, (p0 >> 4) & 0xffffu),
+-                   decode2_mul1((hi >> 14) & 0xffffu, __byte_perm(hi, 0u, 0x4421))),
+-            e4m3x4(decode2_mul1((hi >> 2) & 0xffffu, (lo >> 12) & 0xffffu),
+-                   decode2_mul1((lo >> 6) & 0xffffu, lo & 0xffffu)));
+-    }
++__device__ __forceinline__ void st_cs_u2(uint2* p, uint2 v) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};\n" ::"l"(p), "r"(v.x), "r"(v.y) : "memory");
++#else
++    *p = v;
++#endif
+ }
+ 
+-// warp `warp`'s tile pair ti0, ti0 + 1 of the raw stage W as e4m3 B fragments
+-template <int K2, bool LANES>
+-__device__ __forceinline__ void e4m3_pair(const unsigned char* Wb, int ti0, const FastLanes<K2>& fl, int lane,
+-                                          uint2& f0, uint2& f1) {
+-    using L = fp8::Lay<K2>;
+-    if constexpr (!LANES) {
+-        (void)fl;
+-        const uint32_t* W = reinterpret_cast<const uint32_t*>(Wb);
+-        uint32_t w[lane_words<K2>()], s[8];
+-        load_lane_words<K2>(W + ti0 * L::TW, lane, w);
+-        lane_states<K2>(w, lane, s);
+-        f0 = e4m3_frag(s);
+-        load_lane_words<K2>(W + (ti0 + 1) * L::TW, lane, w);
+-        lane_states<K2>(w, lane, s);
+-        f1 = e4m3_frag(s);
+-    } else if constexpr (K2 == 10 || K2 == 12) {
+-        (void)ti0;
+-        const uint4 u = *reinterpret_cast<const uint4*>(Wb + fl.u_off);
+-        const uint4 v = fl.off >= 2 ? *reinterpret_cast<const uint4*>(Wb + fl.u_off + 512u) : make_uint4(0u, 0u, 0u, 0u);
+-        const uint32_t x0 = fl.off == 0 ? u.x : fl.off == 1 ? u.y : fl.off == 2 ? u.z : u.w;
+-        const uint32_t x1 = fl.off == 0 ? u.y : fl.off == 1 ? u.z : fl.off == 2 ? u.w : v.x;
+-        const uint32_t x2 = fl.off == 0 ? u.z : fl.off == 1 ? u.w : fl.off == 2 ? v.x : v.y;
+-        uint32_t hi0, lo0, hi1, lo1;
+-        if constexpr (K2 == 10) {
+-            if (fl.bo16) {
+-                hi0 = __byte_perm(x1, x0, 0x5432); lo0 = __byte_perm(x1, x0, 0x4321);
+-                hi1 = __byte_perm(x2, x1, 0x4321); lo1 = x2;
+-            } else {
+-                hi0 = x0; lo0 = __byte_perm(x1, x0, 0x6543);
+-                hi1 = __byte_perm(x2, x1, 0x6543); lo1 = __byte_perm(x2, x1, 0x5432);
+-            }
+-        } else {
+-            hi0 = x0; lo0 = __byte_perm(x1, x0, 0x5432);
+-            hi1 = __byte_perm(x2, x1, 0x5432); lo1 = x2;
+-        }
+-        const uint32_t pre = __shfl_sync(0xffffffffu, __byte_perm(lo0, lo1, 0x5410), (lane + 31) & 31);
+-        f0 = e4m3_lanes_tile<K2>(hi0, lo0, __byte_perm(hi0, pre, 0x5432));
+-        f1 = e4m3_lanes_tile<K2>(hi1, lo1, __byte_perm(hi1, pre, 0x7632));
+-    } else {
+-        (void)fl;
+-        const int kk = ti0 >> 3, j = ti0 & 7;
+-        uint32_t s[2][8];
+-        lanes_pair_states<K2>(reinterpret_cast<const uint32_t*>(Wb) + (kk >> 1) * (64 * K2), kk & 1, j, lane, s);
+-        f0 = e4m3_frag(s[0]);
+-        f1 = e4m3_frag(s[1]);
+-    }
++__device__ __forceinline__ void st_cs_f4(float4* p, float4 v) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};\n"
++                 ::"l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
++                 : "memory");
++#else
++    *p = v;
++#endif
+ }
+ 
+ __device__ __forceinline__ void rot_quant_unpack16(uint2 u, int x_dtype, float (&v)[4]) {
+@@ -345,16 +243,24 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+     constexpr int NW_T = (L::W_CHUNKS + THREADS - 1) / THREADS;
+     const uint8_t* a_ptr[NA];
+     const uint32_t* w_ptr[NW_T];
++    uint32_t a_dst[NA];
++    uint32_t w_dst[NW_T];
++    bool a_ok[NA];
++    bool w_en[NW_T];
+ #pragma unroll
+     for (int u = 0; u < NA; ++u) {
+         const int i = (int)threadIdx.x + u * THREADS, r = i / CPR, c = i % CPR;
+-        a_ptr[u] = x8 + (size_t)(m0 + r < M ? m0 + r : 0) * (size_t)K + c * 16;
++        a_ok[u] = m0 + r < M;
++        a_ptr[u] = x8 + (size_t)(a_ok[u] ? m0 + r : 0) * (size_t)K + c * 16;
++        a_dst[u] = (uint32_t)(r * K_STEP + swz<CPR>(r, c) * 16);
+     }
+ #pragma unroll
+     for (int u = 0; u < NW_T; ++u) {
+         const int i = (int)threadIdx.x + u * THREADS;
+         const int kk = i / (8 * K2), q = i % (8 * K2);
+-        w_ptr[u] = i < L::W_CHUNKS ? Tb + (size_t)kk * (size_t)a.stride_k + q * 4 : Tb;
++        w_en[u] = (L::W_CHUNKS >= (u + 1) * THREADS) || (i < L::W_CHUNKS);
++        w_ptr[u] = w_en[u] ? Tb + (size_t)kk * (size_t)a.stride_k + q * 4 : Tb;
++        w_dst[u] = (uint32_t)L::A_BYTES + (uint32_t)(kk * 8 * TW + q * 4) * 4u;
+     }
+     const size_t w_stride = (size_t)fp8::KT16 * (size_t)a.stride_k;
+     const int ti_base = warp * L::TPW;
+@@ -363,24 +269,29 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+ #pragma unroll
+         for (int p = 0; p < L::TPW / 2; ++p) fl[p] = FastLanes<K2>(ti_base + 2 * p, lane);
+     }
+-    auto issue_a = [&](int s, int slot) {
+-        const uint32_t st = smem_u32 + (uint32_t)(slot * L::STAGE);
+-        const size_t ko = (size_t)(uint32_t)s * K_STEP;
++    const FastStrip<K2> fs(lane);
++    const uint32_t ldm_r0 = (uint32_t)((wm * MT) * 16 + (lane & 15));
++    uint32_t ldm_ao[MT];
++#pragma unroll
++    for (int mt = 0; mt < MT; ++mt) {
++        const int r = (int)ldm_r0 + mt * 16;
++        ldm_ao[mt] = (uint32_t)(r * K_STEP + swz<CPR>(r, lane >> 4) * 16);
++    }
++    auto issue_a = [&](uint32_t st_off) {
++        const uint32_t st = smem_u32 + st_off;
+ #pragma unroll
+         for (int u = 0; u < NA; ++u) {
+-            const int i = (int)threadIdx.x + u * THREADS, r = i / CPR, c = i % CPR;
+-            tf_common::cp16z(st + (uint32_t)(r * K_STEP + swz<CPR>(r, c) * 16), a_ptr[u] + ko, m0 + r < M);
++            tf_common::cp16z(st + a_dst[u], a_ptr[u], a_ok[u]);
++            a_ptr[u] += K_STEP;
+         }
+     };
+-    auto issue_w = [&](int s, int slot) {
+-        const uint32_t st = smem_u32 + (uint32_t)(slot * L::STAGE + L::A_BYTES);
+-        const size_t wo = (size_t)(uint32_t)s * w_stride;
++    auto issue_w = [&](uint32_t st_off) {
++        const uint32_t st = smem_u32 + st_off;
+ #pragma unroll
+         for (int u = 0; u < NW_T; ++u) {
+-            const int i = (int)threadIdx.x + u * THREADS;
+-            if (L::W_CHUNKS >= (u + 1) * THREADS || i < L::W_CHUNKS) {
+-                const int kk = i / (8 * K2), q = i % (8 * K2);
+-                tf_common::cp16z(st + (uint32_t)(kk * 8 * TW + q * 4) * 4u, w_ptr[u] + wo, true);
++            if (w_en[u]) {
++                tf_common::cp16z(st + w_dst[u], w_ptr[u], true);
++                w_ptr[u] += w_stride;
+             }
+         }
+     };
+@@ -394,49 +305,50 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+             for (int c = 0; c < 4; ++c) acc[i][j][c] = 0.f;
+ 
+     // prologue (pfd_kernel's): W(0) in slot NST - 1, then G_s = {A(s), W(s + 1)}; B(0) decoded into buffer 0
+-    issue_w(0, NST - 1);
++    if (S > 0) issue_w((uint32_t)(NST - 1) * (uint32_t)L::STAGE);
+     cp_commit();
+ #pragma unroll
+     for (int p = 0; p < NST - 1; ++p) {
+-        if (p < S) issue_a(p, p);
+-        if (p + 1 < S) issue_w(p + 1, p);
++        if (p < S) issue_a((uint32_t)p * (uint32_t)L::STAGE);
++        if (p + 1 < S) issue_w((uint32_t)p * (uint32_t)L::STAGE);
+         cp_commit();
+     }
+     cp_wait<NST - 1>();
+     bar_sync();
+-    {
++    if (S > 0) {
+         uint2* D0 = reinterpret_cast<uint2*>(bdec) + ti_base * 32 + lane;
+         const unsigned char* W0 = smem + (NST - 1) * L::STAGE + L::A_BYTES;
+ #pragma unroll
+         for (int p = 0; p < L::TPW / 2; ++p) {
+             uint2 f0, f1;
+-            e4m3_pair<K2, LANES>(W0, ti_base + 2 * p, fl[p], lane, f0, f1);
++            e4m3_pair<K2, LANES>(W0, ti_base + 2 * p, fl[p], fs, lane, f0, f1);
+             D0[2 * p * 32] = f0;
+             D0[(2 * p + 1) * 32] = f1;
+         }
+     }
+ 
+-    int cur = 0, fill = NST - 1;
++    uint32_t cur_off = 0u, fill_off = (uint32_t)(NST - 1) * (uint32_t)L::STAGE, b_off = 0u;
++    constexpr uint32_t RING_END = (uint32_t)L::RING;
+ #pragma unroll 1
+     for (int s = 0; s < S; ++s) {
+         cp_wait<NST - 2>();  // G_s landed: A(s), W(s + 1)
+         bar_sync();          // ... for every thread; B(s) decoded; iteration s - 1 done with slot `fill`
++        const uint32_t st_u32 = smem_u32 + cur_off;
++        const uint2* D = reinterpret_cast<const uint2*>(bdec + b_off) + wn * NT * 32 + lane;
++        const unsigned char* Wn = smem + (s + 1 < S ? cur_off : fill_off) + L::A_BYTES;
++        uint2* Dn = reinterpret_cast<uint2*>(bdec + (b_off ^ (uint32_t)L::BBUF)) + ti_base * 32 + lane;
+         const int f = s + NST - 1;
+-        if (f < S) issue_a(f, fill);
+-        if (f + 1 < S) issue_w(f + 1, fill);
+-        cp_commit();
+-        const uint32_t st_u32 = smem_u32 + (uint32_t)(cur * L::STAGE);
+-        const uint2* D = reinterpret_cast<const uint2*>(bdec + (s & 1) * L::BBUF) + wn * NT * 32 + lane;
+-        const unsigned char* Wn = smem + cur * L::STAGE + L::A_BYTES;
+-        uint2* Dn = reinterpret_cast<uint2*>(bdec + ((s + 1) & 1) * L::BBUF) + ti_base * 32 + lane;
+         if constexpr (ACC16) {
++            if (f < S) issue_a(fill_off);
++            if (f + 1 < S) issue_w(fill_off);
++            cp_commit();
+ #pragma unroll
+             for (int nt = 0; nt < NT; ++nt) {
+                 if (nt == 0 && s + 1 < S) {
+ #pragma unroll
+                     for (int p = 0; p < L::TPW / 2; ++p) {
+                         uint2 n0, n1;
+-                        e4m3_pair<K2, LANES>(Wn, ti_base + 2 * p, fl[p], lane, n0, n1);
++                        e4m3_pair<K2, LANES>(Wn, ti_base + 2 * p, fl[p], fs, lane, n0, n1);
+                         Dn[2 * p * 32] = n0;
+                         Dn[(2 * p + 1) * 32] = n1;
+                     }
+@@ -445,8 +357,7 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+                 const uint2 b10 = D[(16 + nt) * 32], b11 = D[(24 + nt) * 32];
+ #pragma unroll
+                 for (int mt = 0; mt < MT; ++mt) {
+-                    const int r = (wm * MT + mt) * 16 + (lane & 15);
+-                    const uint32_t ao = (uint32_t)(r * K_STEP + swz<CPR>(r, lane >> 4) * 16);
++                    const uint32_t ao = ldm_ao[mt];
+                     uint32_t af[4], t0[2], t1[2];
+                     qmm_frag::ldmatrix4(af, st_u32 + ao);
+                     mma16832_e4m3_f16<true>(t0, af, b00.x, b01.x);
+@@ -458,26 +369,64 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+                     flush_f16x2(acc[mt][2 * nt + 1], t1);
+                 }
+             }
++        } else if constexpr (L::TPW == 2 && NT >= 4 && (K2 == 10 || K2 == 12)) {
++            DecStep<K2, LANES> ds;
++#pragma unroll
++            for (int kq = 0; kq < fp8::KQ; ++kq) {
++                uint32_t af[MT][4];
++                const uint32_t k_xor = (uint32_t)kq * 32u;
++#pragma unroll
++                for (int mt = 0; mt < MT; ++mt) qmm_frag::ldmatrix4(af[mt], st_u32 + (ldm_ao[mt] ^ k_xor));
++                uint2 b0 = D[((2 * kq) * 8) * 32], b1 = D[((2 * kq + 1) * 8) * 32];
++                if (kq == 0) {
++                    if (f < S) issue_a(fill_off);
++                    if (f + 1 < S) issue_w(fill_off);
++                    cp_commit();
++                }
++#pragma unroll
++                for (int nt = 0; nt < NT; ++nt) {
++                    uint2 n0, n1;
++                    if (nt + 1 < NT) {
++                        n0 = D[((2 * kq) * 8 + nt + 1) * 32];
++                        n1 = D[((2 * kq + 1) * 8 + nt + 1) * 32];
++                    }
++#pragma unroll
++                    for (int mt = 0; mt < MT; ++mt) {
++                        mma16832_e4m3(acc[mt][2 * nt], af[mt], b0.x, b1.x);
++                        mma16832_e4m3(acc[mt][2 * nt + 1], af[mt], b0.y, b1.y);
++                    }
++                    if (kq == 0 && nt == 0) ds.load(Wn, ti_base, fl[0], fs);
++                    else if (kq == 0 && nt == 1) ds.prep(fl[0], fs, lane);
++                    else if (kq == 0 && nt == 2) ds.t0_lo();
++                    else if (kq == 0 && nt == 3) ds.t0_hi(Dn);
++                    else if (kq == 1 && nt == 0) ds.t1_a(Wn, ti_base, fs);
++                    else if (kq == 1 && nt == 1) ds.t1_b(fs, Dn);
++                    else if (kq == 1 && nt == 2) ds.t1_c();
++                    else if (kq == 1 && nt == 3) ds.t1_d(Dn);
++                    if (nt + 1 < NT) { b0 = n0; b1 = n1; }
++                }
++            }
+         } else {
++            if (f < S) issue_a(fill_off);
++            if (f + 1 < S) issue_w(fill_off);
++            cp_commit();
+ #pragma unroll
+             for (int kq = 0; kq < fp8::KQ; ++kq) {
+                 if (L::TPW == 2 && kq == 1 && s + 1 < S) {
+                     uint2 n0, n1;
+-                    e4m3_pair<K2, LANES>(Wn, ti_base, fl[0], lane, n0, n1);
++                    e4m3_pair<K2, LANES>(Wn, ti_base, fl[0], fs, lane, n0, n1);
+                     Dn[0] = n0;
+                     Dn[32] = n1;
+                 }
+                 uint32_t af[MT][4];
++                const uint32_t k_xor = (uint32_t)kq * 32u;
+ #pragma unroll
+-                for (int mt = 0; mt < MT; ++mt) {
+-                    const int r = (wm * MT + mt) * 16 + (lane & 15);
+-                    qmm_frag::ldmatrix4(af[mt], st_u32 + (uint32_t)(r * K_STEP + swz<CPR>(r, 2 * kq + (lane >> 4)) * 16));
+-                }
++                for (int mt = 0; mt < MT; ++mt) qmm_frag::ldmatrix4(af[mt], st_u32 + (ldm_ao[mt] ^ k_xor));
+ #pragma unroll
+                 for (int nt = 0; nt < NT; ++nt) {
+-                    if (L::TPW > 2 && 2 * kq < L::TPW && nt == 1 && s + 1 < S) {
++                    if (L::TPW > 2 && 2 * kq < L::TPW && nt == 1) {
+                         uint2 n0, n1;
+-                        e4m3_pair<K2, LANES>(Wn, ti_base + 2 * kq, fl[L::TPW >= 4 ? kq : 0], lane, n0, n1);
++                        e4m3_pair<K2, LANES>(Wn, ti_base + 2 * kq, fl[L::TPW >= 4 ? kq : 0], fs, lane, n0, n1);
+                         Dn[2 * kq * 32] = n0;
+                         Dn[(2 * kq + 1) * 32] = n1;
+                     }
+@@ -491,13 +440,10 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+                 }
+             }
+         }
+-        if constexpr (NST == 2) {
+-            cur ^= 1;
+-            fill ^= 1;
+-        } else {
+-            fill = cur;
+-            cur = cur == 2 ? 0 : cur + 1;
+-        }
++        b_off ^= (uint32_t)L::BBUF;
++        fill_off = cur_off;
++        cur_off += (uint32_t)L::STAGE;
++        if (cur_off == RING_END) cur_off = 0u;
+     }
+     cp_wait<0>();
+     bar_sync();   // the ring becomes the epilogue's fp32 plane
+@@ -518,6 +464,8 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+             bb[2 * h + 1] = b2.y;
+         }
+     }
++    const bool vec4 = (a.o_stride & 3) == 0;
++    const bool cs_out = (size_t)M * (size_t)a.N * (a.out_type == OUT_F32 ? 4u : 2u) >= (128u << 20);
+ #pragma unroll
+     for (int mt = 0; mt < MT; ++mt) {
+         if (mt > 0) bar_sync();   // the previous round's readers are done with the plane
+@@ -542,16 +490,21 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+                 v[j] = has_bias ? __fmaf_rn(v[j], s, bb[j]) : __fmul_rn(v[j], s);
+             }
+             const long long at0 = row * a.o_stride + col_n;
+-            const bool vec4 = (a.o_stride & 3) == 0;
+             if (a.out_type == OUT_BF16 && vec4 && (reinterpret_cast<size_t>(a.out) & 7u) == 0u) {
+                 const __nv_bfloat162 p[2] = {__floats2bfloat162_rn(v[0], v[1]), __floats2bfloat162_rn(v[2], v[3])};
+-                *reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(a.out) + at0) = *reinterpret_cast<const uint2*>(p);
++                uint2* dst = reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(a.out) + at0);
++                if (cs_out) st_cs_u2(dst, *reinterpret_cast<const uint2*>(p));
++                else *dst = *reinterpret_cast<const uint2*>(p);
+             } else if (a.out_type != OUT_F32 && a.out_type != OUT_BF16 && vec4 &&
+                        (reinterpret_cast<size_t>(a.out) & 7u) == 0u) {
+                 const half2 p[2] = {__floats2half2_rn(v[0], v[1]), __floats2half2_rn(v[2], v[3])};
+-                *reinterpret_cast<uint2*>(static_cast<half*>(a.out) + at0) = *reinterpret_cast<const uint2*>(p);
++                uint2* dst = reinterpret_cast<uint2*>(static_cast<half*>(a.out) + at0);
++                if (cs_out) st_cs_u2(dst, *reinterpret_cast<const uint2*>(p));
++                else *dst = *reinterpret_cast<const uint2*>(p);
+             } else if (a.out_type == OUT_F32 && vec4 && (reinterpret_cast<size_t>(a.out) & 15u) == 0u) {
+-                *reinterpret_cast<float4*>(static_cast<float*>(a.out) + at0) = make_float4(v[0], v[1], v[2], v[3]);
++                float4* dst = reinterpret_cast<float4*>(static_cast<float*>(a.out) + at0);
++                if (cs_out) st_cs_f4(dst, make_float4(v[0], v[1], v[2], v[3]));
++                else *dst = make_float4(v[0], v[1], v[2], v[3]);
+             } else {
+ #pragma unroll
+                 for (int h = 0; h < 2; ++h) {
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_fp8_dec.cuh b/zig/kernels/cuda/exl3_block/pfdense_fp8_dec.cuh
+new file mode 100644
+index 0000000000..891ed017f2
+--- /dev/null
++++ b/zig/kernels/cuda/exl3_block/pfdense_fp8_dec.cuh
+@@ -0,0 +1,262 @@
++// Helpers for pfdense_fp8: E4M3 packing and interleaved 32-bit EXL3 (mul1) unpack steppers.
++#pragma once
++
++namespace dsv41_pfd {
++
++// Two half2 of codebook values (low half first) as 4 e4m3 bytes, lowest byte first.
++__device__ __forceinline__ uint32_t e4m3x4(uint32_t h01, uint32_t h23) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++    uint32_t out;
++    asm("{\n\t.reg .b16 lo, hi;\n\t"
++        "cvt.rn.satfinite.e4m3x2.f16x2 lo, %1;\n\t"
++        "cvt.rn.satfinite.e4m3x2.f16x2 hi, %2;\n\t"
++        "mov.b32 %0, {lo, hi};\n\t}\n"
++        : "=r"(out)
++        : "r"(h01), "r"(h23));
++    return out;
++#else
++    (void)h01; (void)h23; __trap(); return 0u;
++#endif
++}
++
++__device__ __forceinline__ uint32_t e4m3x4_f32(float v0, float v1, float v2, float v3) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++    uint32_t out;
++    asm("{\n\t.reg .b16 lo, hi;\n\t"
++        "cvt.rn.satfinite.e4m3x2.f32 lo, %2, %1;\n\t"
++        "cvt.rn.satfinite.e4m3x2.f32 hi, %4, %3;\n\t"
++        "mov.b32 %0, {lo, hi};\n\t}\n"
++        : "=r"(out)
++        : "f"(v0), "f"(v1), "f"(v2), "f"(v3));
++    return out;
++#else
++    return (uint32_t)__nv_cvt_float_to_fp8(v0, __NV_SATFINITE, __NV_E4M3) |
++           ((uint32_t)__nv_cvt_float_to_fp8(v1, __NV_SATFINITE, __NV_E4M3) << 8) |
++           ((uint32_t)__nv_cvt_float_to_fp8(v2, __NV_SATFINITE, __NV_E4M3) << 16) |
++           ((uint32_t)__nv_cvt_float_to_fp8(v3, __NV_SATFINITE, __NV_E4M3) << 24);
++#endif
++}
++
++__device__ __forceinline__ uint32_t decode2_mul1(uint32_t s0, uint32_t s1) {
++    const uint32_t h0 = __dp4a(s0 * 0x83DCD12Du, 0x01010101u, 0x6400u);
++    const uint32_t h1 = __dp4a(s1 * 0x83DCD12Du, 0x01010101u, 0x6400u);
++    const uint32_t hh = __byte_perm(h0, h1, 0x5410);
++    const half2 r = __hfma2(*reinterpret_cast<const half2*>(&hh), __half2half2(__ushort_as_half(0x1eee)),
++                            __half2half2(__ushort_as_half(0xc931)));
++    return *reinterpret_cast<const uint32_t*>(&r);
++}
++
++__device__ __forceinline__ uint2 e4m3_frag(const uint32_t (&s)[8]) {
++    return make_uint2(e4m3x4(decode2_mul1(s[0], s[1]), decode2_mul1(s[2], s[3])),
++                      e4m3x4(decode2_mul1(s[4], s[5]), decode2_mul1(s[6], s[7])));
++}
++
++template <int K2>
++struct FastLanes {
++    uint32_t u_off;
++    uint32_t off;
++    uint32_t bo16;
++    __device__ __forceinline__ FastLanes() : u_off(0u), off(0u), bo16(0u) {}
++    __device__ __forceinline__ FastLanes(int ti0, int lane) {
++        const int kk = ti0 >> 3, j = ti0 & 7;
++        const int p = ((kk & 1) * 8 + j) * (4 * K2), wi = p >> 5, c0 = wi >> 2;
++        u_off = (uint32_t)((kk >> 1) * (64 * K2) + (c0 * 32 + lane) * 4) * 4u;
++        off = (uint32_t)(wi & 3);
++        bo16 = (uint32_t)((p & 31) != 0);
++    }
++};
++
++template <int K2>
++struct FastStrip {
++    static constexpr int TW = 4 * K2;
++    uint32_t w0, w1, w2, off;
++    __device__ __forceinline__ FastStrip() : w0(0u), w1(0u), w2(0u), off(0u) {}
++    __device__ __forceinline__ explicit FastStrip(int lane) {
++        const int first = 4 * lane * K2 + K2 / 2 - 16 + 128 * K2;
++        const int b = (first >> 5) % TW;
++        w0 = (uint32_t)b;
++        w1 = (uint32_t)(b + 1 >= TW ? b + 1 - TW : b + 1);
++        w2 = (uint32_t)(b + 2 >= TW ? b + 2 - TW : b + 2);
++        off = (uint32_t)(first & 31);
++    }
++};
++
++template <int K2>
++__device__ __forceinline__ void load_lanes_words(const unsigned char* Wb, const FastLanes<K2>& fl, uint32_t& x0,
++                                                 uint32_t& x1, uint32_t& x2) {
++    const uint4 u = *reinterpret_cast<const uint4*>(Wb + fl.u_off);
++    if (fl.off < 2u) {
++        if (fl.off == 0u) { x0 = u.x; x1 = u.y; x2 = u.z; }
++        else { x0 = u.y; x1 = u.z; x2 = u.w; }
++    } else {
++        const uint2 v = *reinterpret_cast<const uint2*>(Wb + fl.u_off + 512u);
++        if (fl.off == 2u) { x0 = u.z; x1 = u.w; x2 = v.x; }
++        else { x0 = u.w; x1 = v.x; x2 = v.y; }
++    }
++}
++
++template <int K2>
++__device__ __forceinline__ uint32_t lanes_lo(uint32_t hi, uint32_t p0) {
++    if constexpr (K2 == 10) {
++        return e4m3x4(decode2_mul1((p0 >> 11) & 0xffffu, (p0 >> 6) & 0xffffu),
++                      decode2_mul1((p0 >> 1) & 0xffffu, (hi >> 12) & 0xffffu));
++    } else {
++        return e4m3x4(decode2_mul1((p0 >> 10) & 0xffffu, (p0 >> 4) & 0xffffu),
++                      decode2_mul1((hi >> 14) & 0xffffu, __byte_perm(hi, 0u, 0x4421)));
++    }
++}
++
++template <int K2>
++__device__ __forceinline__ uint32_t lanes_hi(uint32_t hi, uint32_t lo) {
++    if constexpr (K2 == 10) {
++        (void)hi;
++        return e4m3x4(decode2_mul1((lo >> 15) & 0xffffu, (lo >> 10) & 0xffffu),
++                      decode2_mul1((lo >> 5) & 0xffffu, lo & 0xffffu));
++    } else {
++        return e4m3x4(decode2_mul1((hi >> 2) & 0xffffu, (lo >> 12) & 0xffffu),
++                      decode2_mul1((lo >> 6) & 0xffffu, lo & 0xffffu));
++    }
++}
++
++template <int K2>
++__device__ __forceinline__ uint32_t strip_lo(uint32_t hi, uint32_t m2) {
++    if constexpr (K2 == 10) {
++        (void)m2;
++        return e4m3x4(decode2_mul1(hi >> 16, (hi >> 11) & 0xffffu),
++                      decode2_mul1((hi >> 6) & 0xffffu, (hi >> 1) & 0xffffu));
++    } else {
++        return e4m3x4(decode2_mul1(hi >> 16, (hi >> 10) & 0xffffu),
++                      decode2_mul1((hi >> 4) & 0xffffu, m2 >> 16));
++    }
++}
++
++template <int K2>
++__device__ __forceinline__ uint32_t strip_hi(uint32_t m2, uint32_t mid) {
++    if constexpr (K2 == 10) {
++        (void)mid;
++        return e4m3x4(decode2_mul1(m2 >> 16, (m2 >> 11) & 0xffffu),
++                      decode2_mul1((m2 >> 6) & 0xffffu, (m2 >> 1) & 0xffffu));
++    } else {
++        return e4m3x4(decode2_mul1((m2 >> 10) & 0xffffu, (m2 >> 4) & 0xffffu),
++                      decode2_mul1((mid >> 12) & 0xffffu, (mid >> 6) & 0xffffu));
++    }
++}
++
++// Warp's tile pair ti0, ti0 + 1 of raw stage W as e4m3 B fragments (used in prologue and BM=128/ACC16).
++template <int K2, bool LANES>
++__device__ __forceinline__ void e4m3_pair(const unsigned char* Wb, int ti0, const FastLanes<K2>& fl,
++                                          const FastStrip<K2>& fs, int lane, uint2& f0, uint2& f1) {
++    constexpr int TW = 4 * K2;
++    if constexpr (!LANES && (K2 == 10 || K2 == 12)) {
++        (void)fl; (void)lane;
++        const uint32_t* t0 = reinterpret_cast<const uint32_t*>(Wb) + ti0 * TW;
++        const uint32_t r0 = t0[fs.w0], r1 = t0[fs.w1], r2 = t0[fs.w2];
++        const uint32_t hi0 = __funnelshift_l(r1, r0, fs.off), mid0 = __funnelshift_l(r2, r1, fs.off);
++        const uint32_t m20 = __funnelshift_l(mid0, hi0, K2 == 10 ? 20 : 18);
++        f0 = make_uint2(strip_lo<K2>(hi0, m20), strip_hi<K2>(m20, mid0));
++        const uint32_t* t1 = t0 + TW;
++        const uint32_t q0 = t1[fs.w0], q1 = t1[fs.w1], q2 = t1[fs.w2];
++        const uint32_t hi1 = __funnelshift_l(q1, q0, fs.off), mid1 = __funnelshift_l(q2, q1, fs.off);
++        const uint32_t m21 = __funnelshift_l(mid1, hi1, K2 == 10 ? 20 : 18);
++        f1 = make_uint2(strip_lo<K2>(hi1, m21), strip_hi<K2>(m21, mid1));
++    } else if constexpr (!LANES) {
++        (void)fl; (void)fs;
++        const uint32_t* W = reinterpret_cast<const uint32_t*>(Wb);
++        uint32_t w[lane_words<K2>()], s[8];
++        load_lane_words<K2>(W + ti0 * TW, lane, w); lane_states<K2>(w, lane, s); f0 = e4m3_frag(s);
++        load_lane_words<K2>(W + (ti0 + 1) * TW, lane, w); lane_states<K2>(w, lane, s); f1 = e4m3_frag(s);
++    } else if constexpr (K2 == 10 || K2 == 12) {
++        (void)ti0; (void)fs;
++        uint32_t x0, x1, x2, hi0, lo0, hi1, lo1;
++        load_lanes_words<K2>(Wb, fl, x0, x1, x2);
++        if constexpr (K2 == 10) {
++            const uint32_t sl = fl.bo16 ? 0x4321u : 0x6543u;
++            hi0 = __byte_perm(x1, x0, sl + 0x1111u); lo0 = __byte_perm(x1, x0, sl);
++            hi1 = __byte_perm(x2, x1, sl); lo1 = __byte_perm(x2, x1, sl - 0x1111u);
++        } else {
++            hi0 = x0; lo0 = __byte_perm(x1, x0, 0x5432);
++            hi1 = __byte_perm(x2, x1, 0x5432); lo1 = x2;
++        }
++        const uint32_t pre = __shfl_sync(0xffffffffu, __byte_perm(lo0, lo1, 0x5410), (lane + 31) & 31);
++        f0 = make_uint2(lanes_lo<K2>(hi0, __byte_perm(hi0, pre, 0x5432)), lanes_hi<K2>(hi0, lo0));
++        f1 = make_uint2(lanes_lo<K2>(hi1, __byte_perm(hi1, pre, 0x7632)), lanes_hi<K2>(hi1, lo1));
++    } else {
++        (void)fl; (void)fs;
++        const int kk = ti0 >> 3, j = ti0 & 7;
++        uint32_t s[2][8];
++        lanes_pair_states<K2>(reinterpret_cast<const uint32_t*>(Wb) + (kk >> 1) * (64 * K2), kk & 1, j, lane, s);
++        f0 = e4m3_frag(s[0]); f1 = e4m3_frag(s[1]);
++    }
++}
++
++// Six-phase stepper interleaving one tile-pair decode across BM=256's eight MMA nt groups.
++template <int K2, bool LANES>
++struct DecStep {
++    uint32_t a, b, c, d, e, fx;
++    __device__ __forceinline__ void load(const unsigned char* Wb, int ti0, const FastLanes<K2>& fl,
++                                         const FastStrip<K2>& fs) {
++        if constexpr (LANES) {
++            (void)ti0; (void)fs;
++            load_lanes_words<K2>(Wb, fl, a, b, c);
++        } else {
++            (void)fl;
++            const uint32_t* t0 = reinterpret_cast<const uint32_t*>(Wb) + ti0 * (4 * K2);
++            a = t0[fs.w0]; b = t0[fs.w1]; c = t0[fs.w2];
++        }
++    }
++    __device__ __forceinline__ void prep(const FastLanes<K2>& fl, const FastStrip<K2>& fs, int lane) {
++        if constexpr (LANES) {
++            (void)fs;
++            uint32_t hi0, lo0, hi1, lo1;
++            if constexpr (K2 == 10) {
++                const uint32_t sl = fl.bo16 ? 0x4321u : 0x6543u;
++                hi0 = __byte_perm(b, a, sl + 0x1111u); lo0 = __byte_perm(b, a, sl);
++                hi1 = __byte_perm(c, b, sl); lo1 = __byte_perm(c, b, sl - 0x1111u);
++            } else {
++                (void)fl;
++                hi0 = a; lo0 = __byte_perm(b, a, 0x5432);
++                hi1 = __byte_perm(c, b, 0x5432); lo1 = c;
++            }
++            e = __shfl_sync(0xffffffffu, __byte_perm(lo0, lo1, 0x5410), (lane + 31) & 31);
++            a = hi0; b = lo0; c = hi1; d = lo1;
++        } else {
++            (void)fl; (void)lane;
++            const uint32_t hi = __funnelshift_l(b, a, fs.off), mid = __funnelshift_l(c, b, fs.off);
++            a = hi; b = __funnelshift_l(mid, hi, K2 == 10 ? 20 : 18); c = mid;
++        }
++    }
++    __device__ __forceinline__ void t0_lo() {
++        fx = LANES ? lanes_lo<K2>(a, __byte_perm(a, e, 0x5432)) : strip_lo<K2>(a, b);
++    }
++    __device__ __forceinline__ void t0_hi(uint2* Dn) {
++        Dn[0] = make_uint2(fx, LANES ? lanes_hi<K2>(a, b) : strip_hi<K2>(b, c));
++    }
++    __device__ __forceinline__ void t1_a(const unsigned char* Wb, int ti0, const FastStrip<K2>& fs) {
++        if constexpr (LANES) {
++            (void)Wb; (void)ti0; (void)fs;
++            fx = lanes_lo<K2>(c, __byte_perm(c, e, 0x7632));
++        } else {
++            const uint32_t* t1 = reinterpret_cast<const uint32_t*>(Wb) + (ti0 + 1) * (4 * K2);
++            a = t1[fs.w0]; b = t1[fs.w1]; c = t1[fs.w2];
++        }
++    }
++    __device__ __forceinline__ void t1_b(const FastStrip<K2>& fs, uint2* Dn) {
++        if constexpr (LANES) {
++            (void)fs;
++            Dn[32] = make_uint2(fx, lanes_hi<K2>(c, d));
++        } else {
++            (void)Dn;
++            const uint32_t hi = __funnelshift_l(b, a, fs.off), mid = __funnelshift_l(c, b, fs.off);
++            a = hi; b = __funnelshift_l(mid, hi, K2 == 10 ? 20 : 18); c = mid;
++        }
++    }
++    __device__ __forceinline__ void t1_c() {
++        if constexpr (!LANES) fx = strip_lo<K2>(a, b);
++    }
++    __device__ __forceinline__ void t1_d(uint2* Dn) {
++        if constexpr (!LANES) Dn[32] = make_uint2(fx, strip_hi<K2>(b, c));
++        else (void)Dn;
++    }
++};
++
++}  // namespace dsv41_pfd

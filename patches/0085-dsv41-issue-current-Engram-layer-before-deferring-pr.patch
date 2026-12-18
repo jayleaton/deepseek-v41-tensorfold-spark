@@ -1,0 +1,433 @@
+From 56d5549b0377021f7eb2e21a4202a277ea2dca10 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 02:58:05 +0700
+Subject: [PATCH 85/90] dsv41: issue current Engram layer before deferring
+ prefill read-ahead
+
+Under TF_DSV41_PREFETCH_AHEAD=1, prompt() previously issued read-ahead for segment s+1 before running segment s and never issued segment s itself. On segment 0 (and any unprefetched segment after a split or fallback), this queued segment 1 ahead of segment 0 in the FIFO reader and inserted shared n-gram rows into RecordMap as pending on segment 1's batch, forcing segment 0's first Engram layer to wait for segment 1's entire batch plus its own misses.
+
+Changes (strictly bit-exact, zero new env flags, TF_DSV41_PREFETCH_AHEAD=0 unchanged):
+- Add forward_engram.issueEngramFirst() and call it from segment() and segmentPair() right after reserve() when TF_DSV41_PREFETCH_AHEAD=1, issuing only the first Engram layer present in the segment's layer list so later layers do not contend with its queue.
+- Move Ahead/readAhead into forward_engram.zig, fix readAhead() to open engramSource() before checking engram_prefetch (matching issueEngram()), and defer next-segment prefetch via runWindow() until all segment calls are enqueued (and via ProfAhead before Timer.end() synchronizes the stream when profiling is active; skipped and cleared on error).
+- Reuse Host.shardIndexAll() inside Host.prefetch() to avoid hashing all Engram layers once per layer.
+---
+ zig/src/families/deepseek_v41/engram_host.zig |  34 ++-
+ .../families/deepseek_v41/forward_engram.zig  | 234 ++++++++++++++++++
+ .../families/deepseek_v41/forward_prefill.zig |  49 ++--
+ 3 files changed, 287 insertions(+), 30 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/engram_host.zig b/zig/src/families/deepseek_v41/engram_host.zig
+index a6b1cd13c2..5a6c6439e0 100644
+--- a/zig/src/families/deepseek_v41/engram_host.zig
++++ b/zig/src/families/deepseek_v41/engram_host.zig
+@@ -149,10 +149,20 @@ pub const Host = struct {
+     /// Starts reading a coming window's rows on every Engram layer; a wrong guess costs a read; errors only logged.
+     pub fn prefetch(h: *const Host, a: std.mem.Allocator, source: ?Source, ids: []const u32, lookback: []const u32, rank: u32, world: u32) void {
+         const s = source orelse return;
++        const L = h.layer_ids.len;
++        if (L == 0 or L > max_layers or world == 0 or rank >= world) return;
++        if (L == 1) return h.prefetchLayer(a, s, ids, lookback, h.layer_ids[0], rank, world);
++        const sh = h.headShard(rank, world);
++        const hashes = a.alloc(i64, ids.len * L * h.cols()) catch return;
++        defer a.free(hashes);
++        const per = ids.len * sh[1];
++        const flat = a.alloc(i64, L * per) catch return;
++        defer a.free(flat);
++        var outs: [max_layers][]i64 = undefined;
++        for (0..L) |li| outs[li] = flat[li * per ..][0..per];
++        h.shardIndexAll(ids, lookback, rank, world, hashes, outs[0..L]) catch return;
+         for (h.layer_ids, 0..) |layer, li| {
+-            const idx = h.shardIndex(a, ids, lookback, layer, rank, world) catch return;
+-            defer a.free(idx);
+-            s.vtable.issue(s.ptr, li, idx) catch |e| if (!quiet) std.log.scoped(.dsv41).warn("engram: prefetch of layer {d} failed ({t})", .{ layer, e });
++            s.vtable.issue(s.ptr, li, outs[li]) catch |e| if (!quiet) std.log.scoped(.dsv41).warn("engram: prefetch of layer {d} failed ({t})", .{ layer, e });
+         }
+     }
+ 
+@@ -371,5 +381,23 @@ test "the n-gram hashes: the reference NgramHasher on the release config and tok
+             defer a.free(want);
+             try testing.expectEqualSlices(i64, want, outs[li]);
+         }
++        const Cap = struct {
++            a: std.mem.Allocator,
++            seen: [max_layers]?[]i64 = @splat(null),
++            count: usize = 0,
++            fn issue(ptr: *anyopaque, li: usize, idx: []const i64) anyerror!void {
++                const c: *@This() = @ptrCast(@alignCast(ptr));
++                c.seen[li] = try c.a.dupe(i64, idx);
++                c.count += 1;
++            }
++            fn rows(_: *anyopaque, _: usize, _: []const i64, _: usize, _: []u16) anyerror!void {
++                return error.Unexpected;
++            }
++        };
++        var cap: Cap = .{ .a = a };
++        defer for (cap.seen[0..L]) |s| if (s) |buf| a.free(buf);
++        h.prefetch(a, .{ .ptr = &cap, .vtable = &.{ .issue = Cap.issue, .rows = Cap.rows } }, &ids, &look, rw[0], rw[1]);
++        try testing.expectEqual(L, cap.count);
++        for (0..L) |li| try testing.expectEqualSlices(i64, outs[li], cap.seen[li].?);
+     }
+ }
+diff --git a/zig/src/families/deepseek_v41/forward_engram.zig b/zig/src/families/deepseek_v41/forward_engram.zig
+index 9a9dd77f8f..cbb7399666 100644
+--- a/zig/src/families/deepseek_v41/forward_engram.zig
++++ b/zig/src/families/deepseek_v41/forward_engram.zig
+@@ -126,6 +126,100 @@ pub fn issueEngram(f: *Forward, ids: []const u32, tail: []const u32) void {
+     h.prefetch(f.gpa, src, ids, tail, f.comm.rank(), f.comm.world());
+ }
+ 
++/// First Engram layer in `layers` issued ahead for `ids`; avoids contending with or blocking on later layers/segments.
++pub fn issueEngramFirst(f: *Forward, ids: []const u32, tail: []const u32, layers: []const u32) void {
++    const h = f.engram orelse return;
++    const src = (f.engramSource(h) catch return) orelse return;
++    if (!f.engram_prefetch or ids.len == 0) return;
++    for (layers) |L| if (std.mem.indexOfScalar(u32, h.layer_ids, L) != null) {
++        h.prefetchLayer(f.gpa, src, ids, tail, L, f.comm.rank(), f.comm.world());
++        return;
++    };
++}
++
++/// Deferred read-ahead of the Engram rows after segment `ids[at .. at + n]` (next segment or `next_piece`).
++pub const Ahead = struct {
++    ids: []const u32,
++    at: usize,
++    n: usize,
++    seg: usize,
++    next_piece: []const u32,
++
++    pub fn run(a: Ahead, f: *Forward) void {
++        if (a.at + a.n < a.ids.len) return readAhead(f, a.ids, a.at, a.n, a.ids[a.at + a.n .. a.at + a.n + @min(a.seg, a.ids.len - a.at - a.n)]);
++        if (a.next_piece.len > 0) readAhead(f, a.ids, a.at, a.n, a.next_piece);
++    }
++};
++
++fn readAhead(f: *Forward, ids: []const u32, at: usize, n: usize, next: []const u32) void {
++    const h = f.engram orelse return;
++    const src = (f.engramSource(h) catch return) orelse return;
++    if (!f.engram_prefetch or next.len == 0) return;
++    const keep: usize = h.max_ngram - 1;
++    const b = at + n;
++    var buf: [2 * eh.max_ngram]u32 = undefined;
++    const lb: []const u32 = if (n >= keep) ids[b - keep .. b] else blk: {
++        const old = @min(f.slot.tail_len, keep - n);
++        @memcpy(buf[0..old], f.slot.tail[f.slot.tail_len - old .. f.slot.tail_len]);
++        @memcpy(buf[old .. old + n], ids[at..b]);
++        break :blk buf[0 .. old + n];
++    };
++    h.prefetch(f.gpa, src, next, lb, f.comm.rank(), f.comm.world());
++}
++
++/// Timer adapter firing `ahead` once all segment calls are enqueued and before `base.end` syncs the stream.
++pub const ProfAhead = struct {
++    base: run.Timer,
++    f: *Forward,
++    ahead: Ahead,
++
++    pub fn timer(p: *ProfAhead) run.Timer {
++        return .{ .ptr = p, .vtable = &vtable };
++    }
++    fn self(ptr: *anyopaque) *ProfAhead {
++        return @ptrCast(@alignCast(ptr));
++    }
++    const vtable: run.Timer.VTable = .{
++        .begin = struct {
++            fn f(ptr: *anyopaque) void {
++                self(ptr).base.begin();
++            }
++        }.f,
++        .beginPrefill = struct {
++            fn f(ptr: *anyopaque) void {
++                self(ptr).base.beginPrefill();
++            }
++        }.f,
++        .prefillRows = struct {
++            fn f(ptr: *anyopaque, rows: u64, tail: bool) void {
++                self(ptr).base.prefillRows(rows, tail);
++            }
++        }.f,
++        .before = struct {
++            fn f(ptr: *anyopaque, s: cuda.Stream, c: *const calls.Call) anyerror!void {
++                return self(ptr).base.before(s, c);
++            }
++        }.f,
++        .after = struct {
++            fn f(ptr: *anyopaque, s: cuda.Stream) anyerror!void {
++                return self(ptr).base.after(s);
++            }
++        }.f,
++        .end = struct {
++            fn f(ptr: *anyopaque, s: cuda.Stream) anyerror!void {
++                const p = self(ptr);
++                p.ahead.run(p.f);
++                return p.base.end(s);
++            }
++        }.f,
++        .close = struct {
++            fn f(ptr: *anyopaque, io: std.Io) void {
++                self(ptr).base.close(io);
++            }
++        }.f,
++    };
++};
++
+ /// The coming window's rows `ids` at `start` read ahead on this rank; a wrong guess costs a read, never a bit.
+ pub fn prefetchEngram(f: *Forward, start: u64, ids: []const u32) void {
+     const h = f.engram orelse return;
+@@ -140,3 +234,143 @@ pub fn prefetchEngram(f: *Forward, start: u64, ids: []const u32) void {
+     if (f.gate) |g| return hooks.set.gate.?.warm(g, &.{.{ .ids = ids, .tail = lb }});
+     h.prefetch(f.gpa, src, ids, lb, f.comm.rank(), f.comm.world());
+ }
++
++test "forward_engram: issueEngramFirst and deferred Ahead preserve order, respect env, and skip on error" {
++    const t = std.testing;
++    const tp = @import("tp");
++    const pf = @import("forward_prefill.zig");
++    const block = @import("block.zig");
++    const env = @import("sys").env;
++    const Trace = struct {
++        events: [16]u8 = undefined,
++        len: usize = 0,
++        last_n: usize = 0,
++        last_li: [8]usize = undefined,
++        fail_glue: bool = false,
++        fn push(x: *@This(), tag: u8) void {
++            x.events[x.len] = tag;
++            x.len += 1;
++        }
++        fn setCe(_: *anyopaque, _: bool) void {}
++        fn rankOf(_: *anyopaque) u32 {
++            return 1;
++        }
++        fn worldOf(_: *anyopaque) u32 {
++            return 2;
++        }
++        fn issue(ptr: *anyopaque, li: usize, idx: []const i64) anyerror!void {
++            const x: *@This() = @ptrCast(@alignCast(ptr));
++            x.push('0' + @as(u8, @intCast(li)));
++            x.last_li[x.last_n] = li;
++            x.last_n += 1;
++            _ = idx;
++        }
++        fn rows(_: *anyopaque, _: usize, _: []const i64, _: usize, _: []u16) anyerror!void {
++            return error.Unexpected;
++        }
++        fn gateOpen(f: *Forward, _: *const eh.Host) anyerror!void {
++            _ = f;
++        }
++        fn gateSrc(ptr: *anyopaque) eh.Source {
++            return .{ .ptr = ptr, .vtable = &.{ .issue = issue, .rows = rows } };
++        }
++        fn glue(ctx: *anyopaque, _: *run.Runner, _: *const calls.Call) anyerror!void {
++            const x: *@This() = @ptrCast(@alignCast(ctx));
++            x.push('G');
++            if (x.fail_glue) return error.Boom;
++        }
++        fn noop(_: *anyopaque) void {}
++        fn noopRows(_: *anyopaque, _: u64, _: bool) void {}
++        fn noopBefore(_: *anyopaque, _: cuda.Stream, _: *const calls.Call) anyerror!void {}
++        fn noopAfter(_: *anyopaque, _: cuda.Stream) anyerror!void {}
++        fn noopClose(_: *anyopaque, _: std.Io) void {}
++        fn onEnd(ptr: *anyopaque, _: cuda.Stream) anyerror!void {
++            const x: *@This() = @ptrCast(@alignCast(ptr));
++            x.push('E');
++        }
++    };
++    const prev_gate = hooks.set.gate;
++    defer hooks.set.gate = prev_gate;
++    var gt: hooks.Gate = undefined;
++    gt.open = Trace.gateOpen;
++    gt.source = Trace.gateSrc;
++    hooks.set.gate = &gt;
++
++    var tr: Trace = .{};
++    var vt: tp.collective.Collective.VTable = undefined;
++    vt.set_copy_engine_scope = Trace.setCe;
++    vt.rank = Trace.rankOf;
++    vt.world = Trace.worldOf;
++    var cfg: @import("config.zig").Config = .{};
++    var widths: block.Widths = .{};
++    var triton: cuda.aot.Set = undefined;
++    triton.variants = &.{};
++    var runner: run.Runner = .{ .gpa = t.allocator, .d = undefined, .stream = undefined, .kernels = undefined, .triton = &triton, .weights = undefined, .glue = .{ .ctx = &tr, .run = Trace.glue } };
++    defer runner.verified.deinit(t.allocator);
++    defer if (runner.params) |*ps| ps.deinit(t.allocator);
++    var f = Forward.init(t.allocator, &cfg, &widths, .{}, &runner, .{ .ptr = &tr, .vtable = &vt });
++    defer f.arena.deinit();
++
++    var layers_buf = [_]u32{ 1, 14 };
++    var map = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
++    var host: eh.Host = .{ .layer_ids = &layers_buf, .max_ngram = 4, .heads = 2, .token_map = &map, .pad_id = 0 };
++    host.mult = .{ .{ 3, 5, 7, 11, 0, 0, 0, 0 }, .{ 13, 17, 19, 23, 0, 0, 0, 0 }, @splat(0), @splat(0) };
++    host.layout(16);
++    f.engram = &host;
++    f.engram_opened = true;
++    f.gate = &tr;
++
++    const ids = [_]u32{ 1, 2, 3, 4, 5, 6 };
++    const cs = [_]calls.Call{.{ .triton = false, .glue = true, .name = "glue.probe", .args = &.{} }};
++    var st: pf.State = .{ .ahead = true };
++
++    // First Engram layer only (0, not 1), no issue on decoder-only layers.
++    issueEngramFirst(&f, ids[0..3], &.{}, &.{ 20, 21 });
++    try t.expectEqual(@as(usize, 0), tr.len);
++    issueEngramFirst(&f, ids[0..3], &.{}, &.{ 0, 1, 14, 20 });
++    st.next_ahead = .{ .ids = &ids, .at = 0, .n = 3, .seg = 3, .next_piece = &.{} };
++    try pf.runWindow(&f, &st, 0, &cs, true);
++    try t.expectEqualStrings("0G01", tr.events[0..tr.len]);
++    try t.expect(st.next_ahead == null);
++
++    // With profiler timer: deferred ahead fires after glue and before base.end syncs.
++    tr.len = 0;
++    const tvt: run.Timer.VTable = .{ .begin = Trace.noop, .beginPrefill = Trace.noop, .prefillRows = Trace.noopRows, .before = Trace.noopBefore, .after = Trace.noopAfter, .end = Trace.onEnd, .close = Trace.noopClose };
++    runner.prof = .{ .ptr = &tr, .vtable = &tvt };
++    st.next_ahead = .{ .ids = &ids, .at = 0, .n = 3, .seg = 3, .next_piece = &.{} };
++    try pf.runWindow(&f, &st, 0, &cs, true);
++    try t.expectEqualStrings("G01E", tr.events[0..tr.len]);
++    try t.expectEqual(@intFromPtr(&tr), @intFromPtr(runner.prof.?.ptr));
++
++    // Error during window skips deferred ahead and clears next_ahead.
++    tr.len = 0;
++    tr.fail_glue = true;
++    st.next_ahead = .{ .ids = &ids, .at = 0, .n = 3, .seg = 3, .next_piece = &.{} };
++    try t.expectError(error.Boom, pf.runWindow(&f, &st, 0, &cs, true));
++    try t.expectEqualStrings("G", tr.events[0..tr.len]);
++    try t.expect(st.next_ahead == null);
++    runner.prof = null;
++
++    // First-call readAhead honors TF_DSV41_ENGRAM_PREFETCH=0 after opening source.
++    tr.len = 0;
++    f.engram_opened = false;
++    f.engram_prefetch = true;
++    const saved_pf = if (@import("sys").environment.rawText("TF_DSV41_ENGRAM_PREFETCH")) |v| try t.allocator.dupeSentinel(u8, v, 0) else null;
++    defer if (saved_pf) |v| {
++        _ = env.setenv("TF_DSV41_ENGRAM_PREFETCH", v, 1);
++        t.allocator.free(v);
++    } else {
++        _ = env.unsetenv("TF_DSV41_ENGRAM_PREFETCH");
++    };
++    const saved_dir = if (@import("sys").environment.rawText("TF_DSV41_ENGRAM_DIR")) |v| try t.allocator.dupeSentinel(u8, v, 0) else null;
++    defer if (saved_dir) |v| {
++        _ = env.setenv("TF_DSV41_ENGRAM_DIR", v, 1);
++        t.allocator.free(v);
++    } else {
++        _ = env.unsetenv("TF_DSV41_ENGRAM_DIR");
++    };
++    _ = env.setenv("TF_DSV41_ENGRAM_PREFETCH", "0", 1);
++    _ = env.unsetenv("TF_DSV41_ENGRAM_DIR");
++    (Ahead{ .ids = &ids, .at = 0, .n = 3, .seg = 3, .next_piece = &.{} }).run(&f);
++    try t.expect(f.engram_opened and !f.engram_prefetch and tr.len == 0);
++}
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index 9132d91ee4..8c191a8434 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -11,7 +11,7 @@ const block_prefill = @import("block_prefill.zig");
+ const longpf = @import("longpf.zig");
+ const image_opts = @import("image_opts.zig");
+ const fwd = @import("forward.zig");
+-const eh = @import("engram_host.zig");
++const fe = @import("forward_engram.zig");
+ const ced = @import("ced.zig");
+ const ft = @import("forward_types.zig");
+ const graphs = @import("graphs.zig");
+@@ -37,8 +37,9 @@ pub const State = struct {
+     layers: []const u32 = &.{},
+     moe: usize = 0,
+     layer: u32 = 0,
+-    /// TF_DSV41_PREFETCH_AHEAD: the next segment's Engram reads issued before this one runs
++    /// TF_DSV41_PREFETCH_AHEAD: current first Engram layer before launch; next segment's after calls are queued
+     ahead: bool = false,
++    next_ahead: ?fe.Ahead = null,
+     /// long prompts' buffers (longpf.zig)
+     long: longpf.State = .{},
+     /// TF_DSV41_PF_TBO: micro-batch B's own long-prompt buffers, and the pair in flight
+@@ -316,14 +317,16 @@ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
+         // TF_DSV41_PF_TBO: two segments at a time (the second at least tbo_min rows), else one
+         if (pairOf(f, ids.len - at)) |pr| {
+             const n = pr[0] + pr[1];
+-            if (st.ahead) ahead(f, ids, at, n, seg);
++            st.next_ahead = if (st.ahead) .{ .ids = ids, .at = at, .n = n, .seg = seg, .next_piece = st.next.items } else null;
++            defer st.next_ahead = null;
+             if (try segmentPair(f, ids[at .. at + pr[0]], ids[at + pr[0] .. at + n])) {
+                 at += n;
+                 continue;
+             }
+         }
+         const n = @min(seg, ids.len - at);
+-        if (st.ahead) ahead(f, ids, at, n, seg);
++        st.next_ahead = if (st.ahead) .{ .ids = ids, .at = at, .n = n, .seg = seg, .next_piece = st.next.items } else null;
++        defer st.next_ahead = null;
+         try segment(f, ids[at .. at + n], at + n == ids.len and st.mode == .full and !f.front_stage);
+         at += n;
+     }
+@@ -366,6 +369,7 @@ fn segmentPair(f: *Forward, ia: []const u32, ib: []const u32) !bool {
+     const cs = try wsPair(a, plain, big);
+     try k4Acquire(f);
+     try reserve(f, start + na + nb);
++    if (st.ahead) fe.issueEngramFirst(f, ia, f.slot.tail[0..f.slot.tail_len], layers);
+     // the micro-batches' host sides: B's Engram tail is the slot's after A's ids (tailOf, as A's commit leaves it)
+     var pair: Pair = .{ .a = .{ .ids = ia, .pending = .{ .start = start, .n = na }, .tail = .{} }, .b = .{ .ids = ib, .pending = .{ .start = start + na, .n = nb }, .tail = .{} } };
+     pair.a.tail.len = f.slot.tail_len;
+@@ -405,29 +409,6 @@ fn segmentPair(f: *Forward, ia: []const u32, ib: []const u32) !bool {
+     return true;
+ }
+ 
+-/// Read-ahead of the Engram rows after segment ids[at .. at + n] (next segment or piece); a wrong guess costs a read.
+-fn ahead(f: *Forward, ids: []const u32, at: usize, n: usize, seg: usize) void {
+-    const st = state(f);
+-    if (at + n < ids.len) return readAhead(f, ids, at, n, ids[at + n .. at + n + @min(seg, ids.len - at - n)]);
+-    if (st.next.items.len > 0) readAhead(f, ids, at, n, st.next.items);
+-}
+-
+-fn readAhead(f: *Forward, ids: []const u32, at: usize, n: usize, next: []const u32) void {
+-    const h = f.engram orelse return;
+-    if (!f.engram_prefetch) return;
+-    const src = (f.engramSource(h) catch return) orelse return;
+-    const keep: usize = h.max_ngram - 1;
+-    const b = at + n;
+-    var buf: [2 * eh.max_ngram]u32 = undefined;
+-    const lb: []const u32 = if (n >= keep) ids[b - keep .. b] else blk: {
+-        const old = @min(f.slot.tail_len, keep - n);
+-        @memcpy(buf[0..old], f.slot.tail[f.slot.tail_len - old .. f.slot.tail_len]);
+-        @memcpy(buf[old .. old + n], ids[at..b]);
+-        break :blk buf[0 .. old + n];
+-    };
+-    h.prefetch(f.gpa, src, next, lb, f.comm.rank(), f.comm.world());
+-}
+-
+ /// One segment at the slot's position, run eagerly, then committed.
+ fn segment(f: *Forward, ids: []const u32, head: bool) !void {
+     const st = state(f);
+@@ -440,6 +421,7 @@ fn segment(f: *Forward, ids: []const u32, head: bool) !void {
+     const layers = if (replay) try encoderLayers(f, try f.backbone(a)) else try f.backbone(a);
+     const start = f.slot.pos;
+     try reserve(f, start + n);
++    if (st.ahead) fe.issueEngramFirst(f, ids, f.slot.tail[0..f.slot.tail_len], layers);
+     // TF_DSV41_PF_4K: a segment past the forward's rows runs in the workspace (its own roles: block_prefill.ownCalls)
+     const big = st.k4 and st.ws_ok and n > f.opts.prefill_rows;
+     const o = if (big) k4OptionsRows(image_opts.segmentOptions(f, ids), st.k4ws.seg_rows) else image_opts.segmentOptions(f, ids);
+@@ -481,7 +463,16 @@ pub fn runWindow(f: *Forward, st: *State, start: u64, cs: []const calls.Call, ce
+     const ce_on = ce and f.activeGraph() == null;
+     if (ce_on) f.comm.setCopyEngineScope(true);
+     defer if (ce_on) f.comm.setCopyEngineScope(false);
++    const pending = st.next_ahead;
++    st.next_ahead = null;
++    if (pending) |a| if (f.runner.prof) |base| {
++        var wrap: fe.ProfAhead = .{ .base = base, .f = f, .ahead = a };
++        f.runner.prof = wrap.timer();
++        defer f.runner.prof = base;
++        return longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
++    };
+     try longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
++    if (pending) |a| a.run(f);
+ }
+ 
+ /// Pool pages agreed before any device table upload or model launch, on the same stream as the program.
+@@ -585,3 +576,7 @@ test "forward_prefill.runWindow: toggles CE scope only when eager and restores f
+     try runWindow(&f, &st, 0, &cs, true);
+     try t.expect(probe.saw and !probe.on and probe.calls == 2);
+ }
++
++test {
++    _ = fe;
++}

@@ -1,0 +1,450 @@
+From 97cd3afbac30d08d46aa0544f6cee3a991516e3c Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:43:17 +0700
+Subject: [PATCH 37/45] dsv41: opt-in Engram decode dedup and indexed scatter
+ (TF_DSV41_ENGRAM_DEDUP)
+
+Add opt-in TF_DSV41_ENGRAM_DEDUP=1 (default off, bit-exact) to decode each unique Engram row once through the 65,536-entry BF16 LUT and memcpy to duplicate output positions instead of repeating binarySearch and LUT decode for every duplicate occurrence.
+
+Note: Linux Engram NVMe I/O deduplication, in-flight/cached filtering, ascending row-id (file-offset) sorting, and 4 KiB extent coalescing are already unconditionally active in engram_rows_linux.zig (Rows.unique) and engram_io.zig (start). This patch adds the remaining decode-once / scatter step using a packed u64 ((local_id << 32) | pos) sort (falling back to Rows.unique when shard span or batch length exceeds u32), tracks decoded row counts in Stats.decoded, and adds unit coverage in engram_dedup_test.zig across sync/pool/uring/aio/aio_poll modes, empty/single/duplicate/unsorted/partial-dim batches, and cap=4096/65536/4194304 (leaving env_validate.zig default 65536 untouched).
+
+Source/license inspiration: unpopulist/TensorPop-2xDGX-Sparks-DS4.1-Flash-1017 @ 7cb8670288da2b36c192c4b6efcbf201c2e65170 (Apache-2.0, gatherDecode ord/uniq/rep scatter); implemented cleanly against TensorFold's engram_rows_linux.zig.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ .../deepseek_v41/engram_dedup_test.zig        | 200 ++++++++++++++++++
+ .../deepseek_v41/engram_rows_linux.zig        |  82 ++++++-
+ .../deepseek_v41/engram_rows_test.zig         |   4 +
+ .../deepseek_v41/env_startup_test.zig         |   1 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 8 files changed, 288 insertions(+), 4 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/engram_dedup_test.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 3cfc1bfa0b..cfe72d3071 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -410,6 +410,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_DSPARK_BLOCK` | tool, test | other |
+ | `TF_DSV41_ENGRAM_AIO` | tool, test | other |
+ | `TF_DSV41_ENGRAM_CACHE` | tool, test | other |
++| `TF_DSV41_ENGRAM_DEDUP` | tool, test | other |
+ | `TF_DSV41_ENGRAM_DIR` | tool, test | loads |
+ | `TF_DSV41_ENGRAM_GATE` | tool, test | other |
+ | `TF_DSV41_ENGRAM_GATE_ROWS` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index e22ce52ab6..893d4531dd 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -666,6 +666,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_SESSION_RESIDENT_GIB` | a finite nonnegative idle-resident byte budget in GiB up to 17179869183 (unset: unlimited; 0: none idle; blank refused) |
+ | `TF_SESSIONS_DISK_URING` | 0 or 1 (0 keeps the sequential chunk preads; unset or blank: batched reads on one io_uring) |
+ | `TF_DSV41_ENGRAM_WARM` | 0 or 1 |
++| `TF_DSV41_ENGRAM_DEDUP` | 0 or 1 (1 decodes each unique Engram row once and copies to duplicate outputs; default 0) |
+ | `TF_DSV41_STALL_EXIT_S` | whole watchdog seconds from 0 to 18446744073 (unset: no stall watchdog; blank refused) |
+ | `TF_DSV41_GM_GU2` | 0 or 1 |
+ | `TF_DSV41_PF_4K` | 0 or 1 |
+diff --git a/zig/src/families/deepseek_v41/engram_dedup_test.zig b/zig/src/families/deepseek_v41/engram_dedup_test.zig
+new file mode 100644
+index 0000000000..e46ea6b023
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_dedup_test.zig
+@@ -0,0 +1,200 @@
++//! Unit tests for TF_DSV41_ENGRAM_DEDUP decode-once / scatter exactness and cache-size parity on Linux.
++const std = @import("std");
++const t = std.testing;
++const er = @import("engram_rows.zig");
++const fx = @import("engram_fixture.zig");
++const env_validate = @import("env_validate.zig");
++const env = @import("sys").env;
++
++const Mode = enum { sync, pool, uring, aio, aio_poll };
++const modes = [_]Mode{ .sync, .pool, .uring, .aio, .aio_poll };
++
++fn openRows(a: std.mem.Allocator, io: std.Io, tmp: *t.TmpDir, mode: Mode, cap: u32, dedup: ?[:0]const u8) !?*er.Rows {
++    if (dedup) |v| _ = env.setenv("TF_DSV41_ENGRAM_DEDUP", v, 1) else _ = env.unsetenv("TF_DSV41_ENGRAM_DEDUP");
++    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(root);
++    const r = try er.Rows.open(a, root, 0, 2, &.{1}, cap);
++    if (mode == .aio or mode == .aio_poll) {
++        r.startAio() catch |e| {
++            r.close();
++            if (e == error.AioRefused) return null;
++            return e;
++        };
++        r.aio.?.poll = mode == .aio_poll;
++        return r;
++    }
++    if (r.aio) |*x| {
++        x.deinit();
++        r.aio = null;
++    }
++    if (mode != .uring) {
++        if (r.ring) |*g| {
++            g.deinit();
++            r.ring = null;
++        }
++    } else if (r.ring == null) {
++        r.close();
++        return null;
++    }
++    if (mode == .pool and r.pool == null) try r.startPool(4);
++    if (mode == .sync) r.stopPool();
++    return r;
++}
++
++fn saveDedup(a: std.mem.Allocator) !?[:0]u8 {
++    return if (@import("sys").environment.rawText("TF_DSV41_ENGRAM_DEDUP")) |v| try a.dupeSentinel(u8, v, 0) else null;
++}
++
++fn restoreDedup(a: std.mem.Allocator, saved: ?[:0]u8) void {
++    if (saved) |v| {
++        _ = env.setenv("TF_DSV41_ENGRAM_DEDUP", v, 1);
++        a.free(v);
++    } else _ = env.unsetenv("TF_DSV41_ENGRAM_DEDUP");
++}
++
++test "engram dedup: duplicate, empty, single, unsorted, partial-dim and mixed cached/pending/miss parity across modes" {
++    const a = t.allocator;
++    const io = t.io;
++    const saved = try saveDedup(a);
++    defer restoreDedup(a, saved);
++
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    var lut_sha: [32]u8 = undefined;
++    const fixture = try fx.parseFx(arena.allocator(), &lut_sha);
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    try fx.writeShard(a, io, tmp.dir, fixture);
++    const lo: i64 = @intCast(fixture.lo);
++    const hi: i64 = @intCast(fixture.lo + fixture.rows);
++
++    const dup_unsorted = [_]i64{ lo + 50, lo + 3, lo + 50, lo + 500, lo + 3, lo + 12, lo + 50, lo + 500, lo + 3 };
++    const all_same = [_]i64{ lo + 77, lo + 77, lo + 77, lo + 77, lo + 77, lo + 77 };
++    const single = [_]i64{lo + 19};
++    const empty = [_]i64{};
++    const cases = [_]struct { ids: []const i64, uniq: u64, dim: usize }{
++        .{ .ids = &empty, .uniq = 0, .dim = 256 },
++        .{ .ids = &empty, .uniq = 0, .dim = 0 },
++        .{ .ids = &single, .uniq = 1, .dim = 256 },
++        .{ .ids = &all_same, .uniq = 1, .dim = 256 },
++        .{ .ids = &all_same, .uniq = 1, .dim = 32 },
++        .{ .ids = &all_same, .uniq = 1, .dim = 0 },
++        .{ .ids = &dup_unsorted, .uniq = 4, .dim = 256 },
++        .{ .ids = &dup_unsorted, .uniq = 4, .dim = 64 },
++    };
++
++    var ran: usize = 0;
++    for (modes) |mode| {
++        const plain = (try openRows(a, io, &tmp, mode, 4096, null)) orelse continue;
++        defer plain.close();
++        const dedup = (try openRows(a, io, &tmp, mode, 4096, "1")) orelse continue;
++        defer dedup.close();
++        try t.expect(!plain.dedup);
++        try t.expect(dedup.dedup);
++        ran += 1;
++
++        for (cases) |c| {
++            const want = try a.alloc(u16, c.ids.len * c.dim);
++            defer a.free(want);
++            const got = try a.alloc(u16, c.ids.len * c.dim);
++            defer a.free(got);
++            @memset(want, 0xaaaa);
++            @memset(got, 0x5555);
++            plain.stats = .{};
++            dedup.stats = .{};
++            try plain.rows(0, c.ids, c.dim, want);
++            try dedup.rows(0, c.ids, c.dim, got);
++            try t.expectEqualSlices(u16, want, got);
++            try t.expectEqual(c.ids.len, plain.stats.decoded);
++            try t.expectEqual(c.uniq, dedup.stats.decoded);
++            try t.expectEqual(plain.stats.reads, dedup.stats.reads);
++            try t.expectEqual(plain.stats.misses, dedup.stats.misses);
++            try t.expectEqual(plain.stats.hits, dedup.stats.hits);
++        }
++
++        // Mixed cached + pending (issued ahead) + missed unsorted batch with duplicates.
++        try plain.issue(0, &.{ lo + 201, lo + 202, lo + 201 });
++        try dedup.issue(0, &.{ lo + 201, lo + 202, lo + 201 });
++        const mixed = [_]i64{ lo + 305, lo + 50, lo + 202, lo + 305, lo + 201, lo + 50, lo + 202, lo + 999 };
++        var mw: [mixed.len * 256]u16 = undefined;
++        var mg: [mixed.len * 256]u16 = undefined;
++        plain.stats = .{};
++        dedup.stats = .{};
++        try plain.rows(0, &mixed, 256, &mw);
++        try dedup.rows(0, &mixed, 256, &mg);
++        try t.expectEqualSlices(u16, &mw, &mg);
++        try t.expectEqual(@as(u64, mixed.len), plain.stats.decoded);
++        try t.expectEqual(@as(u64, 5), dedup.stats.decoded);
++        try t.expectEqual(plain.stats.reads, dedup.stats.reads);
++        try t.expectEqual(plain.stats.waited, dedup.stats.waited);
++
++        // Out-of-shard and mismatched output length errors match.
++        var one: [256]u16 = undefined;
++        for ([_]i64{ -1, lo - 1, hi }) |bad| {
++            try t.expectError(error.EngramRowOutsideShard, dedup.rows(0, &.{ lo, bad, lo }, 256, (try arena.allocator().alloc(u16, 3 * 256))));
++        }
++        try t.expectError(error.BadEngramRows, dedup.rows(0, &.{lo}, 256, one[0..128]));
++        try t.expectError(error.BadEngramRows, dedup.rows(0, &.{lo}, 30, one[0..30]));
++    }
++    try t.expect(ran >= 2);
++}
++
++test "engram dedup: bulk read-through, default 65536 and Wave 4B 4194304 cache caps all match bit-exact" {
++    const a = t.allocator;
++    const io = t.io;
++    const saved = try saveDedup(a);
++    defer restoreDedup(a, saved);
++    try t.expectEqual(@as(u32, 65536), try env_validate.engramCache(null));
++    try t.expectEqual(@as(u32, 4_194_304), try env_validate.engramCache("4194304"));
++
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    var lut_sha: [32]u8 = undefined;
++    const fixture = try fx.parseFx(arena.allocator(), &lut_sha);
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    try fx.writeShard(a, io, tmp.dir, fixture);
++
++    // Build an unsorted 2x-duplicated slice of every shard row (exceeds 4096/4, admitted at 65536 and 4194304).
++    const n_uniq: usize = @intCast(fixture.rows);
++    const ids = try a.alloc(i64, n_uniq * 2);
++    defer a.free(ids);
++    for (0..n_uniq) |k| ids[k] = @intCast(fixture.lo + k);
++    var prng = std.Random.DefaultPrng.init(1337);
++    prng.random().shuffle(i64, ids[0..n_uniq]);
++    for (0..n_uniq) |k| ids[ids.len - 1 - k] = ids[k];
++    const want = try a.alloc(u16, ids.len * 256);
++    defer a.free(want);
++    const got = try a.alloc(u16, ids.len * 256);
++    defer a.free(got);
++
++    {
++        const base = (try openRows(a, io, &tmp, .sync, 65536, "0")).?;
++        defer base.close();
++        try t.expect(!base.dedup);
++        try base.rows(0, ids, 256, want);
++        try t.expectEqual(@as(u64, ids.len), base.stats.decoded);
++    }
++
++    for ([_]struct { cap: u32, alloc: std.mem.Allocator }{
++        .{ .cap = 4096, .alloc = a },
++        .{ .cap = 65536, .alloc = a },
++        .{ .cap = 4_194_304, .alloc = std.heap.page_allocator },
++    }) |cfg| {
++        const r = (try openRows(cfg.alloc, io, &tmp, .sync, cfg.cap, "1")).?;
++        defer r.close();
++        try t.expect(r.dedup);
++        try r.rows(0, ids, 256, got);
++        try t.expectEqualSlices(u16, want, got);
++        try t.expectEqual(@as(u64, n_uniq), r.stats.decoded);
++        try t.expectEqual(@as(u64, n_uniq), r.stats.misses);
++        if (cfg.cap >= 65536) {
++            try r.rows(0, ids, 256, got);
++            try t.expectEqualSlices(u16, want, got);
++            try t.expectEqual(@as(u64, n_uniq), r.stats.hits);
++            try t.expectEqual(@as(u64, n_uniq * 2), r.stats.decoded);
++        } else {
++            try t.expectEqual(@as(u32, 0), r.tables[0].used); // bulk read-through past cap / 4
++        }
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/engram_rows_linux.zig b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+index 7efcdc0657..dffda89151 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -20,10 +20,14 @@ const Aio = engram_io.Aio;
+ pub const pollEnv = engram_io.pollEnv;
+ pub const aioEnv = engram_io.aioEnv;
+ pub const reapBatchEnv = engram_io.reapBatchEnv;
++/// TF_DSV41_ENGRAM_DEDUP: 0 (default) | 1 (decode each unique row once and memcpy to duplicate outputs).
++pub fn dedupEnv() !bool {
++    return @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_DEDUP", false);
++}
+ pub const poolThreads = engram_io.poolThreads;
+ const nowNs = engram_io.nowNs;
+ 
+-pub const Stats = struct { hits: u64 = 0, waited: u64 = 0, misses: u64 = 0, issued: u64 = 0, reads: u64 = 0, bytes: u64 = 0, wait_ns: u64 = 0, reap_calls: u64 = 0, reap_max_ask: u32 = 0 };
++pub const Stats = struct { hits: u64 = 0, waited: u64 = 0, misses: u64 = 0, issued: u64 = 0, reads: u64 = 0, bytes: u64 = 0, wait_ns: u64 = 0, reap_calls: u64 = 0, reap_max_ask: u32 = 0, decoded: u64 = 0 };
+ 
+ pub const Rows = struct {
+     gpa: std.mem.Allocator,
+@@ -35,12 +39,16 @@ pub const Rows = struct {
+     aio: ?Aio = null,
+     /// TF_DSV41_ENGRAM_REAP_BATCH=1: wait/drain reap up to 64 completions at a time (default off: 1)
+     reap_batch: bool = false,
++    /// TF_DSV41_ENGRAM_DEDUP=1: decode each unique row once and scatter copies to duplicate positions (default off)
++    dedup: bool = false,
+     batches: std.ArrayList(Batch) = .empty,
+     lut: *[65536]u16,
+     cap: u32,
+     stats: Stats = .{},
+-    /// scratch reused by `rows` (sorted unique ids, their records)
++    /// scratch reused by `rows` (sorted unique ids, packed (local_id, pos) for dedup scatter, their records)
+     uniq: std.ArrayList(u64) = .empty,
++    ord: std.ArrayList(u64) = .empty,
++    rep: std.ArrayList(u32) = .empty,
+     recs: std.ArrayList([*]const u8) = .empty,
+     want: std.ArrayList(u32) = .empty,
+ 
+@@ -70,6 +78,7 @@ pub const Rows = struct {
+             if (t.h.layer != l) return error.BadEngramShard;
+         }
+         r.reap_batch = try reapBatchEnv();
++        r.dedup = try dedupEnv();
+         // TF_DSV41_ENGRAM_URING=0: the reader threads even where io_uring works (a container that allows it, A/B)
+         const uring_off = !try @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_URING", true);
+         r.ring = (if (uring_off) error.PermissionDenied else linux.IoUring.init(256, 0)) catch |e| blk: {
+@@ -124,6 +133,8 @@ pub const Rows = struct {
+         r.gpa.free(r.tables);
+         r.batches.deinit(r.gpa);
+         r.uniq.deinit(r.gpa);
++        r.ord.deinit(r.gpa);
++        r.rep.deinit(r.gpa);
+         r.recs.deinit(r.gpa);
+         r.want.deinit(r.gpa);
+         r.gpa.destroy(r.lut);
+@@ -162,6 +173,34 @@ pub const Rows = struct {
+         r.uniq.shrinkRetainingCapacity(m);
+     }
+ 
++    /// Packed ascending (local_id << 32 | pos) sort yielding `r.uniq` and first position `r.rep`; false if > u32.
++    fn uniqueIndexed(r: anytype, t: *const Table, idx: []const i64) !bool {
++        if (t.h.hi - t.h.lo > std.math.maxInt(u32) or idx.len > std.math.maxInt(u32)) {
++            try r.unique(t, idx);
++            return false;
++        }
++        r.uniq.clearRetainingCapacity();
++        r.ord.clearRetainingCapacity();
++        r.rep.clearRetainingCapacity();
++        if (idx.len == 0) return true;
++        try r.ord.ensureTotalCapacity(r.gpa, idx.len);
++        for (idx, 0..) |i, p| {
++            if (i < 0 or @as(u64, @intCast(i)) < t.h.lo or @as(u64, @intCast(i)) >= t.h.hi) return error.EngramRowOutsideShard;
++            r.ord.appendAssumeCapacity(((@as(u64, @intCast(i)) - t.h.lo) << 32) | @as(u64, @intCast(p)));
++        }
++        std.mem.sort(u64, r.ord.items, {}, std.sort.asc(u64));
++        try r.uniq.ensureTotalCapacity(r.gpa, idx.len);
++        try r.rep.ensureTotalCapacity(r.gpa, idx.len);
++        for (r.ord.items) |entry| {
++            const x = t.h.lo + (entry >> 32);
++            if (r.uniq.items.len == 0 or r.uniq.items[r.uniq.items.len - 1] != x) {
++                r.uniq.appendAssumeCapacity(x);
++                r.rep.appendAssumeCapacity(@truncate(entry));
++            }
++        }
++        return true;
++    }
++
+     /// Starts reading layer `li`'s rows `idx` that are neither cached nor in flight; returns at once.
+     pub fn issue(r: *Rows, li: usize, idx: []const i64) !void {
+         const t = &r.tables[li];
+@@ -223,7 +262,16 @@ pub const Rows = struct {
+     pub fn rows(r: anytype, li: usize, idx: []const i64, dim: usize, out: []u16) !void {
+         if (dim > values or dim % 32 != 0 or out.len != idx.len * dim) return error.BadEngramRows;
+         const t = &r.tables[li];
+-        try r.unique(t, idx);
++        const has_dedup = comptime @hasField(@TypeOf(r.*), "dedup");
++        const indexed = if (has_dedup)
++            (if (r.dedup) try uniqueIndexed(r, t, idx) else blk: {
++                try r.unique(t, idx);
++                break :blk false;
++            })
++        else blk: {
++            try r.unique(t, idx);
++            break :blk false;
++        };
+         try engram_io.recover(r);
+         const u = r.uniq.items;
+         try r.recs.resize(r.gpa, u.len);
+@@ -268,11 +316,39 @@ pub const Rows = struct {
+             },
+         };
+         // every position: its record's values through the table (scale byte of each 32 values, then the e4m3 byte)
++        if (has_dedup) {
++            if (indexed) {
++                if (u.len > 0) {
++                    for (r.recs.items, r.rep.items) |rec, rep_pos| {
++                        const o = out[@as(usize, rep_pos) * dim ..][0..dim];
++                        for (o, 0..) |*v, j| v.* = r.lut[@as(usize, rec[values + j / 32]) << 8 | rec[j]];
++                    }
++                    r.stats.decoded += u.len;
++                    if (u.len < idx.len) {
++                        var cur = r.ord.items[0] >> 32;
++                        var rep_pos: u32 = @truncate(r.ord.items[0]);
++                        for (r.ord.items[1..]) |entry| {
++                            const key = entry >> 32;
++                            const pos: u32 = @truncate(entry);
++                            if (key == cur) {
++                                @memcpy(out[@as(usize, pos) * dim ..][0..dim], out[@as(usize, rep_pos) * dim ..][0..dim]);
++                            } else {
++                                cur = key;
++                                rep_pos = pos;
++                            }
++                        }
++                    }
++                }
++                r.settle(li);
++                return;
++            }
++        }
+         for (idx, 0..) |i, p| {
+             const rec = r.recs.items[std.sort.binarySearch(u64, u, @as(u64, @intCast(i)), orderU64).?];
+             const o = out[p * dim ..][0..dim];
+             for (o, 0..) |*v, j| v.* = r.lut[@as(usize, rec[values + j / 32]) << 8 | rec[j]];
+         }
++        r.stats.decoded += idx.len;
+         r.settle(li);
+     }
+ };
+diff --git a/zig/src/families/deepseek_v41/engram_rows_test.zig b/zig/src/families/deepseek_v41/engram_rows_test.zig
+index 8c10260eb4..5c9f4872d6 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_test.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_test.zig
+@@ -488,3 +488,7 @@ test "engram rows: TF_DSV41_ENGRAM_REAP_BATCH keeps single-completion waits by d
+         try r.closeChecked();
+     }
+ }
++
++test {
++    if (@import("builtin").os.tag == .linux) _ = @import("engram_dedup_test.zig");
++}
+diff --git a/zig/src/families/deepseek_v41/env_startup_test.zig b/zig/src/families/deepseek_v41/env_startup_test.zig
+index b73117df86..356f5479ce 100644
+--- a/zig/src/families/deepseek_v41/env_startup_test.zig
++++ b/zig/src/families/deepseek_v41/env_startup_test.zig
+@@ -153,6 +153,7 @@ test "DeepSeek strict env: actual flag readers keep defaults, zero, one and name
+         .{ .name = "TF_DSV41_ENGRAM_POLL", .default = false, .read = @import("engram_io.zig").pollEnv },
+         .{ .name = "TF_DSV41_ENGRAM_AIO", .default = false, .read = @import("engram_io.zig").aioEnv },
+         .{ .name = "TF_DSV41_ENGRAM_REAP_BATCH", .default = false, .read = @import("engram_io.zig").reapBatchEnv },
++        .{ .name = "TF_DSV41_ENGRAM_DEDUP", .default = false, .read = @import("engram_rows_linux.zig").dedupEnv },
+         .{ .name = "TF_DSV41_KV_SKIP_CLEAN_SYNC", .default = false, .read = @import("kv").device.skipCleanSyncOn },
+         .{ .name = "TF_DSV41_KV_SPLIT_DEDUP", .default = false, .read = @import("kv").split.dedupOn },
+         .{ .name = "TF_DSV41_KV_SPLIT_EARLY", .default = false, .read = @import("kv").split.earlyOn },
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index b5a257b813..a350456891 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 104, 55, 34, 54 }, counts);
++    try t.expectEqual([4]usize{ 105, 55, 34, 54 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index af779dcb08..0998447824 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -44,6 +44,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ENGRAM_AIO", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_URING", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_REAP_BATCH", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ENGRAM_DEDUP", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_NEEDS_POOL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SPLIT_DEDUP", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },

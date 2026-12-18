@@ -73,7 +73,9 @@ def child_environment(env=None, secrets=()):
                                 'CACHE_DIR', 'GUARD_CONFIG', 'STOP_FILE', 'MAINTENANCE_LEASE',
                                 'LIFECYCLE_LOCK', 'READY_TIMEOUT', 'OPS_COMMAND_TIMEOUT',
                                 'STOP_TIMEOUT', 'HTTP_TIMEOUT', 'HEALTH_URL', 'PORT', 'HOST',
-                                'CPUSET_CPUS', 'TENSORFOLD_SOURCE', 'HOME', 'XDG_STATE_HOME'}):
+                                'CPUSET_CPUS', 'GPU_DEVICES', 'CUDA_VISIBLE_DEVICES',
+                                'CUDA_SM', 'ARCH', 'ZIG_CPU', 'ZIG_OPT', 'NCCL_VERSION', 'CUBLAS_VERSION',
+                                'TENSORFOLD_SOURCE', 'HOME', 'XDG_STATE_HOME'}):
                 raise ChildEnvironmentError('credential value refused in child configuration')
             continue
         result[name] = value
@@ -260,7 +262,7 @@ def _reviewed_entry(argv, cwd=None):
     entry = (Path(cwd or os.getcwd()) / args[1]).resolve()
     root = Path(__file__).resolve().parents[1]
     entries = {'scripts/' + name for name in ('safe_exec.py', 'native_ops.py', 'serve.sh',
-               'run-zig.sh', 'guard-watch-zig.sh', 'build-native.sh', 'check-zig-image.sh')}
+               'run-zig.sh', 'run-zig-native.sh', 'guard-watch-zig.sh', 'build-native.sh', 'check-zig-image.sh')}
     entries.update({'scripts/guard/' + name for name in
                     ('lifecycle.py', 'control.py', 'daemon.py', 'sampler.py', 'profile.py')})
     entries.add('docker/zig/fetch-source.sh')

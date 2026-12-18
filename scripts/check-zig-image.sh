@@ -9,4 +9,5 @@ set -euo pipefail
 image=${1:?usage: check-zig-image.sh IMAGE}
 [[ "$image" != --inside ]] || { echo 'run the image check from the host with IMAGE' >&2; exit 78; }
 platform=$(safe_command docker image inspect -f '{{.Os}}/{{.Architecture}}' "$image")
-safe_command docker run --rm --platform "$platform" --entrypoint bash     -e "CUBLAS_VERSION=${CUBLAS_VERSION:-13.6.0.2}" "$image" /opt/tensorfold/share/libproof.sh
+safe_command docker run --rm --platform "$platform" --entrypoint bash \
+    -e "CUBLAS_VERSION=${CUBLAS_VERSION:-13.6.0.2}" "$image" /opt/tensorfold/share/libproof.sh /opt/tensorfold

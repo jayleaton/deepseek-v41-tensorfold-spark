@@ -1,0 +1,343 @@
+From ef7628ba9fcaee51a165ac08f852c96eff95dad5 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 03:01:14 +0700
+Subject: [PATCH 84/90] cuda(x3gm_fp8): eliminate kloop undef ae0 PHIs and
+ scalarize state
+
+In kloop, declaring uint32_t ae[2][4] uninitialized outside if (S > 0) before a separate for (int s = 0; s < S; ++s) loop left a merge block between the prologue pre-decode and the loop entry guard. Across the 7 x 8 (gu, dn) and 7 x 12 (gu_v2) inlined switch arms inside persistent_loop, LLVM's mem2reg/SROA hoisted 4 undef-initialized loop-carried PHIs per arm (224 in gu/dn, 336 in gu_v2; 0 in dn_v2, which pre-decodes to shared memory) to the outer persistent-loop header as PTX implicit-def comments. Because ptxas strips comments and performs path-insensitive liveness, all 224/336 registers stayed simultaneously live across the entire kernel under the 128-register cap (768/880/1392 B stack frames).
+
+Preserve exact arithmetic, pipelined decode/MMA overlap, launch bounds, 19 kernel symbols, and shared-memory budgets while removing those undef PHIs and tightening live state:
+- Scope tmp, ae0[4], and st_i strictly inside if (S > 0) and convert the inner loop to a single-entry do { ... } while (++s < S) so ae0 is unconditionally defined before every loop entry with zero merge block and zero persistent-loop-carried undef PHIs.
+- Split ae[2][4] into loop-carried ae0[4] and stage-local zero-initialized ae1[4] inside kloop_stage, and parameterize DecReg<K2, ALWAYS> so the d0 stage decode of ae1 is compile-time unconditional (if constexpr).
+- Collapse ClaimAhead's five mutually-non-overlapping staging ints (claim, pe_v, off_v, cnt_v, row_v) into three (v0, v1, v2), writing meta_sh[nx][0] at stage 1 (read at stage 3) while preserving full 5-stage latency hiding.
+- Scalarize Loader into flat aggregate-initialized fields matching LoaderDn128 (WPT in {1, 2}, zero member arrays) while retaining pre-offset xp/wptr pointers and factoring a_dst = smem_u32 + st_off + adst0.
+---
+ zig/kernels/cuda/exl3_block/x3gm_fp8.cuh      | 213 +++++++++---------
+ .../cuda/exl3_block/x3gm_fp8_decode.cuh       |   8 +-
+ 2 files changed, 111 insertions(+), 110 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh b/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh
+index af92888490..cc257498c3 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh
++++ b/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh
+@@ -15,45 +15,38 @@ struct ClaimAhead {
+     int NBLK;
+     int total;
+     int next;
+-    int nx;
+-    int claim;
+-    int pe_v;
+-    int off_v;
+-    int cnt_v;
+-    int row_v;
++    int nx, v0, v1, v2;
+ 
+-    __device__ __forceinline__ void reset(int cur) {
+-        nx = cur ^ 1;
+-        claim = 0;
+-        pe_v = 0;
+-        off_v = 0;
+-        cnt_v = 0;
+-        row_v = -1;
+-    }
++    __device__ __forceinline__ void reset(int cur) { nx = cur ^ 1; v0 = v1 = v2 = 0; }
+ 
+     __device__ __forceinline__ void step(int s) {
+         if (s == 0) {
+-            if (tid == 0) claim = a.ticket ? atomicAdd(a.ticket, 1) : next;
++            if (tid == 0) v0 = a.ticket ? atomicAdd(a.ticket, 1) : next;
+             next += (int)gridDim.x;
+         } else if (s == 1) {
+-            if (tid == 0 && claim < total) {
+-                const int tt = claim / NBLK;
+-                pe_v = ld_relaxed(a.pe + tt);
+-                off_v = ld_relaxed(a.poff + tt);
+-                cnt_v = ld_relaxed(a.pcnt + tt);
++            if (tid == 0) {
++                const int claim = v0;
++                meta_sh[nx][0] = claim;
++                if (claim < total) {
++                    const int tt = claim / NBLK;
++                    v0 = ld_relaxed(a.pe + tt);
++                    v1 = ld_relaxed(a.poff + tt);
++                    v2 = ld_relaxed(a.pcnt + tt);
++                } else {
++                    v0 = v1 = v2 = 0;
++                }
+             }
+         } else if (s == 2) {
+             if (tid == 0) {
+-                meta_sh[nx][0] = claim;
+-                meta_sh[nx][1] = pe_v;
+-                meta_sh[nx][2] = off_v;
+-                meta_sh[nx][3] = cnt_v;
++                meta_sh[nx][1] = v0;
++                meta_sh[nx][2] = v1;
++                meta_sh[nx][3] = v2;
+             }
+         } else if (s == 3) {
+             const bool live = meta_sh[nx][0] < total;
+-            if (tid < BM) row_v = live && tid < meta_sh[nx][3] ? ld_relaxed(a.order + meta_sh[nx][2] + tid) : -1;
++            if (tid < BM) v0 = live && tid < meta_sh[nx][3] ? ld_relaxed(a.order + meta_sh[nx][2] + tid) : -1;
+         } else if (s == 4) {
+-            if (tid < BM) rows_sh[nx][tid] = row_v;
++            if (tid < BM) rows_sh[nx][tid] = v0;
+         }
+     }
+ };
+@@ -63,31 +56,29 @@ struct Loader {
+     using C = Cfg<MATS, BM, K2, NGR>;
+     static constexpr int THREADS = C::THREADS, WCH = MATS * KS * NB * K2;
+     static constexpr int WPT = (WCH + THREADS - 1) / THREADS;
+-    static constexpr int APT = BM == 128 ? 2 : 1;
++    static_assert(WPT == 1 || WPT == 2, "at most two weight chunks per thread");
+     unsigned char* smem;
+-    uint32_t smem_u32;
+-    uint32_t adst0;
+-    uint32_t wdst[WPT];
+-    uint32_t ws_step;
+-    const uint8_t* xp[APT];
+-    const uint32_t* wptr[WPT];
+-    bool aen[APT];
+-    bool aok[APT];
++    uint32_t smem_u32, adst0, wdst0, wdst1, ws_step;
++    const uint8_t* xp0;
++    const uint8_t* xp1;
++    const uint32_t* wptr0;
++    const uint32_t* wptr1;
++    bool aen0, aok0, aen1, aok1;
+ 
+     __device__ __forceinline__ void load(int s, uint32_t slot, int tid) const {
+         const uint32_t st_off = slot * (uint32_t)C::STAGE;
++        const uint32_t a_dst = smem_u32 + st_off + adst0;
+         const size_t k_off = (size_t)(uint32_t)s * K_STEP;
+-        if (aen[0]) tf_common::cp16z(smem_u32 + st_off + adst0, xp[0] + k_off, aok[0]);
++        if (aen0) tf_common::cp16z(a_dst, xp0 + k_off, aok0);
+         if constexpr (BM == 128) {
+-            if (aen[1]) tf_common::cp16z(smem_u32 + st_off + adst0 + (uint32_t)(64 * K_STEP), xp[1] + k_off, aok[1]);
++            if (aen1) tf_common::cp16z(a_dst + (uint32_t)(64 * K_STEP), xp1 + k_off, aok1);
+         }
+         unsigned char* rw = smem + st_off + (uint32_t)C::A_BYTES;
+         const size_t ws = (size_t)(uint32_t)s * ws_step;
+         const uint64_t w_pol = tf_common::l2_evict_first_policy();
+-#pragma unroll
+-        for (int j = 0; j < WPT; ++j) {
+-            const int i = tid + j * THREADS;
+-            if (WCH % THREADS == 0 || i < WCH) tf_common::cp16_l2(rw + wdst[j], wptr[j] + ws, true, w_pol);
++        if (WCH >= THREADS || tid < WCH) tf_common::cp16_l2(rw + wdst0, wptr0 + ws, true, w_pol);
++        if constexpr (WPT == 2) {
++            if (WCH % THREADS == 0 || tid + THREADS < WCH) tf_common::cp16_l2(rw + wdst1, wptr1 + ws, true, w_pol);
+         }
+     }
+ };
+@@ -118,14 +109,15 @@ struct LoaderDn128 {
+ };
+ 
+ template <int N8, int MATS, int BM, int K2, int NGR, bool DBL_B, int NG_W>
+-__device__ __forceinline__ void kloop_stage(float (&dst)[NG_W][4], uint32_t (&ae)[2][4], uint32_t stage_base,
++__device__ __forceinline__ void kloop_stage(float (&dst)[NG_W][4], uint32_t (&ae0)[4], uint32_t stage_base,
+                                             uint32_t a_base, const uint32_t* Wd, const uint32_t* Wn, bool has_next,
+                                             const FastMap<K2>& map, int lane) {
+     constexpr int TW = 4 * K2;
+-    const DecReg<K2> d0{Wd + 2 * NB * TW, Wd + 3 * NB * TW, map, lane, true, ae[1]};
+-    const DecReg<K2> d1{Wn, Wn + NB * TW, map, lane, has_next, ae[0]};
+-    mma_n8<N8, NG_W, DBL_B>(dst, ae[0], stage_base + a_base, d0);
+-    mma_n8<N8, NG_W, DBL_B>(dst, ae[1], stage_base + (a_base ^ 32u), d1);
++    uint32_t ae1[4] = {};
++    const DecReg<K2, true> d0{Wd + 2 * NB * TW, Wd + 3 * NB * TW, map, lane, true, ae1};
++    mma_n8<N8, NG_W, DBL_B>(dst, ae0, stage_base + a_base, d0);
++    const DecReg<K2, false> d1{Wn, Wn + NB * TW, map, lane, has_next, ae0};
++    mma_n8<N8, NG_W, DBL_B>(dst, ae1, stage_base + (a_base ^ 32u), d1);
+ }
+ 
+ template <int N8, int MATS, int BM, int K2, int NGR, bool BLOCK_SCALE>
+@@ -136,13 +128,6 @@ __device__ __forceinline__ void kloop(float (&acc)[BM / 8][4], const unsigned ch
+     using C = Cfg<MATS, BM, K2, NGR>;
+     constexpr int NG = C::NG, TW = C::TW, NSA = C::NSA;
+     constexpr bool DBL_B = (!BLOCK_SCALE && BM == 64);
+-    float tmp[BLOCK_SCALE ? NG : 1][4];
+-    if constexpr (BLOCK_SCALE) {
+-#pragma unroll
+-        for (int n = 0; n < N8; ++n)
+-#pragma unroll
+-            for (int c = 0; c < 4; ++c) tmp[n][c] = 0.f;
+-    }
+ #pragma unroll
+     for (int s = 0; s < NSA - 1; ++s) {
+         if (s < S) loader.load(s, (uint32_t)s, tid);
+@@ -150,37 +135,45 @@ __device__ __forceinline__ void kloop(float (&acc)[BM / 8][4], const unsigned ch
+     }
+     cp_wait<NSA - 3>();
+     __syncthreads();
+-    uint32_t ae[2][4];
+     if (S > 0) {
++        float tmp[BLOCK_SCALE ? NG : 1][4];
++        if constexpr (BLOCK_SCALE) {
++#pragma unroll
++            for (int n = 0; n < N8; ++n)
++#pragma unroll
++                for (int c = 0; c < 4; ++c) tmp[n][c] = 0.f;
++        }
++        uint32_t ae0[4];
+         const uint32_t* W0 = reinterpret_cast<const uint32_t*>(smem + w_off);
+-        decode_tile_e4m3<K2>(W0, map, lane, ae[0][0], ae[0][1]);
+-        decode_tile_e4m3<K2>(W0 + NB * TW, map, lane, ae[0][2], ae[0][3]);
+-    }
+-    uint32_t st_i = 0;
+-    for (int s = 0; s < S; ++s) {
+-        side.step(s);
+-        const uint32_t st_f = (NSA == 4) ? ((st_i + 3u) & 3u) : (st_i == 0u ? 2u : st_i - 1u);
+-        const uint32_t st_n = (NSA == 4) ? ((st_i + 1u) & 3u) : (st_i == 2u ? 0u : st_i + 1u);
+-        if (s + NSA - 1 < S) loader.load(s + NSA - 1, st_f, tid);
+-        cp_commit();
+-        if constexpr (BLOCK_SCALE) {
+-            if ((s & 1) == 0 && tid < BM)
+-                sc_sh[tid] = sc_row >= 0 ? __ldg(sc_ptr + (size_t)sc_row * nkb + (s >> 1)) : 0.f;
+-        }
+-        const uint32_t st_off = st_i * (uint32_t)C::STAGE;
+-        const uint32_t stn_off = st_n * (uint32_t)C::STAGE;
+-        const uint32_t* Wd = reinterpret_cast<const uint32_t*>(smem + st_off + w_off);
+-        const uint32_t* Wn = reinterpret_cast<const uint32_t*>(smem + stn_off + w_off);
+-        const uint32_t stage_base = smem_u32 + st_off;
+-        if constexpr (BLOCK_SCALE) {
+-            kloop_stage<N8, MATS, BM, K2, NGR, DBL_B>(tmp, ae, stage_base, a_base, Wd, Wn, s + 1 < S, map, lane);
+-            if ((s & 1) != 0) fold_scales<N8, NG>(acc, tmp, sc_sh, 0, t);
+-        } else {
+-            kloop_stage<N8, MATS, BM, K2, NGR, DBL_B>(acc, ae, stage_base, a_base, Wd, Wn, s + 1 < S, map, lane);
+-        }
+-        st_i = st_n;
+-        cp_wait<NSA - 3>();
+-        __syncthreads();
++        decode_tile_e4m3<K2>(W0, map, lane, ae0[0], ae0[1]);
++        decode_tile_e4m3<K2>(W0 + NB * TW, map, lane, ae0[2], ae0[3]);
++        uint32_t st_i = 0;
++        int s = 0;
++        do {
++            side.step(s);
++            const uint32_t st_f = (NSA == 4) ? ((st_i + 3u) & 3u) : (st_i == 0u ? 2u : st_i - 1u);
++            const uint32_t st_n = (NSA == 4) ? ((st_i + 1u) & 3u) : (st_i == 2u ? 0u : st_i + 1u);
++            if (s + NSA - 1 < S) loader.load(s + NSA - 1, st_f, tid);
++            cp_commit();
++            if constexpr (BLOCK_SCALE) {
++                if ((s & 1) == 0 && tid < BM)
++                    sc_sh[tid] = sc_row >= 0 ? __ldg(sc_ptr + (size_t)sc_row * nkb + (s >> 1)) : 0.f;
++            }
++            const uint32_t st_off = st_i * (uint32_t)C::STAGE;
++            const uint32_t stn_off = st_n * (uint32_t)C::STAGE;
++            const uint32_t* Wd = reinterpret_cast<const uint32_t*>(smem + st_off + w_off);
++            const uint32_t* Wn = reinterpret_cast<const uint32_t*>(smem + stn_off + w_off);
++            const uint32_t stage_base = smem_u32 + st_off;
++            if constexpr (BLOCK_SCALE) {
++                kloop_stage<N8, MATS, BM, K2, NGR, DBL_B>(tmp, ae0, stage_base, a_base, Wd, Wn, s + 1 < S, map, lane);
++                if ((s & 1) != 0) fold_scales<N8, NG>(acc, tmp, sc_sh, 0, t);
++            } else {
++                kloop_stage<N8, MATS, BM, K2, NGR, DBL_B>(acc, ae0, stage_base, a_base, Wd, Wn, s + 1 < S, map, lane);
++            }
++            st_i = st_n;
++            cp_wait<NSA - 3>();
++            __syncthreads();
++        } while (++s < S);
+     }
+     cp_wait<0>();
+ }
+@@ -206,33 +199,39 @@ __device__ __forceinline__ void item(const Fp8Args& a, unsigned char* smem, cons
+ 
+     const int am = tid / (64 * CPR), ar0 = (tid / CPR) % 64, ac = tid % CPR;
+     const int arow0 = ar0 < cnt16 ? rows_sh[ar0] : -1;
++    const int arow1 = (BM == 128 && ar0 + 64 < cnt16) ? rows_sh[ar0 + 64] : -1;
+     const uint8_t* abase = (am ? a.x1 : a.x0) + ac * 16;
+-    L loader;
+-    loader.smem = smem;
+-    loader.smem_u32 = smem_u32;
+-    loader.adst0 = (uint32_t)((am * BM + ar0) * K_STEP + swz<CPR>(ar0, ac) * 16);
+-    loader.ws_step = (uint32_t)(KS * NTILES * TW);
+-    loader.xp[0] = arow0 >= 0 ? abase + (size_t)arow0 * (size_t)K : abase;
+-    loader.aen[0] = ar0 < cnt16;
+-    loader.aok[0] = arow0 >= 0;
+-    if constexpr (BM == 128) {
+-        const int arow1 = ar0 + 64 < cnt16 ? rows_sh[ar0 + 64] : -1;
+-        loader.xp[1] = arow1 >= 0 ? abase + (size_t)arow1 * (size_t)K : abase;
+-        loader.aen[1] = ar0 + 64 < cnt16;
+-        loader.aok[1] = arow1 >= 0;
+-    }
+-#pragma unroll
+-    for (int j = 0; j < L::WPT; ++j) {
+-        const int i = tid + j * THREADS;
+-        if (L::WCH % THREADS == 0 || i < L::WCH) {
+-            const int q = i % K2, n = (i / K2) % NB, kk = (i / (K2 * NB)) % KS, m = i / (K2 * NB * KS);
+-            loader.wdst[j] = (uint32_t)(((m * KS + kk) * NB + n) * TW + q * 4) * (uint32_t)sizeof(uint32_t);
+-            loader.wptr[j] = (m ? te1 : te0) + (size_t)((kk * NTILES + nb * NB + n) * TW + q * 4);
+-        } else {
+-            loader.wdst[j] = 0u;
+-            loader.wptr[j] = te0;
++    const int q0 = tid % K2, n0 = (tid / K2) % NB, kk0 = (tid / (K2 * NB)) % KS, m0 = tid / (K2 * NB * KS);
++    uint32_t wdst1 = 0u;
++    const uint32_t* wptr1 = te0;
++    if constexpr (L::WPT == 2) {
++        const int i1 = tid + THREADS;
++        if (L::WCH % THREADS == 0 || i1 < L::WCH) {
++            const int q1 = i1 % K2, n1 = (i1 / K2) % NB, kk1 = (i1 / (K2 * NB)) % KS, m1 = i1 / (K2 * NB * KS);
++            wdst1 = (uint32_t)(((m1 * KS + kk1) * NB + n1) * TW + q1 * 4) * (uint32_t)sizeof(uint32_t);
++            wptr1 = (m1 ? te1 : te0) + (size_t)((kk1 * NTILES + nb * NB + n1) * TW + q1 * 4);
+         }
+     }
++    const L loader{
++        smem,
++        smem_u32,
++        (uint32_t)((am * BM + ar0) * K_STEP + swz<CPR>(ar0, ac) * 16),
++        (L::WCH >= THREADS || tid < L::WCH)
++            ? (uint32_t)(((m0 * KS + kk0) * NB + n0) * TW + q0 * 4) * (uint32_t)sizeof(uint32_t)
++            : 0u,
++        wdst1,
++        (uint32_t)(KS * NTILES * TW),
++        arow0 >= 0 ? abase + (size_t)arow0 * (size_t)K : abase,
++        arow1 >= 0 ? abase + (size_t)arow1 * (size_t)K : abase,
++        (L::WCH >= THREADS || tid < L::WCH)
++            ? (m0 ? te1 : te0) + (size_t)((kk0 * NTILES + nb * NB + n0) * TW + q0 * 4)
++            : te0,
++        wptr1,
++        ar0 < cnt16,
++        arow0 >= 0,
++        BM == 128 && ar0 + 64 < cnt16,
++        arow1 >= 0,
++    };
+ 
+     float acc[NG][4];
+ #pragma unroll
+@@ -500,7 +499,7 @@ __device__ __forceinline__ void persistent_loop(const Fp8Args& a) {
+     next += (int)gridDim.x;
+     __syncthreads();
+     if (meta_sh[0][0] < total && tid < BM) rows_sh[0][tid] = tid < meta_sh[0][3] ? a.order[meta_sh[0][2] + tid] : -1;
+-    ClaimAhead<BM> side{a, meta_sh, rows_sh, tid, NBLK, total, next, 1, 0, 0, 0, 0, -1};
++    ClaimAhead<BM> side{a, meta_sh, rows_sh, tid, NBLK, total, next, 1, 0, 0, 0};
+     int cur = 0;
+     for (;;) {
+         __syncthreads();
+diff --git a/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh b/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
+index 72eca4bbb6..c4a4535753 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
++++ b/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
+@@ -377,7 +377,7 @@ static_assert(MaxSmem<1, 64, 8>::SMEM == 36864, "dn bm64 smem");
+ static_assert(MaxSmem<2, 128, 8>::SMEM == 94208, "gu bm128 smem");
+ static_assert(MaxSmemDn128::SMEM == 69632, "dn bm128 smem");
+ 
+-template <int K2>
++template <int K2, bool ALWAYS = false>
+ struct DecReg {
+     const uint32_t* w0;
+     const uint32_t* w1;
+@@ -386,10 +386,12 @@ struct DecReg {
+     bool en;
+     uint32_t (&dst)[4];
+     __device__ __forceinline__ void d0() const {
+-        if (en) decode_tile_e4m3<K2>(w0, map, lane, dst[0], dst[1]);
++        if constexpr (ALWAYS) decode_tile_e4m3<K2>(w0, map, lane, dst[0], dst[1]);
++        else if (en) decode_tile_e4m3<K2>(w0, map, lane, dst[0], dst[1]);
+     }
+     __device__ __forceinline__ void d1() const {
+-        if (en) decode_tile_e4m3<K2>(w1, map, lane, dst[2], dst[3]);
++        if constexpr (ALWAYS) decode_tile_e4m3<K2>(w1, map, lane, dst[2], dst[3]);
++        else if (en) decode_tile_e4m3<K2>(w1, map, lane, dst[2], dst[3]);
+     }
+ };
+ 

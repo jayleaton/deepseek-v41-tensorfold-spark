@@ -91,6 +91,399 @@ MiaAI-Lab DeepSeek-V4.1-Flash-1017 2x DGX Sparks recipe (bench/speed.py, scripts
   tools/anthropiccheck.py, by Eduardo Florencio/eduffd), the prompt-interleave measurement (Coinupbtc's work there),
   Engram tables on each node's local disk and a memory check at start. No other code or text is copied.
 
+MiaAI-Lab DeepSeek-V4.1-Flash-1214 2x DGX Sparks recipe (patches/0021, patches/0022, patches/0023)
+  https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks, Apache License 2.0,
+  Copyright 2026 MiaAI-Lab. patches/0021 adapts its e4m3 tensor-core prefill dense GEMM (patches 0026 and 0032,
+  default off, using emitter scratch buffers and warp-uniform K % 128 quantize passes); patches/0022 ports its
+  OpenAI `prediction` copy-drafting support (patch 0072, commit a1d198bd33110981191aa003ebe6668bbee8a7af, extended
+  to both single- and multi-lane serving with `prediction.zig`); patches/0023 ports its 1214 grounding-marker
+  unmasking in assistant turns (patch 0073, commit dfd077721e737c47259b479e02f3ce3a3f38204d). Each patch notes
+  the changes made relative to upstream (Apache-2.0, section 4).
+
+  Multimodal vision sidecar and CUDA bridge (patches/0028, scripts/vision/vision_encoder.py):
+    Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks (Apache License 2.0, commit
+    f0e2a372bf9687d762f57b947834fbf6ce3ebeba, patch 0074 and tools/vision/vision_encoder.py, itself adapted from
+    MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks, Apache License 2.0). Changes made relative to upstream:
+    image-only protocol (video sidecar removed); zero-CUDA-kernel stream-ordered DtoD copies and memsets for
+    row fill, Engram keep mask, and bias_vl split/merge; full 32-slot and piece-prefill (begin/piece/finish/tail)
+    lifecycle with session-cache isolation and eager GPU row release; MSG_NOSIGNAL/EINTR/timeout hardening on
+    the TCP client; `config.json` vision_config loading, native.safetensors fallback, per-image budget resizing,
+    and inline-base64-only input validation; retains the f0e2a372bf per-image intermediate cleanup plus
+    gc.collect()/torch.cuda.empty_cache() in finally, and pins all CUDA work to one persistent worker
+    thread so ephemeral TCP threads do not accumulate per-thread cuBLAS workspaces; preserves float32
+    RMSNorm weights via default bfloat16 dtype; clears `image_rows` before `block_prefill.planRuns`
+    so concurrent multi-segment text prefill roles remain planned when `TF_DSV41_BIAS_VL=1`.
+  scripts/vision/inference/{vision.py,image_processor.py,config.json} are DeepSeek's reference vision modules
+  from deepseek-ai/DeepSeek-V4.1-Flash-1214 (Copyright (c) 2023-2026 DeepSeek, MIT License).
+
+  Wave 4A stability & image-aware session prefix caching (patches/0029..0032):
+    - patches/0029: cherry-picked from ashhart/TensorFold PR #8272 (Apache License 2.0, commit
+      d08b2d379921ef327abf36c7aa32bf547bf477d7) — bulk dual-HCA RoCE shape overflow checks, MoE combine
+      parameter bounds, and FabricSim u32 slot_bytes limit.
+    - patches/0030: cherry-picked from ashhart/TensorFold PR #8278 (Apache License 2.0, commit
+      785edd3d3481d37c39aee5c2d627245a7b342dcd) — paired NVFP4 prompt row stride/slot/split validation.
+    - patches/0031: adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks patch 0075 (PR #163,
+      Apache License 2.0, commit 3722dee75dcee04cb28b16482593cdc8503a3c2c) — skips shared_reprobe.apply()
+      when a family trim policy owns row allocation (e.trim != null), plus a host regression test.
+    - patches/0032 & scripts/vision/vision_encoder.py: motivated by MiaAI-Lab patch 0076 (PR #169,
+      Apache License 2.0, commit 3722dee75dcee04cb28b16482593cdc8503a3c2c, pure-text prefix before first
+      image); implemented as full content-hashed image-aware session prefix caching (`vision_key.zig`,
+      `op_sess_vision` TP sync, whole-prompt and piece-prefill/SchedHost paths, NVMe `session_codec.zig`
+      virtual-ID validation, never altering model input token IDs), bounded in-memory LRU cache and
+      clean unloader shutdown in `vision_encoder.py`, and pre-alloc/errdefer/vid-range/doc follow-ups.
+    - patches/0033 (Apache License 2.0, original TensorFold-derived extension of patches/0001 and
+      patches/0004): adds L2 evict_first streaming (`common/l2_policy.cuh` `cp16_l2`) to
+      `pfdense_fp8.cuh` and the zero-spill `x3gm3.cu` variants (`evict_w = (MATS == 1) || (MTL == 1 &&
+      XM == 2)`), leaving `x3gm.cu` and `x3gm2.cuh` untouched, and updates `sm_121` kernel contract
+      register bounds in `dsv41_pending_1.zig` and `dsv41_pending_2.zig`. (Upstream
+      ashhart/TensorFold PR #8050, commit 48d5318d52, Apache-2.0, was already present via
+      patches/0001.)
+    - patches/0034 (Apache License 2.0, original work): opt-in 8,064-row (`63 x 128`) replay prefill
+      workspace segments (`TF_DSV41_PF_8K=1` + `TF_DSV41_PF_8K_MEMORY_OK=1`, mutually exclusive with
+      `TF_DSV41_PF_4K=1`, default off), reusing the existing `RING=8192` SWA staging ring and existing
+      Triton AOT bundle (`139` clean-room `KV_SPLIT=0` + `IMAGES=native` cubins; `161` in the combined
+      `KV_SPLIT=0` + `KV_SPLIT=1` union bundle) with zero new cubins.
+    - patches/0035 (Apache License 2.0, clean-room original work derived solely from TensorFold's own
+      `x3gm3.cu`, `pfdense_fp8.cuh`, and `common/l2_policy.cuh`; no AGPL-3.0-only or third-party MoE
+      FP8 code was read or reused): opt-in E4M3 tensor-core routed-MoE prefill (`x3gm_fp8.cuh`,
+      `TF_DSV41_GM_FP8=1`, default off) covering all seven `GM2_WIDTHS` `K2 in {3,4,5,6,7,8,10}`
+      (including half-bit 1.5/2.5/3.5 bpw `mul1` weights).
+
+  RTX TP=X target selection & Wave 5A Engram/tokenizer caches (patches/0036..0038):
+    - patches/0036: original build change (Apache License 2.0, engine commit c6d513de4a rebased to
+      9aab8d9ab9) — forwards
+      `-Dsm` (default `121`) into `zig/build/dsv41_images.zig` instead of hardcoding `"121"` so
+      `fatbins-dsv41` and `dsv41-serve` compile for non-GB10 targets (e.g. `sm_120`, `sm_90`).
+    - patches/0037 (Apache License 2.0, original implementation over TensorFold's
+      engram_rows_linux.zig; inspired by the ord/uniq/rep scatter pattern in
+      unpopulist/TensorPop-2xDGX-Sparks-DS4.1-Flash-1017 @ 7cb8670288da2b36c192c4b6efcbf201c2e65170,
+      Apache License 2.0): adds opt-in `TF_DSV41_ENGRAM_DEDUP=1` (default off, bit-exact) to sort
+      packed `(local_id << 32) | pos` u64 keys, decode each unique Engram row once through the
+      65,536-entry BF16 LUT, and memcpy to duplicate output rows (NVMe I/O dedup, ascending offset
+      sorting, and 4 KiB extent coalescing were already present in TensorFold's `Rows.unique` and
+      `engram_io.start`). Adds unit tests in `engram_dedup_test.zig`; leaves `env_validate.zig`
+      `TF_DSV41_ENGRAM_CACHE` default `65536` unchanged.
+    - patches/0038 (Apache License 2.0, original wiring reusing TensorFold's
+      `core/tokenizer/memo.zig`; inspired by the post-split `PieceCache` concept in
+      unpopulist/TensorPop-2xDGX-Sparks-DS4.1-Flash-1017 @ 7cb8670288da2b36c192c4b6efcbf201c2e65170,
+      Apache License 2.0): adds opt-in `TF_DSV41_TOKEN_CACHE=1` (default off, bit-exact) attaching
+      a separate 64 MiB `piece_memo` LRU in `HfText.load` to cache post-normalized segments between
+      added tokens inside `Tokenizer.encodeTextMasked`, restoring cache hits on masked DeepSeek-V4.1
+      chat prompts where normalized added delimiters bypass the raw-gap `memo`, while keeping raw
+      and post-normalized domains strictly separated, enforcing `refuseAdded` on hits, and resetting
+      both memos on `overrideSplit`. Adds unit tests in `piece_memo_test.zig` and
+      `hf_text_token_cache_test.zig`.
+
+  Wave 5D upstream stability, RoCE P-core pinning & copy-drafting (patches/0039..0045):
+    All seven patches are backported from ashhart/TensorFold (https://github.com/ashhart/TensorFold,
+    Copyright 2026 TensorFold contributors, Apache License 2.0; CHANGELOG.md hunks omitted):
+    - patches/0039: backported from ashhart/TensorFold PR #8453 (merged commit
+      3d21f718b5734ff4fe933d70c0b61d89d7daf8e3, head 9b1e39be179791cdc8a73726148af45b5b9f529e,
+      Apache-2.0) — releases the one-stream drafter gate on failed undrafted prefill and
+      prefillStep paths in zig/src/core/lanes/drafted.zig, plus a host regression test.
+    - patches/0040: backported from ashhart/TensorFold PR #8461 (open head commit
+      d9b05314abb0adedf17628610327873ecd0bcef9, Apache-2.0) — inserts an NCCL-backed
+      comm.barrier() before boot-time session reconciliation collectives in cuda_model.zig,
+      calls comm.check() after Agreement collectives in graphs.zig, and refuses new RoCE
+      launches once r.failed() is set in roce.zig and roce_multi.zig, plus host tests.
+    - patches/0041: adapted from ashhart/TensorFold PR #8395 (open head commit
+      87b214fd8ee7249e7b6ad9dae5bb4ab4da07491e, Apache-2.0) — adds TF_TP_ROCE_CPU=auto (and
+      off/-1) via shared parsePin and Config.resolvedRoceCpu(), avoids pinning collision with
+      TF_TP_PLAN_PIN, and updates all roce_cpu callers (including a 1-line type update in
+      zig/src/families/glm/cuda_roce_multi.zig). Local changes: preserves pub fn proxyLoop in
+      roce.zig and errdefer s.roce_bulk.deinit() in tp.zig; consolidates proxy pinning into
+      planlink.pinProxy()/pinToErrno() (keeping roce_multi.zig <= 600 lines), guards against
+      cpu >= @sizeOf(cpu_set_t) * 8, and calls sched_setaffinity directly so the exact Linux
+      errno is logged on failure, plus a host regression test.
+    - patches/0042: backported from ashhart/TensorFold PR #8410 (open head commit
+      e731f54beef6b93b95520004d6f710426e6dd917, Apache-2.0) — strips consecutive (>= 3) tool
+      line-number prefixes (tab, arrow, colon-space, pipe) into the lazy JSON shadow index
+      separated by source_break (0xFFFF_FFFE) with bounded JsonCopy.continuation(), plus host
+      regression tests.
+    - patches/0043: backported from ashhart/TensorFold PR #8525 (merged commit
+      27d233a40ea3db851d827dab07e69569ffa6422c, head 224fa0ae2644090a50337c96b6d6b0007ac8665c,
+      Apache-2.0) — checks n * width overflow, CUDA 2^31 - 1 grid.x limit, and ctx bounds in
+      zig/src/cuda/nvfp4_round.zig, plus a host regression test.
+    - patches/0044: backported from ashhart/TensorFold PR #8548 (merged commit
+      ab0d33cd7497b6bd9f778cf4268fb4828b841345, head a01d73dbbf2844ebb3c8c4002861c44ed494311e,
+      Apache-2.0) — refuses paired NVFP4 expert grids overflowing usize or exceeding 2^31 - 1
+      blocks in zig/src/cuda/experts_pair.zig, plus host regression tests.
+    - patches/0045: backported from ashhart/TensorFold PR #8071 (merged commit
+      97028a3d9ad041f4ad62552649f7f03f8a131a23, head 29726fb24ac53b2da87b00b7a8a5220c9895b8c9,
+      Apache-2.0) — synchronizes the active CUDA stream (with context-sync fallback) before
+      cuGraphExecDestroy in zig/src/cuda/keyed_graph.zig, plus zig/src/cuda/keyed_graph_test.zig.
+      Local change: omits the five flashnext/glm caller files to limit cross-family churn
+      (Cache.clear stays unchanged; deepseek_v41 does not currently call cuda.keyed_graph).
+
+  Wave 6A–6E stability, SM parameterization, transport/L2PF, micro-kernels & suffix copy (patches/0046..0067):
+    All upstream sources below are Apache License 2.0 (zero AGPL-3.0-only code):
+    - patches/0046: backported verbatim from ashhart/TensorFold PR #9460 (open head commit
+      1703bfc2ba424c812eda2dff8dbd2c0f8be7f1c0, Copyright 2026 TensorFold contributors) — awaits
+      deferred mHC coefficients (moe.awaitCoefs) before glue.ced_stash in Seg.encoderEnd, plus test.
+    - patches/0047: adapted from ashhart/TensorFold PR #8534 (open head commit
+      cdfb9ca2657a9f0ee12483012095bfb0b7ef9306, Copyright 2026 TensorFold contributors) — routes
+      packDigest through core/digest_cache.Cache.get under "TensorFold dsv41 pack v3" framing
+      (prepared image header version remains 2), plus prepared_digest_test.zig. Local change: replaces
+      ShardReader's 64 KiB stack buffer with a heap buffer capped at 4 MiB (@min(size, 4 MiB), skipping
+      allocation on empty files) and adds an empty / multi-4 MiB chunk boundary test.
+    - patches/0048: backported from ashhart/TensorFold PR #8062 (commit
+      5f21d5e2d085e117397645bd5841247723332fde, merged 684cfb7c84dac3e45c4963e9288960a359445526,
+      Copyright 2026 TensorFold contributors; CHANGELOG.md omitted) — batches per-round decoded status
+      delivery and load accounting in core/lane_host{,_end,_status}.zig and updates gradient-serving.tsv.
+    - patches/0049, 0050, 0051, 0052, 0054, 0056: original work (Apache License 2.0) — raises
+      env_validate.engramCache default to 4194304 (0049); SM-parameterized dense.plan, x3ld down
+      split-K, and PfDense.pickFor with actual GPU SM wiring and 48-SM parity (0050..0052); opt-in
+      eager-prefill mailbox copy-engine scope wiring existing upstream commit
+      903251f5915aea67ac041dfe3bed56b66405320c (0054, off in PF_TBO/graphs/RoCE); lifts
+      TF_DSV41_PF_TBO_GM_SMS ceiling to 256 and TF_TP_MAILBOX_MAX_KB to 65536 KiB (0056; RoCE remains
+      1024 KiB).
+    - patches/0053, 0055, 0057..0066: adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+      (commit b8e638da979d767adabb9e89083cbf26eeb20e1f, Copyright 2026 MiaAI-Lab, Apache License 2.0):
+        * 0053: patch 0008 (separate main/SWA attnSplit row thresholds; ticketLen sized for 128 rows).
+        * 0055: patch 0022 (unlocked TF_DSV41_L2PF_MB, _PACE_GBPS, _PACE_CTAS with bounds/alignment and
+          env_lookups.py entries; defaults unchanged at 12 / 150 / 2).
+        * 0057: patch 0016 (x3ld_epi expert-grouped grid permutation).
+        * 0058: patch 0019 (pfdense wave-fill BM and K2=10 NST=2 cfg 5 heuristic, incl. sm_plan_test).
+        * 0059: patch 0020 (80.5 KiB split=2 attention kernel TF_DSV41_ATTN_SPLIT_P2; local changes:
+          default off, split into attn_split2.cuh, ROT_FOLD P=2 support in attn_rot.cuh, combined with
+          0053 attnSplitFor honoring rows limit first, registry_union branch quota raised to 16M,
+          unmeasured pending usage).
+        * 0060: patch 0051 (zero-tombstone backward-shift Engram RecordMap extracted to engram_map.zig).
+        * 0061: patch 0061 (4-warp CTA paired gate/up expert rot_in preserving load4_in alignment guard).
+        * 0062: patch 0063 + 0068 test hunk (R=9 verify graph bucket only, omitting R=10; consolidates
+          draft/depth.zig and draft/joint.zig onto rowtab.buckets).
+        * 0063: patch 0064 (narrow router_gemv RT=9/10/12 NW=2 preserving TF_DSV41_RG_TC paths).
+        * 0064: patch 0065 (dense3 single-pass epilogue for M=9..12 preserving dsv41_x3seg::store4).
+        * 0065: patch 0038 (SWA need==1 direct SMEM merge TF_DSV41_ATTN_SWA_DIRECT; local changes: omits
+          a.po L2 discard, adds split_rot_kernel support, packs flag in Args.qrope bit 1 for split 1/4,
+          masks a.qrope & 1 in split2_partial as well).
+        * 0066: patches 0059 + 0067 gating (fused ALL4 mHC boundary + deferred proj_coef_kernel under
+          TF_DSV41_MHC_PROJ_DEFER; local changes: rewritten via block_mhc_defer.zig, kernel split into
+          mhc_tail.cuh, omits 0067 Markov tail scaling).
+    - patches/0067: backported from ashhart/TensorFold PR #8798 (merged commit
+      cf138c0bb3b5412657ca286b981565f6381d2534, Copyright 2026 TensorFold contributors) plus
+      zig/src/core/lanes/land.zig from PR #8088 (commit 744f3a6994d646659bcf44930980c9ab9a5a613e,
+      merged dff7c15719f51184e63b744e124d30e055df0d71) — bounded indexed suffix copy drafting
+      (TF_INDEXED_SUFFIX; CHANGELOG.md and PR #8504 omitted; preserves 0022 make_with_prediction).
+
+  Wave 7A–7C prefill engine optimizations (patches/0068..0075):
+    All eight patches are 100% original clean-room Apache License 2.0 work in this repository (zero
+    third-party code and zero AGPL-3.0-only code; no new third-party notices required):
+    - patches/0068..0070 (Wave 7A): x3gm_fp8 BF16 down output and streaming BF16 combine kernels,
+      fused per-128-block E4M3 quantization in gateup epilogue (168-byte Fp8Args ABI), pipelined
+      MMA/decode with fast 32-bit EXL3 unpack (FastMap), and opt-in BM=128 tiles (TF_DSV41_GM_FP8_V2).
+    - patches/0071..0072 (Wave 7B): opt-in bit-exact single-pass prefill mHC site+finish and CUDA
+      post-only (TF_DSV41_MHC_PF_FUSED), and opt-in bit-exact TP=2 row-sharded prefill mHC state
+      (TF_DSV41_MHC_PF_SPLIT).
+    - patches/0073..0075 (Wave 7C): pfdense_fp8 BM=256 3-stage kernels, restored L2 weight caching
+      and L2-aware fp8Group dispatch, paired pfd_rot_quant2_e4m3 (Seg.projPair), pre-sized
+      longpf.evenRows, and opt-in 4K/8K prefill workspace retention (TF_DSV41_PF_KEEP_WS).
+
+  Wave 8A–8D decode and prefill engine optimizations (patches/0076..0083):
+    All eight patches are 100% original clean-room Apache License 2.0 work in this repository (zero
+    third-party code and zero AGPL-3.0-only code; no new third-party notices required):
+    - patches/0076..0077 (Wave 8A): parallel bit-exact router_gemv select/group kernels
+      (router_gemv_select.cuh, router_gemv_ops.zig) and SM-aware wide grid, plus opt-in WK=4
+      intra-CTA split-K router GEMV (router_gemv_splitk.cuh, TF_DSV41_ROUTER_SK).
+    - patches/0078..0081 (Wave 8B): bit-exact expert-grouped plain x3ld launch grid, opt-in
+      non-fused gate/up split-K (TF_DSV41_X3LD_GU_SK), SM-aware dspark_emit.mainProj wiring, and
+      opt-in dense3 non-power-of-two split-K / min_tiles tuning (exl3_block_dense_plan.zig,
+      TF_DSV41_DENSE_NON_POW2_SK, TF_DSV41_DENSE_MIN_TILES) with power-of-two clusterSplits guard.
+    - patch/0082 (Wave 8C): opt-in native CUDA BF16 CSA2/SWA prefill attention in dsv41_attn
+      (attn_pf.cuh, kernels_attn_pf.zig, TF_DSV41_ATTN_PF_CUDA).
+    - patch/0083 (Wave 8D): x3gm_fp8 spill and register-pressure fix (x3gm_fp8.cuh,
+      x3gm_fp8_decode.cuh; replaces nested non-forceinline lambdas with forceinline structs,
+      uses 32-bit shared offsets and invariant base factoring, single-buffers b[4] on
+      64-accumulator tiles, and checks MaxSmem::MINB against SMEM_OPTIN; zero new env flags).
+
+  Wave 9A–9C & 9.1 prefill, Engram I/O, and decode engine optimizations (patches/0084..0091):
+    All eight patches are 100% original clean-room Apache License 2.0 work in this repository (zero
+    third-party code and zero AGPL-3.0-only code; no new third-party notices required):
+    - patch/0084 (Wave 9A): x3gm_fp8 kloop undef ae0 PHI elimination and state scalarization
+      (x3gm_fp8.cuh, x3gm_fp8_decode.cuh; single-entry if (S > 0) do/while, split ae0/ae1 with
+      compile-time unconditional DecReg<K2, ALWAYS>, 3-scalar ClaimAhead, flat scalar Loader).
+    - patches/0085..0086 (Wave 9B): overlap prefill Engram I/O under TF_DSV41_PREFETCH_AHEAD=1
+      (engram_host.zig, forward_engram.zig, forward_prefill.zig, engram_io.zig,
+      engram_rows_linux.zig, engram_rows_test.zig; current-layer-first issueEngramFirst, deferred
+      next-segment Ahead via runWindow/ProfAhead, single-pass Host.shardIndexAll, Linux io_uring
+      full CQ drain with submit retry, and bounded 2-slot page-aligned staging-buffer recycling).
+    - patches/0087..0089 (Wave 9C): decode x3ld nexp clamp to min(P, Et) (block_moe.zig), x3ld
+      uids/members __ldcg guard behind u < cnt (x3ld.cu), and opt-in single-pass M <= 8 dense3 WK=4
+      4-CTA/SM kernels (qmm_frag.cuh, dense3_m8.cuh, dense3.cu, exl3_block_dense_m8.zig,
+      exl3_block_dense.zig, TF_DSV41_DENSE3_MINB4).
+    - patches/0090..0091 (Wave 9.1; drops Wave 9's regressed router_gemv 0090 trims, restoring Wave 8
+      router_gemv): bounded 8-thread Linux Engram FP8-to-BF16 LUT decode (engram_rows_linux.zig,
+      engram_dedup_test.zig; dedup and non-dedup paths, decode_share = 1024, 1 MiB stack, inline
+      fallback, strictly bit-exact) and skipping redundant issueEngramFirst when Ahead already
+      prefetched the next in-slice prefill segment (forward_prefill.zig, forward_engram.zig).
+
+  Wave 10A–10D prefill, collective, Engram, and decode engine optimizations (patches/0092..0106):
+    All fifteen patches are 100% original clean-room Apache License 2.0 work in this repository (zero
+    third-party code and zero AGPL-3.0-only code; no new third-party notices required):
+    - patches/0092..0094 (Wave 10A): x3gm_fp8_dn_v2 balanced WM=2 split, decoupled 2-stage pipeline,
+      L2-cached w2 loads, and hoisted sv0; pfdense_fp8 and rot_quant K-loop cvta removal, 32-bit
+      FastLanes unpack, BM=256 decode scheduling, packed e4m3x2.f32, and merged x3gm_rot_quant xs
+      preload; and opt-in FP16-accum FP8 MMA kernels with periodic FP32 flush (TF_DSV41_FP8_ACC16,
+      default OFF).
+    - patches/0095..0097 (Wave 10B): roce_bulk 4-slot 1 MiB pipeline, 16-CTA grid, overlapped
+      self-copy, single-thread mark_consumed fence, and proxy CPU pinning; 512-thread
+      mhc_pf::site_finish_kernel with prefetch and L2-pinned fn (98,752 B dynamic SMEM); and opt-in
+      per-row FP8 E4M3FN split mHC collectives (TF_DSV41_MHC_PF_FP8_COMM, default OFF).
+    - patches/0098..0100 (Wave 10C): interleaved 64-byte-aligned Engram RecordMap slots with
+      prefetch and shard-only FastMod hashing; lazy persistent WorkerPool, radix sort, galloping
+      pass-2 lookup, SIMD E4M3FN-to-BF16 decode, and fused dedup settle; and io_uring depth probe
+      (4096 -> 1024 -> 256) plus async bulk Gate.issue offload.
+    - patches/0101..0106 (Wave 10D): x3ld reverse-ID (shared-first LPT) scheduling, PD=2 at R=1 on
+      sms >= 128, x3ld_epi parity fixes (PD=2 forwarding, K2 > 8 clamp, ucount guard, LPT order,
+      float4/half4 I/O; TF_DSV41_X3LD_EPI remains default OFF), explicit TF_DSV41_DENSE3_MINB4
+      precedence over LIN2_CLUSTER at M <= 8 (default OFF), bounded mhc_cuda parallel tail waiters,
+      and adaptive non-fused x3ld gate/up split-K scaling at R >= 8 on sms >= 128.
+
+  Wave 10.1 Zig-only CPU-affinity fixes (patches/0107..0108):
+    Both patches are 100% original clean-room Apache License 2.0 work in this repository (zero
+    third-party code and zero AGPL-3.0-only code; no new third-party notices required):
+    - patches/0107: exclude both roce_cpu and resolved TF_TP_PLAN_PIN when selecting the
+      roce_bulk proxy CPU (planlink.bestCpuAvoiding/bestCpuFrom, roce_bulk_session.selectBulkCpu;
+      leaves bulk unpinned when fewer distinct/higher-capacity CPUs are available).
+    - patches/0108: restore Linux Engram WorkerPool CPU affinity at worker entry to the saved
+      pre-pin allowed mask (or current mask) minus recorded plan/roce/bulk pinned cores when at
+      least two CPUs remain (platform/cpu_affinity.zig via sys, engram_work.zig; no-op off Linux).
+
+  Wave 11 Unified GPU-free engine patches (patches/0109..0119):
+    All 11 patches are 100% original clean-room Apache License 2.0 work in this repository (zero
+    third-party code and zero AGPL-3.0-only code; no new third-party notices required; zero new
+    environment variables):
+    - patches/0109: clear recorded cpu_affinity pinned .roce/.bulk roles in Session.open errdefer
+      unwinds (zig/src/fabric/tp/tp.zig), matching Session.close and openRoce inline rollbacks.
+    - patches/0110..0112 (Wave 11A): default-ON bit-exact EXL3 FP8 prefill GEMM optimizations —
+      x3gm_fp8_gu_v2 L2-cached cp16z weights + spill elimination (0110), pfdense_fp8 extracted
+      unpack header (pfdense_fp8_dec.cuh) + flat FastLanes/FastStrip + interleaved DecStep +
+      st.global.cs for outputs >= 128 MiB (0111), and x3gm_fp8_dn_v2 wide BM=128 BN=256 K_STEP=128
+      path (x3gm_fp8_dn256.cuh) for K2 in {3..8} + folded K2=10 loop (0112).
+    - patches/0113..0116 (Wave 11B): attn_pf bit-exact pf_deq2_ue8m0 + 4-barrier softmax +
+      swizzled epilogue (0113, gated by TF_DSV41_ATTN_PF_CUDA), 512-thread Q-in-regs double-
+      buffered attn_pf at 87,296 B dynamic SMEM (0114, gated by TF_DSV41_ATTN_PF_CUDA), native
+      CUDA tf_dsv41_stream_topk_rb4 streaming top-k indexer (0115, gated by
+      TF_DSV41_ATTN_PF_CUDA=1 && TF_DSV41_STREAM_RB=4), and default-ON bit-exact
+      top_positions_kernel SMEM key cache (42,016 B <= 49,152 B) + skip/early-exit radix (0116).
+    - patches/0117..0119 (Wave 11C): default-ON bit-exact roce_bulk 8-slot ring + dedicated per-
+      peer RC ack QP + cache-line-separated ctrl words + unrolled copies (0117), default-ON
+      bit-exact mhc_pf::site_finish_kernel coalesced fn loads + rotated prefetch + balanced warps
+      + fused POST=1 store_tile (0118), and opt-in fused per-row FP8 E4M3FN quant/dequant TP=2
+      all-gather roce_all_gather_fp8_bf16 (0119, gated by TF_DSV41_MHC_PF_FP8_COMM, default OFF).
+
+  Wave 12 Unified GPU-free engine patches (patches/0120..0127):
+    All 8 patches are 100% original clean-room Apache License 2.0 work in this repository (zero
+    third-party code and zero AGPL-3.0-only code; no new third-party notices required; zero new
+    environment variables):
+    - patches/0120..0121 (Wave 12A): revert patch 0114 (512-thread Q-in-regs attn_pf) back to
+      0113's 256-thread / 88,832 B attn_pf while retaining the seven inline PTX helpers still
+      used by attn_pf_stream.cuh (0120, gated by TF_DSV41_ATTN_PF_CUDA), and refresh
+      top_positions_kernel's sm_121 .usage record to live nvcc 13.0.88 measurements (50 regs,
+      42,016 B static SMEM, bound 1024) in dsv41_pending_2.zig and measurements/deepseek_b_132.zig
+      (0121).
+    - patches/0122..0124 (Wave 12B): default-ON bit-exact EXL3 FP8 prefill GEMM and rot_quant
+      optimizations — x3gm_fp8_dn_v2 live-range trim + FastMap single-subtract modulo + K2 in
+      {3,4} decode specialization cutting spills from 8/8/220 B to 8/4/4 B (0122), x3gm_fp8_gu_v2
+      running-pointer double-buffered x3gm_fp8_gu128.cuh path with 4-phase interleaved decode at
+      0/0/0 spills (0123), and fused register-cached pair rot_quant fast path (rot_quant_fast.cuh,
+      K <= 5120, 2 barriers) for x3gm_rot_quant_e4m3_bf16 and pfd_rot_quant2_e4m3 (0124).
+    - patches/0125..0127 (Wave 12C): default-ON bit-exact roce_reduce_scatter_f32 running-pointer
+      fix eliminating its 80/20/20 B stack spill (0125), opt-in fused per-row FP8 E4M3FN
+      quant/dequant TP=2 all-gather tp_mailbox_gather_fp8_bf16 in zig/src/fabric/tp/mailbox.cu
+      (0126, gated by existing TF_DSV41_MHC_PF_FP8_COMM, default OFF; requires rebuilding
+      tp_mailbox.fatbin on bare-metal builds), and reuse of common/cp_async.cuh ld_nc /
+      ld_nc_evict wrappers in mhc_pf_fused.cuh and roce_bulk_fp8.cuh (0127).
+
+  Wave 12.1 Unified GPU-free engine patches (patches/0128..0129):
+    Both patches are 100% original clean-room Apache License 2.0 surgical reverts in this
+    repository (zero third-party code and zero AGPL-3.0-only code; no new third-party notices
+    required; zero new environment variables; zero .zig or mailbox.cu changes):
+    - patches/0128: revert patch 0113 in zig/kernels/cuda/deepseek_v41/attn_pf.cuh back to
+      pre-0113 256-thread / 88,832 B attn_pf while retaining the seven shared inline PTX helpers
+      (pf_ftid, pf_lds32, pf_ldsf32, pf_sts32, pf_stsf32, pf_sts64, pf_sts128) still called by
+      attn_pf_stream.cuh (0115), gated by existing TF_DSV41_ATTN_PF_CUDA (strictly bit-exact;
+      reclaims +723.98 ms / +18.54% sm_121 tf_dsv41_attn_pf_comp regression).
+    - patches/0129: partially revert patch 0124 in zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
+      only, restoring tf_dsv41_x3gm_rot_quant_e4m3_bf16 to 40 regs / 32 B static SMEM / 0-0-0
+      spills (6 CTAs/SM at 256 threads; strictly bit-exact; reclaims +330.13 ms / +30.56% sm_121
+      regression), while keeping rot_quant_fast.cuh and pfdense_fp8.cuh intact for
+      tf_dsv41_pfd_rot_quant2_e4m3 (-10.00 ms).
+
+  Wave 13 Unified GPU-free engine patches (patches/0130..0138):
+    All 9 patches are 100% original clean-room Apache License 2.0 work in this repository (zero
+    third-party code and zero AGPL-3.0-only code; no new third-party notices required; zero new
+    environment variables; zero mailbox.cu changes — patch 0126 stays in 0001..0138, so
+    pre-Wave-12 bare-metal builds must rebuild tp_mailbox.fatbin while Wave 12/12.1 hosts can
+    reuse it; verified as part of Unified Wave 14 on 2x DGX Spark sm_121 and 2x NVIDIA RTX PRO 6000
+    Blackwell Max-Q sm_120; sm_90 remains unverified):
+    - patches/0130..0131 (Wave 13A): fuse wo_a.0..3 rot_quant_e4m3 into the attn_pf_{comp,swa}
+      epilogue with zero extra SMEM (88,832 B dynamic) when existing TF_DSV41_ATTN_PF_CUDA and
+      TF_DSV41_PF_DENSE_FP8 are enabled on eligible shapes (0130); add native CUDA dual-RMSNorm
+      tf_dsv41_attn_rms2 (128t, 0 B SMEM) in dsv41_attn replacing Triton AOT _rms2 when
+      TF_DSV41_ATTN_PF_CUDA is enabled and KA/KB are divisible by 8 (0131).
+    - patches/0132..0134 (Wave 13B): widen dsv41_rg::route_tc_kernel to 64x128x64 (256t, 49,152 B
+      XOR-swizzled static SMEM, cp.async.cg double-buffered, router_tc_chunk=8064 under existing
+      TF_DSV41_RG_TC) and vectorize dsv41_rg::select_row_kernel (8 warps/CTA, 256t, 0 barriers,
+      float4 loads) with 0 B VRAM delta (0132); fuse FP32 swiglu into sh.w2
+      tf_dsv41_pfd_swiglu_rot_quant_e4m3 in pfdense_k10 under existing TF_DSV41_PF_DENSE_FP8,
+      omitting L.sh.act allocation (0133); lower pfdense_fp8 cs_out threshold from 128 MiB to
+      16 MiB when 0 < L2 <= 24 MiB, keeping 128 MiB otherwise or when unknown (0134).
+    - patches/0135..0138 (Wave 13C): exact u128 area-balanced IDX_SPLIT cut in
+      idx_split.Cut.of(n, start) (0135, including test-only Defect.cutOff tmp resize in
+      idx_split_oracle_test.zig); widen roce_bulk grid 16 -> 32 CTAs (power-of-two,
+      kClasses 5 -> 6, local occupancy-capped) with 128t/row Fp8GatherOp::stage, single named
+      4-warp bar.sync, and 1-pass register cache for K <= 5120 (0136); raise
+      roce_bulk_layout.default_slot_bytes from 1 MiB to max_slot_bytes (2 MiB) (0137); add
+      deterministic multi-CTA (G <= 48) 3-launch tf_dsv41_x3gm_plan_{hist,scan,scatter} (100,352 B
+      lazy scratch for pairs > 4096) plus warp-shuffle/SWAR 1-CTA plan_kernel fallback (0138).
+
+  Wave 14 Unified GPU-free engine patches (patches/0139..0145):
+    All 7 patches are 100% original clean-room Apache License 2.0 work in this repository (zero
+    third-party code and zero AGPL-3.0-only code; no new third-party notices required; zero new
+    environment variables; zero mailbox.cu changes — patch 0126 stays in 0001..0145, so
+    pre-Wave-12 bare-metal builds must rebuild tp_mailbox.fatbin while Wave 12/12.1/13 hosts can
+    reuse it; C10 wo_a -> wo_b pfd_rot_quant_e4m3 was intentionally skipped after exact DRAM
+    byte-math proof; verified on 2x DGX Spark sm_121 and 2x NVIDIA RTX PRO 6000 Blackwell Max-Q
+    sm_120; sm_90 remains unverified):
+    - patches/0139..0141 (Wave 14A): store shared-expert output L.sh.y as BF16 under existing
+      TF_DSV41_PF_DENSE_FP8 on eligible non-overlap (k == 1) FP8-combine shapes via
+      tf_dsv41_x3gm_combine_add_bf16_sy (0139, C7a, KL-gated, reusing pfdense_fp8.cuh OUT_BF16);
+      store shared-expert L.sh.g and L.sh.u as BF16 under existing TF_DSV41_PF_DENSE_FP8 when w1,
+      w2, and w3 are all FP8-eligible (k == 1) via tf_dsv41_pfd_swiglu_rot_quant_e4m3_bf16 (0140,
+      C7b, KL-gated); validate g/u/x8 strides and suh dtype/stride in pfdenseSwigluRotQuant and
+      2D row shapes in Seg.swigluProj (0141, Wave 13 polish, 0-ULP).
+    - patches/0142..0144 (Wave 14B): add shared plain FP8 m16n8k32 MMA helpers (common/fp8_mma.cuh)
+      and switch tf_dsv41_stream_topk_rb4 to FP8 MMA with per-(row, head) E4M3 QI quantization and
+      XOR-swizzled direct FP8 key staging under existing TF_DSV41_ATTN_PF_CUDA +
+      TF_DSV41_STREAM_RB=4 (0142, C8, KL-gated, 87,296 B dyn SMEM unchanged, BF16 #else preserved);
+      optimize attn_pf.cuh pf_store_rot_quant epilogue via cp16/cp8 suh prefetch into dead
+      PF_SM_KVBF, pf_swz512 XOR-swizzled PF_SM_Q, paired pf_rot128x2 sign-XOR butterflies, register
+      h_reg[16] cache with max.f16x2 reduction, and hoisted evict_pol store loop (0143, C1-opt,
+      0-ULP, inner K/V loop and 88,832 B dyn SMEM unchanged); add explicit __syncthreads() inside
+      CTA-uniform if (a.select) before aliasing as into tail_body in router_tc.cuh (0144, Wave 13
+      polish, 0-ULP).
+    - patches/0145 (Wave 14C): warp-specialize 2-tile ping-pong dsv41_mhc_pf::site_finish_kernel in
+      mhc_pf_fused.cuh (C9, 0-ULP, NB_PAIR=20 cutting dynamic barriers 42 -> 22 at 1 HW barrier,
+      rotating fw[2][3] mix warps 0..3, ping-pong DRAM loaders 4..7/8..11, collapse/sq_sum 12..15,
+      98,144 B <= 98,752 B contract SMEM, zero Zig/ABI changes).
+
+  Wave 14.1 Zig-only VL workspace fix (patches/0146):
+    100% original clean-room Apache License 2.0 work in this repository (zero third-party code and
+    zero AGPL-3.0-only code; zero new environment variables; zero .cu/mailbox.cu changes):
+    - patches/0146: sample non-FP8 fallback ceiling (fp8Below = min_rows - 1 = 127) in
+      forward_prefill_k4.planWorkspace (when image_rows < 0) and forward_prefill.planPrograms (plus
+      image_rows=0 when pf_overlap >= 2) so mixed <128-row VL k4 and 2K chunks keep s.ex.xg,
+      L.sh.act, and s.pf.xh bound and sized (0 B extra k4~ workspace under TF_DSV41_PF_WS_SHARE=1).
+
+  Wave 14.2 Zig-only AOT prefill tail scan fix (patches/0147):
+    100% original clean-room Apache License 2.0 work in this repository (zero third-party code and
+    zero AGPL-3.0-only code; zero new environment variables; zero .cu/mailbox.cu changes):
+    - patches/0147: scan 1-row short prefill tails across [1, sv.o.limit] in
+      aot_needs.enumeratePrefill before promptPasses so Wave 14 AOT bundles include every
+      high-context _dtopk variant (RATIO=1/2 MODE=0 and all four RATIO=1 MODE=2 mod-16/128
+      residues) under TF_DSV41_ATTN_PF_CUDA=1 + TF_DSV41_STREAM_RB=4 + TF_DSV41_INDEX_BOUND=1.
+
 MMLU (bench/data/mmlu200.jsonl)
   200 questions of the MMLU test set (Hendrycks et al., https://github.com/hendrycks/test), MIT License.
 

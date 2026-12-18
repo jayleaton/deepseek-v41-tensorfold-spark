@@ -12,7 +12,12 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import engine_settings  # noqa: E402
 
-PROFILES = ["prod-zig.env.example", "prod-zig-flash17.env.example"]
+PROFILES = [
+    "prod-zig.env.example",
+    "prod-zig-flash17.env.example",
+    "prod-zig-flash1214.env.example",
+    "prod-zig-rtx-pro6000-tp2.env.example",
+]
 
 
 def test_manifest_is_for_the_pinned_engine():
@@ -74,22 +79,26 @@ def test_family_bindings_list_their_alias_and_derived_names():
     }
 
 
-def test_manifest_lists_the_compute_lane_knob_group():
+def test_manifest_tracks_current_pin_and_drops_compute_lane():
     _, settings = engine_settings.manifest()
-    assert {"TF_DSV41_COMPUTE_LANE"} | {"TF_DSV41_COMPUTE_LANE_" + s for s in (
-        "WORKERS", "MAX_MS", "MAX_RESULT_TOKENS", "MAX_CALLS", "MEM_MB", "PYTHON", "CPUS")} <= settings
+    assert "TF_DSV41_COMPUTE_LANE" not in settings and "TF_DSV41_RUNNER" not in settings
+    assert {"TF_TP_LISTEN", "TF_TP_INBOX", "TF_TP_ROCE_BULK", "TF_RANK_SECRET_FILE",
+            "TF_CUDA_HOST_WFE", "TF_DSV41_VISION_ADDR", "TF_DSV41_PREDICTION"} <= settings
 
 
 @pytest.mark.parametrize("profile", PROFILES)
 def test_example_profiles_set_only_settings_the_pinned_engine_reads(profile):
     _, settings = engine_settings.manifest()
     text = (ROOT / "config" / profile).read_text()
-    names = set(re.findall(r"^((?:TF|TENSORFOLD|GLM53)_[A-Z0-9_]+)=", text, re.MULTILINE))
+    names = set(re.findall(r"^(?:export\s+)?((?:TF|TENSORFOLD|GLM53)_[A-Z0-9_]+)=", text, re.MULTILINE))
     assert names <= settings | engine_settings.RECIPE_NAMES, sorted(names - settings - engine_settings.RECIPE_NAMES)
     assert not engine_settings.legacy_messages(names)
     # The transport and serving settings arm E lost under their old names.
-    for name in ("TF_TP_ROCE_FAST", "TF_TP_MAILBOX_MAX_KB", "TF_TP_PLAN_LINK", "TF_TP_PLAN_PIN",
-                 "TF_TP_PLAN_TIMEOUT", "TF_DRAIN_S", "TF_SSE_KEEPALIVE_S", "TENSORFOLD_REQUEST_LOG"):
+    required = ["TF_TP_MAILBOX_MAX_KB", "TF_TP_PLAN_LINK", "TF_TP_PLAN_PIN",
+                "TF_TP_PLAN_TIMEOUT", "TF_DRAIN_S", "TF_SSE_KEEPALIVE_S", "TENSORFOLD_REQUEST_LOG"]
+    if profile != "prod-zig-rtx-pro6000-tp2.env.example":
+        required.append("TF_TP_ROCE_FAST")
+    for name in required:
         assert name in names
 
 
@@ -131,18 +140,12 @@ def engine_file(path):
 @pytest.mark.skipif(not os.environ.get("TENSORFOLD_SOURCE", "").startswith("/"),
                     reason="TENSORFOLD_SOURCE (an engine git checkout) not provided")
 def test_bootstrap_settings_before_the_digest_compare_are_common():
-    # RR10b-1: Session.open runs only Bootstrap.open before openBootstrapped agrees on Config.digest.
+    # RR10b-1: Session.open runs only Bootstrap.open before agreeing on Config.digest.
     tp = engine_file("zig/src/fabric/tp/tp.zig")
-    session = tp.split("pub fn open(s: *Session", 1)[1].split("pub fn openBootstrapped(", 1)[0]
-    calls = set(re.findall(r"\b([A-Za-z_][\w.]*)\(", session)) - {"open"}
-    assert "defer b.close();" in session  # runs at scope exit, not before the compare
-    assert calls == {"requested.resolved", "Bootstrap.open", "b.close", "s.openBootstrapped"}, sorted(calls)
-    agreed = tp.split("pub fn openBootstrapped(", 1)[1].split("b.agree(&cfg.digest()", 1)[0]
-    assert set(re.findall(r"\b([A-Za-z_][\w.]*)\(", agreed)) == {"requested.resolved"}
-    # The DeepSeek-V4.1 Engram preflight opens the bootstrap earlier; what it reads is shared by the pair identity.
-    preflight = engine_file("zig/src/families/deepseek_v41/engram_preflight.zig").split("\ntest ", 1)[0]
-    read = set(re.findall(r'"(TF_[A-Z0-9_]+)"', preflight))
-    assert read == {"TF_DSV41_ENGRAM_VALIDATE", "TF_DSV41_ENGRAM_DIR"} and not read & engine_settings.RANK_LOCAL
+    pre_agree = tp.split("pub fn open(s: *Session", 1)[1].split("b.agree(&cfg.digest()", 1)[0]
+    calls = set(re.findall(r"\b([A-Za-z_][\w.]*)\(", pre_agree)) - {"open"}
+    assert "defer b.close();" in pre_agree  # runs at scope exit, not before the compare
+    assert calls == {"requested.resolved", "Bootstrap.open", "b.close"}, sorted(calls)
     bootstrap = engine_file("zig/src/fabric/tp/bootstrap.zig")
     body = bootstrap.split("pub fn open(cfg: Config)", 1)[1].split("\n    }\n", 1)[0]
     assert set(re.findall(r"\bcfg\.(\w+)", body)) == engine_settings.BOOTSTRAP_FIELDS

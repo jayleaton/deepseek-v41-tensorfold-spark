@@ -38,7 +38,7 @@ context="$scratch/context"
 safe_command mkdir -p "$context/docker/zig/source"
 safe_command cp docker/zig/Dockerfile docker/zig/fetch-source.sh "$context/docker/zig/"
 safe_command mkdir -p "$context/scripts"
-safe_command cp scripts/safe_exec.py scripts/safe_quote.py scripts/safe_output.py scripts/redact.py scripts/safe_shell.sh scripts/watchdog_io.py "$context/scripts/"
+safe_command cp scripts/safe_exec.py scripts/safe_quote.py scripts/safe_output.py scripts/redact.py scripts/safe_shell.sh scripts/watchdog_io.py scripts/libproof.sh "$context/scripts/"
 safe_command touch "$context/docker/zig/source/.keep"
 safe_command mkdir -p "$context/patches"
 safe_command touch "$context/patches/.keep"
@@ -61,4 +61,9 @@ if [[ -n "${TENSORFOLD_SOURCE:-}" ]]; then
 fi
 build_args=(--build-arg "TENSORFOLD_REV=$rev" --build-arg "TENSORFOLD_REPO=$repo")
 [[ ${#series[@]} == 0 ]] || build_args+=(--build-arg "TENSORFOLD_PATCHES=$last" --build-arg "TENSORFOLD_TREE=$tree")
+[[ -z "${CUDA_SM:-}" ]] || build_args+=(--build-arg "CUDA_SM=$CUDA_SM")
+[[ -z "${ARCH:-}" ]] || build_args+=(--build-arg "ARCH=$ARCH")
+[[ -z "${ZIG_CPU:-}" ]] || build_args+=(--build-arg "ZIG_CPU=$ZIG_CPU")
+[[ -z "${ZIG_OPT:-}" ]] || build_args+=(--build-arg "ZIG_OPT=$ZIG_OPT")
+[[ -z "${NCCL_VERSION:-}" ]] || build_args+=(--build-arg "NCCL_VERSION=$NCCL_VERSION")
 safe_command docker build -f docker/zig/Dockerfile "${build_args[@]}" "$@" "$context"

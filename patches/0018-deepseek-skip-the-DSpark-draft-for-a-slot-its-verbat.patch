@@ -1,0 +1,477 @@
+From 068a84b8575d018463dc71ae2a5eb59747208303 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:04:01 +0700
+Subject: [PATCH 18/21] deepseek: skip the DSpark draft for a slot its verbatim
+ copy carries (TF_DSV41_COPY_SKIP_DRAFT)
+
+Port of #8046's bar to the dsv41 lookup planner: when a served copy's
+match holds >= 10 context tokens, copies >= min(asked, 6) tokens and is
+no single-token loop, the slot asks no DSpark pass for its window; a
+round where no slot asks runs no pass. Off by default. The skipped
+slot's committed rows reach its ring through the existing catch-up on
+the next ask; verification is unchanged.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ .../deepseek_v41/draft/copy_skip_test.zig     | 143 ++++++++++++++++++
+ zig/src/families/deepseek_v41/draft/draft.zig |   1 +
+ .../deepseek_v41/draft/lane_copy_skip.zig     |  14 ++
+ .../families/deepseek_v41/draft/lane_held.zig |  27 ++++
+ .../deepseek_v41/draft/lane_owner.zig         |   1 +
+ zig/src/families/deepseek_v41/draft/lanes.zig |  30 +---
+ .../families/deepseek_v41/draft/lookup.zig    |  41 ++++-
+ .../deepseek_v41/env_validate_test.zig        |   4 +-
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 11 files changed, 239 insertions(+), 25 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/draft/copy_skip_test.zig
+ create mode 100644 zig/src/families/deepseek_v41/draft/lane_copy_skip.zig
+ create mode 100644 zig/src/families/deepseek_v41/draft/lane_held.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 653275b28b..f0e8d0f665 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -383,6 +383,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_COEF_LATE` | tool, test | other |
+ | `TF_DSV41_CONTEXT` | tool, test | other |
+ | `TF_DSV41_COPY_DRAFTER` | tool, test | other |
++| `TF_DSV41_COPY_SKIP_DRAFT` | tool, test | other |
+ | `TF_DSV41_COPY_LOGISTIC` | tool, test | other |
+ | `TF_DSV41_CSA2_SGMM` | release, tool, test | other |
+ | `TF_DSV41_DECODE_TP_LANES` | tool | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index e103e8045d..f45f6f8bc2 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -371,6 +371,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TF_SLIDE_POCKET_DUMP` | A directory path without control characters, used as given; each lesson's read rows are written there for offline study. Unset or blank writes none |
+ | `TF_SLIDE_FORGET_FAIL` | Whole u32 fact index, zero off; only checked in a slide-test-hooks build |
+ | `TF_DSV41_COPY_DRAFTER` | DeepSeek-V4.1 on CUDA: exactly `0` or `1`; enables the lookup planner (regardless of `TF_DSV41_LOOKUP_PLAN`) with continuation-ranked band matching, adaptive doubling (`8 -> 15`), and expected-yield gating; refused when `TF_DSV41_LOOKUP` is blank or off; default off |
++| `TF_DSV41_COPY_SKIP_DRAFT` | DeepSeek-V4.1 on CUDA: exactly `0` or `1`; with the lookup planner, a served copy whose match holds at least 10 context tokens and copies at least `min(asked, 6)` tokens (no single-token loop) carries its slot's window without a DSpark draft pass; when no slot of a round asks, the pass is skipped; verification is unchanged; default off |
+ | `TF_QWEN35_CPU_THREADS` | Whole count 1 through 255 of CPU worker threads beside the engine thread; unset: the logical CPUs less one. The three `TF_QWEN35_CPU_*` settings are checked only by the `zig build native-cpu` binary |
+ | `TF_QWEN35_CPU_WINDOWS` | `0` or `1`; `1` admits verify windows of up to 16 rows on the CPU engine once its exactness check passes |
+ | `TF_QWEN35_CPU_TRACE` | `0` or `1`; `1` prints each one-token draw's top two logits and their margin on stderr |
+diff --git a/zig/src/families/deepseek_v41/draft/copy_skip_test.zig b/zig/src/families/deepseek_v41/draft/copy_skip_test.zig
+new file mode 100644
+index 0000000000..ae05a9c924
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft/copy_skip_test.zig
+@@ -0,0 +1,143 @@
++//! TF_DSV41_COPY_SKIP_DRAFT (PR #8046's bar): a verbatim copy carries its slot's window without a DSpark ask.
++const std = @import("std");
++const core_lanes = @import("lanes");
++const costs_mod = @import("costs.zig");
++const lookup = @import("lookup.zig");
++const twin_mod = @import("twin.zig");
++const lanes_mod = @import("lanes.zig");
++
++const gpa = std.testing.allocator;
++const t_ = std.testing;
++
++const block10 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
++const cont8 = [_]u32{ 20, 21, 22, 23, 24, 25, 26, 27 };
++
++test "copy skip: the bar takes a 10-token match and min(asked, 6) copied tokens, never a single-token loop" {
++    const h = block10 ++ cont8 ++ block10;
++    try t_.expect(lookup.skipsDrafter(&h, 10, 16, &cont8));
++    try t_.expect(lookup.skipsDrafter(&h, 10, 3, cont8[0..3])); // asked 3: three copied tokens are enough
++    try t_.expect(!lookup.skipsDrafter(&h, 9, 16, &cont8)); // one context token short
++    try t_.expect(!lookup.skipsDrafter(&h, 10, 16, cont8[0..5])); // a copy shorter than min(16, 6)
++    try t_.expect(!lookup.skipsDrafter(&h, 10, 0, &cont8));
++    try t_.expect(!lookup.skipsDrafter(h[0..9], 10, 16, &cont8)); // history shorter than the bar
++    const loop: [30]u32 = @splat(3);
++    try t_.expect(!lookup.skipsDrafter(&loop, 30, 16, loop[0..16]));
++    // a real match whose last ten tokens loop the anchor, or a copy that only repeats it
++    const tail = block10 ++ @as([12]u32, @splat(7));
++    try t_.expect(!lookup.skipsDrafter(&tail, 12, 16, &cont8));
++    try t_.expect(!lookup.skipsDrafter(&h, 10, 8, &@as([8]u32, @splat(10))));
++}
++
++test "copy skip: the planner marks a served verbatim copy only with skip_draft, and only at the asked context" {
++    var verify = [_]f64{ 42, 47, 52, 57, 62, 67, 72, 77, 82, 87, 92, 97, 102, 107, 112, 117 };
++    const c: costs_mod.Costs = .{ .verify = &verify, .draft = 5.6 };
++    var prompt: std.ArrayList(u32) = .empty;
++    defer prompt.deinit(gpa);
++    for (0..24) |i| try prompt.append(gpa, @intCast(100 + i));
++    try prompt.appendSlice(gpa, &.{ 1, 2 });
++    for (0..12) |i| try prompt.append(gpa, @intCast(100 + i)); // a 12-token verbatim match, 12 tokens follow it
++    for ([_]bool{ false, true }) |on| {
++        const pl = lookup.Planner.init(.{ .plan = true, .copy_drafter = true, .skip_draft = on }, &c, true);
++        var x = try lookup.Proposer.init(&pl, gpa, prompt.items, &.{});
++        defer x.deinit();
++        const p = x.proposer();
++        try t_.expect(lookup.Proposer.of(p) == &x);
++        try t_.expect(!x.skipsDraft(prompt.items.len)); // not asked yet
++        const ds = try p.propose(prompt.items, 15);
++        try t_.expect(x.req.kind == .lookup and ds.len >= 6 and ds[0] == 112);
++        try t_.expectEqual(on, x.skipsDraft(prompt.items.len));
++        try t_.expect(!x.skipsDraft(prompt.items.len + 1)); // another context: not this decision
++        p.round(@intCast(ds.len + 1), 0);
++        try t_.expect(!x.skipsDraft(prompt.items.len));
++    }
++    // no verbatim copy: DSpark drafts, nothing to skip
++    const pl = lookup.Planner.init(.{ .plan = true, .copy_drafter = true, .skip_draft = true }, &c, true);
++    var x = try lookup.Proposer.init(&pl, gpa, &.{ 5, 6, 7, 8, 9 }, &.{});
++    defer x.deinit();
++    _ = try x.proposer().propose(&.{ 5, 6, 7, 8, 9 }, 15);
++    try t_.expect(x.req.kind == .dspark and !x.skipsDraft(5));
++}
++
++const Outcome = struct {
++    out: [2][]u32,
++    passes: u64,
++    skips: u64,
++    fn deinit(o: Outcome) void {
++        for (o.out) |x| gpa.free(x);
++    }
++};
++
++/// Lanes over the twin: stream 0 repeats a span verbatim (lookup proposer); with `two`, stream 1 has no copies.
++fn run(skip: bool, sampling: ?core_lanes.Sampling, two: bool) !Outcome {
++    const t = try twin_mod.Twin.init(gpa, .{ .bigram = 12.0, .head = 0.0 }, 3);
++    defer t.deinit();
++    const d = try twin_mod.Drafter.init(gpa, t, 3);
++    defer d.deinit();
++    d.check_ring = true; // every pass reads exactly the committed rows: a skipped slot's ring caught up on resume
++    var c = try costs_mod.defaults(gpa, 64);
++    defer c.deinit(gpa);
++    for (c.verify, 0..) |*v, i| v.* = 20.0 + 0.01 * @as(f64, @floatFromInt(i));
++    c.draft = 5.6;
++    const x = try lanes_mod.Lanes.init(gpa, t.target(), d.pass(), c, .{ .shape = d.shape, .slots = 2 });
++    defer x.deinit();
++    const base = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
++    const serial_run = try t.serial(2, &base, 24, sampling, null);
++    defer gpa.free(serial_run);
++    var prompt: std.ArrayList(u32) = .empty;
++    defer prompt.deinit(gpa);
++    try prompt.appendSlice(gpa, &base);
++    try prompt.appendSlice(gpa, serial_run[0..16]);
++    try prompt.appendSlice(gpa, &base);
++    const pl = lookup.Planner.init(.{ .plan = true, .copy_drafter = true, .skip_draft = skip }, &x.policy.depth.costs, true);
++    var prop = try lookup.Proposer.init(&pl, gpa, prompt.items, &.{});
++    defer prop.deinit();
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    var cfg = try core_lanes.Config.init(gpa, try x.model(arena.allocator(), 64), 16, 15);
++    defer cfg.deinit(gpa);
++    var clock: core_lanes.fake.FixedClock = .{};
++    var e = core_lanes.Engine.init(gpa, &cfg, x.backend(), clock.clock());
++    defer e.deinit();
++    x.attach(&e);
++    var s0 = try core_lanes.Stream.init(gpa, .{ .id = "s0", .prompt = prompt.items, .max_new = 40, .sampling = sampling, .drafts = true, .proposer = prop.proposer() });
++    defer s0.deinit(gpa);
++    var s1 = try core_lanes.Stream.init(gpa, .{ .id = "s1", .prompt = &.{ 31, 7, 19, 2, 44, 13 }, .max_new = 40, .sampling = sampling, .drafts = true });
++    defer s1.deinit(gpa);
++    try e.addStream(&s0);
++    if (two) try e.addStream(&s1);
++    var steps: usize = 0;
++    while (e.activeCount() > 0) : (steps += 1) {
++        try e.step();
++        if (steps > 1000) return error.TooManySteps;
++    }
++    const all = [_]*core_lanes.Stream{ &s0, &s1 };
++    for (all[0..if (two) 2 else 1]) |s| {
++        const want = try t.serial(0, s.prompt(), 40, sampling, null);
++        defer gpa.free(want);
++        try t_.expectEqualSlices(u32, want, s.emitted());
++    }
++    return .{ .out = .{ try gpa.dupe(u32, s0.emitted()), try gpa.dupe(u32, s1.emitted()) }, .passes = d.passes, .skips = x.copy_skips };
++}
++
++test "copy skip: mixed-slot rounds stay exact, the copying slot asks no DSpark, its ring catches up when it resumes" {
++    for ([_]?core_lanes.Sampling{ null, .{ .temperature = 0.85, .top_p = 0.9, .top_k = 4, .seed = 42 } }) |sampling| {
++        const off = try run(false, sampling, true);
++        defer off.deinit();
++        const on = try run(true, sampling, true);
++        defer on.deinit();
++        try t_.expectEqual(@as(u64, 0), off.skips);
++        try t_.expect(on.skips > 0);
++        try t_.expect(on.passes <= off.passes);
++        for (off.out, on.out) |a, b| try t_.expectEqualSlices(u32, a, b);
++    }
++}
++
++test "copy skip: a round whose only slot copies runs no DSpark pass at all" {
++    const off = try run(false, null, false);
++    defer off.deinit();
++    const on = try run(true, null, false);
++    defer on.deinit();
++    try t_.expect(on.skips > 0);
++    try t_.expect(on.passes < off.passes);
++    try t_.expectEqualSlices(u32, off.out[0], on.out[0]);
++}
+diff --git a/zig/src/families/deepseek_v41/draft/draft.zig b/zig/src/families/deepseek_v41/draft/draft.zig
+index e09d10afc1..0a0d208225 100644
+--- a/zig/src/families/deepseek_v41/draft/draft.zig
++++ b/zig/src/families/deepseek_v41/draft/draft.zig
+@@ -56,4 +56,5 @@ test {
+     _ = lookup;
+     _ = hybrid_spark;
+     _ = @import("lookup_test.zig");
++    _ = @import("copy_skip_test.zig");
+ }
+diff --git a/zig/src/families/deepseek_v41/draft/lane_copy_skip.zig b/zig/src/families/deepseek_v41/draft/lane_copy_skip.zig
+new file mode 100644
+index 0000000000..690989f13c
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft/lane_copy_skip.zig
+@@ -0,0 +1,14 @@
++//! TF_DSV41_COPY_SKIP_DRAFT: a slot whose lookup copy passes the verbatim bar asks no DSpark pass for its window.
++const lanes = @import("lanes");
++const lookup = @import("lookup.zig");
++const ln = @import("lanes.zig");
++
++/// The next window is the copy alone: the engine's priced ask (windows.copyProposal's key) passed the bar.
++pub fn carries(x: *ln.Lanes, s: *lanes.Stream) bool {
++    const p = lookup.Proposer.of(s.proposer) orelse return false;
++    const cfg = x.engine_cfg orelse return false;
++    if (!p.planner.set.skip_draft or !s.drafts or cfg.max_copy == 0 or s.force.items.len > 0 or (cfg.root_copies and s.root_copy_miss)) return false;
++    const limit = @min(@as(i64, cfg.max_copy), s.draftRoom() - 1);
++    _ = p.proposer().propose(s.context.items, limit) catch return false;
++    return p.skipsDraft(s.context.items.len);
++}
+diff --git a/zig/src/families/deepseek_v41/draft/lane_held.zig b/zig/src/families/deepseek_v41/draft/lane_held.zig
+new file mode 100644
+index 0000000000..d0aaaf937a
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft/lane_held.zig
+@@ -0,0 +1,27 @@
++//! Backend.tree for the DeepSeek lanes: a stream's held drafts as host tokens and parents.
++const std = @import("std");
++const lanes = @import("lanes");
++const ln = @import("lanes.zig");
++
++/// The held drafts as host tokens: the main chain, then each sibling's root and its chain (gpa-owned).
++pub fn tree(ptr: *anyopaque, s: *lanes.Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
++    const x: *ln.Lanes = @ptrCast(@alignCast(ptr));
++    const st = x.state(s) orelse return error.UnknownStream;
++    if (st.n == 0) return .{ .count = 0 }; // no ask this round (the plain switch): the engine plans a plain window
++    const total = st.nodes();
++    const tokens = try gpa.alloc(u32, total);
++    errdefer gpa.free(tokens);
++    @memcpy(tokens[0..st.n], st.held[0..st.n]);
++    if (st.n_sib == 0) return .{ .count = total, .tokens = tokens };
++    const parents = try gpa.alloc(i32, total);
++    for (parents[0..st.n], 0..) |*q, i| q.* = @as(i32, @intCast(i)) - 1;
++    var at: usize = st.n;
++    for (st.sib_tokens[0..st.n_sib], st.sib_len[0..st.n_sib]) |toks, len| {
++        for (0..len) |i| {
++            tokens[at + i] = toks[i];
++            parents[at + i] = if (i == 0) -1 else @intCast(at + i - 1);
++        }
++        at += len;
++    }
++    return .{ .count = total, .tokens = tokens, .parents = parents };
++}
+diff --git a/zig/src/families/deepseek_v41/draft/lane_owner.zig b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+index 4d7ebe67a3..bcdecbda21 100644
+--- a/zig/src/families/deepseek_v41/draft/lane_owner.zig
++++ b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+@@ -47,6 +47,7 @@ pub fn init(gpa: std.mem.Allocator, target: iface.Target, pass: iface.Pass, pric
+     return x;
+ }
+ pub fn deinit(x: *ln.Lanes) void {
++    if (x.copy_skips > 0) std.log.scoped(.dsv41).info("copy skip: {d} slot windows carried by their verbatim copy without a DSpark ask", .{x.copy_skips});
+     for (x.by_slot) |st| if (st) |owner| x.drop(owner);
+     x.streams.deinit(x.gpa);
+     x.free.deinit(x.gpa);
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 37d32d994b..81218c10ea 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -85,6 +85,8 @@ pub const Lanes = struct {
+     by_slot: []?*St,
+     retired: [iface.max_slots]bool = @splat(false),
+     release_requested: [iface.max_slots]bool = @splat(false),
++    engine_cfg: ?*const lanes.Config = null, // `attach`'s engine: its copy windows (lane_copy_skip.zig)
++    copy_skips: u64 = 0, // TF_DSV41_COPY_SKIP_DRAFT: slot windows carried by their copy without a DSpark ask
+     pub const init = @import("lane_owner.zig").init;
+     pub const deinit = @import("lane_owner.zig").deinit;
+ 
+@@ -130,6 +132,7 @@ pub const Lanes = struct {
+     /// Put the DSpark depth in charge of the engine's rows, unless the core's measured allocator is opted in.
+     pub fn attach(x: *Lanes, e: *lanes.Engine) void {
+         if (!x.opts.lane_alloc) e.trim = x.policy.rows();
++        x.engine_cfg = e.cfg;
+     }
+     /// What the engine's Config reads of this model: 16 rows a slot, `batch_rows` a shared forward, the table's costs.
+     pub fn model(x: *Lanes, arena: Allocator, batch_rows: u32) !lanes.Model {
+@@ -481,7 +484,9 @@ pub const Lanes = struct {
+         var n: usize = 0;
+         for (requests) |r| {
+             const st = try x.get(r.stream);
+-            const asks_now = r.depth > 0 and !wide;
++            const carried = r.depth > 0 and !wide and @import("lane_copy_skip.zig").carries(x, r.stream);
++            x.copy_skips += @intFromBool(carried);
++            const asks_now = r.depth > 0 and !wide and !carried;
+             var at = st.len;
+             if (r.rows) |path| {
+                 if (r.start != st.base) return error.PositionMismatch;
+@@ -548,28 +553,7 @@ pub const Lanes = struct {
+         }
+     }
+ 
+-    /// The held drafts as host tokens: the main chain, then each sibling's root and its chain (gpa-owned).
+-    fn heldTree(ptr: *anyopaque, s: *Stream, gpa: Allocator) anyerror!?lanes.stream.Held {
+-        const x = self(ptr);
+-        const st = try x.get(s);
+-        if (st.n == 0) return .{ .count = 0 }; // no ask this round (the plain switch): the engine plans a plain window
+-        const total = st.nodes();
+-        const tokens = try gpa.alloc(u32, total);
+-        errdefer gpa.free(tokens);
+-        @memcpy(tokens[0..st.n], st.held[0..st.n]);
+-        if (st.n_sib == 0) return .{ .count = total, .tokens = tokens };
+-        const parents = try gpa.alloc(i32, total);
+-        for (parents[0..st.n], 0..) |*q, i| q.* = @as(i32, @intCast(i)) - 1;
+-        var at: usize = st.n;
+-        for (st.sib_tokens[0..st.n_sib], st.sib_len[0..st.n_sib]) |toks, len| {
+-            for (0..len) |i| {
+-                tokens[at + i] = toks[i];
+-                parents[at + i] = if (i == 0) -1 else @intCast(at + i - 1);
+-            }
+-            at += len;
+-        }
+-        return .{ .count = total, .tokens = tokens, .parents = parents };
+-    }
++    const heldTree = @import("lane_held.zig").tree;
+ 
+     /// Backend.held: the held chain's drafts as host tokens, the ones `verify` puts in a window's held rows.
+     fn heldChain(ptr: *anyopaque, s: *Stream, out: []u32) anyerror!void {
+diff --git a/zig/src/families/deepseek_v41/draft/lookup.zig b/zig/src/families/deepseek_v41/draft/lookup.zig
+index 0f18039587..8341cd9c35 100644
+--- a/zig/src/families/deepseek_v41/draft/lookup.zig
++++ b/zig/src/families/deepseek_v41/draft/lookup.zig
+@@ -24,6 +24,10 @@ pub const copy_span_slope: f64 = 0.25;
+ /// An image row's virtual id base: never a token to draft
+ pub const vbase: u32 = 1 << 24;
+ pub const max_rows = depth.slot_rows; // 16
++/// TF_DSV41_COPY_SKIP_DRAFT's verbatim bar (bare-engine lookup.rs): a match of this much context carries the window
++pub const skip_match: i64 = 10;
++/// ... with at least min(asked, skip_span) copied tokens
++pub const skip_span: usize = 6;
+ 
+ pub fn bandOf(length: i64) usize {
+     var b: usize = 0;
+@@ -33,10 +37,12 @@ pub fn bandOf(length: i64) usize {
+     return b;
+ }
+ 
+-/// TF_DSV41_LOOKUP_PLAN, TF_DSV41_COPY_DRAFTER, TF_DSV41_LOOKUP, TF_DSV41_LOOKUP_MIN, TF_DSV41_MAX_ROWS.
++/// TF_DSV41_LOOKUP_PLAN, _COPY_DRAFTER, _LOOKUP, _LOOKUP_MIN, _MAX_ROWS, _COPY_SKIP_DRAFT.
+ pub const Settings = struct {
+     plan: bool = false,
+     copy_drafter: bool = false,
++    /// a served copy past the verbatim bar (`skipsDrafter`) carries its window: no DSpark pass is asked for it
++    skip_draft: bool = false,
+     lookup: bool = true,
+     min_match: i64 = 4,
+     max_rows: i64 = max_rows,
+@@ -73,6 +79,7 @@ pub const Settings = struct {
+         s.plan = plan or s.copy_drafter;
+         s.min_match = try @import("sys").environment.read(i64, "TF_DSV41_LOOKUP_MIN", s.min_match);
+         s.max_rows = try @import("sys").environment.read(i64, "TF_DSV41_MAX_ROWS", default_max_rows);
++        s.skip_draft = try @import("sys").environment.read(bool, "TF_DSV41_COPY_SKIP_DRAFT", false);
+         return s;
+     }
+ };
+@@ -278,6 +285,22 @@ pub const SuffixIndex = struct {
+ 
+ pub const Kind = enum { serial, dspark, lookup };
+ 
++fn allAnchor(tokens: []const u32, anchor: u32) bool {
++    for (tokens) |t| if (t != anchor) return false;
++    return true;
++}
++
++/// PR #8046's bar: skip_match context, min(asked, skip_span) copied, no single-token loop of the anchor.
++pub fn skipsDrafter(history: []const u32, last_match: i64, asked: usize, copy: []const u32) bool {
++    if (last_match < skip_match or asked == 0) return false;
++    const bar: usize = @intCast(skip_match);
++    if (history.len < bar) return false;
++    const anchor = history[history.len - 1];
++    if (allAnchor(history[history.len - bar ..], anchor)) return false;
++    if (copy.len < @min(asked, skip_span)) return false;
++    return !allAnchor(copy, anchor);
++}
++
+ /// One request's drafting state (the lookup part).
+ pub const Request = struct {
+     index: SuffixIndex,
+@@ -289,6 +312,8 @@ pub const Request = struct {
+     alt_head: usize = 0,
+     doubled: bool = false,
+     kind: Kind = .serial,
++    /// the last window's copy carries it alone (Settings.skip_draft and `skipsDrafter`)
++    skip: bool = false,
+     band: usize = 0,
+     out: std.ArrayList(u32) = .empty,
+ 
+@@ -354,6 +379,7 @@ pub const Planner = struct {
+     pub fn window(p: *const Planner, r: *Request, left: i64, drafts: bool, eos: []const u32) ![]const u32 {
+         const room: i64 = @max(0, left - 1);
+         r.kind = .serial;
++        r.skip = false;
+         r.out.clearRetainingCapacity();
+         if (!drafts or room <= 0) return &.{};
+         if (p.set.lookup) {
+@@ -395,6 +421,7 @@ pub const Planner = struct {
+                     r.skipped[b] = 0;
+                     r.kind = .lookup;
+                     r.band = b;
++                    r.skip = p.set.skip_draft and skipsDrafter(r.index.tokens.items, length, count, ds[0..best.k]);
+                     return ds[0..best.k];
+                 }
+                 r.doubled = false;
+@@ -445,6 +472,18 @@ pub const Proposer = struct {
+         return .{ .ptr = x, .vtable = &vtable };
+     }
+ 
++    /// The stream's proposer when it is this planner's (null: another proposer, or none).
++    pub fn of(p: ?lanes.proposer.Proposer) ?*Proposer {
++        const q = p orelse return null;
++        return if (q.vtable == &vtable) self(q.ptr) else null;
++    }
++
++    /// Whether the copy asked over this `context` length carries the next window alone (no DSpark pass for it).
++    pub fn skipsDraft(x: *const Proposer, context_len: usize) bool {
++        const a = x.asked orelse return false;
++        return a.len == context_len and x.kept_k > 0 and x.req.kind == .lookup and x.req.skip;
++    }
++
+     const vtable: lanes.proposer.Proposer.VTable = .{ .propose = propose, .last_match = lastMatch, .priced = true, .round = round };
+ 
+     fn self(p: *anyopaque) *Proposer {
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index ab462564ba..170995c07d 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 98, 52, 34, 53 }, counts);
++    try t.expectEqual([4]usize{ 99, 52, 34, 53 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -154,6 +154,8 @@ test "DeepSeek strict env: every numeric refusal is named, not defaulted or clam
+     for ([_][]const u8{ "", "2", "on" }) |raw| try check("TF_DSV41_IDX_IOTA", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_PF_SCRATCH_ALIAS", raw, true);
+     for ([_][]const u8{ "2", "true", "on" }) |raw| try check("TF_DSV41_PF_SCRATCH_ALIAS", raw, false);
++    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_COPY_SKIP_DRAFT", raw, true);
++    for ([_][]const u8{ "2", "true", "on", "yes" }) |raw| try check("TF_DSV41_COPY_SKIP_DRAFT", raw, false);
+ }
+ 
+ test "DeepSeek strict env: layer ranges, row buckets, image, index split and rot fold modes refuse ignored tails" {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 97f79d8ec2..ecf48b85ef 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -8,6 +8,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_LOOKUP", .scope = .dsv41, .kind = .toggle, .trim = " \t", .forms = "0, 1, true, false, on, off, yes or no (any case); blank turns lookup drafts off" },
+     .{ .name = "TF_DSV41_LOOKUP_PLAN", .scope = .dsv41, .kind = .toggle, .trim = " \t", .forms = "0, 1, true, false, on, off, yes or no (any case)" },
+     .{ .name = "TF_DSV41_COPY_DRAFTER", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_COPY_SKIP_DRAFT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GM_V3", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_RG_TC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_OWN_PREFILL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

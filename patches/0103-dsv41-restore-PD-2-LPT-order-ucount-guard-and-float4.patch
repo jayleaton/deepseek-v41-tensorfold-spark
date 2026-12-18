@@ -1,0 +1,195 @@
+From 3c2a34727d68f077694fbb839d247173b0477faf Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:26:43 +0700
+Subject: [PATCH 103/106] dsv41: restore PD=2, LPT order, ucount guard, and
+ float4 I/O in x3ld_epi
+
+Opt-in TF_DSV41_X3LD_EPI=1 (default off) regressed R = 16 decode by +1.69..+1.79 ms because it lagged plain x3ld and exl3_experts on five fronts:
+1. block_moe hardcoded pd = 1 for both fused launches instead of forwarding pd_gu / pd_dn (leaving R = 2..16 without double-buffered weight prefetching).
+2. x3ld_epi.cu forwarded PD straight to ld_tiles without clamping K2 > 8 to PD = 1 (matching x3ld.cu), risking spills on K2 = 10/12 when PD = 2 is dispatched.
+3. epi_body issued speculative __ldcg(uids + u) and __ldcg(members + ...) before checking u >= cnt on exiting tail CTAs, and dispatched experts in ascending ID order (6.0 bpw shared expert last).
+4. MODE = 0 stored Z and read Z back with scalar float ops, and loaded svh_g/svh_u/suh_d and stored xd with scalar half ops (4x more LDG/STG).
+5. MODE = 1 loaded svh_d with scalar half ops and stored y with scalar float ops.
+
+Forward pd_gu / pd_dn from block_moe (the PD = 2 instances are already compiled and resolved; SK stays 4 for gate/up and 1 for down), clamp K2 > 8 to PD = 1, guard metadata loads behind uz >= cnt and map u = cnt - 1 - uz (preserving bijection on [0, cnt) for MODE = 0 ticket words and row indexing for MODE = 1), and vectorize Z/y to float4 plus half scales/xd via load4_h2f/store4_f2h (N % 128 == 0, n = blk * 128 + 4 * lane). Default behavior is unchanged (flag remains off), accumulation order is bit-exact, and no new symbols are added.
+---
+ zig/kernels/cuda/exl3_block/x3ld_epi.cu     | 73 ++++++++++++---------
+ zig/src/families/deepseek_v41/block_moe.zig | 16 ++---
+ 2 files changed, 50 insertions(+), 39 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/x3ld_epi.cu b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+index 79cdfa2896..ef8d87011a 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld_epi.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+@@ -12,6 +12,8 @@ using dsv41_x3ld::W;
+ using tf_exl3_experts::bf16r;
+ using tf_exl3_experts::fwht128;
+ using tf_exl3_experts::HAD_SCALE;
++using tf_exl3_experts::load4_h2f;
++using tf_exl3_experts::store4_f2h;
+ using tf_exl3_experts::store_out;
+ 
+ // The epilogue operands (one struct by value; the unused ones 0).
+@@ -36,39 +38,36 @@ __device__ __forceinline__ void gateup_block(const float* __restrict__ Z, int e,
+                                              half* __restrict__ xd, int p, int blk, int lane, int P, int N, int SK,
+                                              float limit, int act_mode) {
+     const int n = blk * 128 + 4 * lane;
+-    float gv[4], uv[4];
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) {
+-        float sg = 0.f, su = 0.f;
+-        for (int s = 0; s < SK; ++s) {
+-            sg += __ldcg(Z + ((size_t)(0 * SK + s) * P + p) * N + n + j);
+-            su += __ldcg(Z + ((size_t)(1 * SK + s) * P + p) * N + n + j);
+-        }
+-        gv[j] = sg;
+-        uv[j] = su;
++    float gv[4] = {0.f, 0.f, 0.f, 0.f}, uv[4] = {0.f, 0.f, 0.f, 0.f};
++    for (int s = 0; s < SK; ++s) {
++        const float4 zg = __ldcg(reinterpret_cast<const float4*>(Z + ((size_t)(0 * SK + s) * P + p) * N + n));
++        const float4 zu = __ldcg(reinterpret_cast<const float4*>(Z + ((size_t)(1 * SK + s) * P + p) * N + n));
++        gv[0] += zg.x; gv[1] += zg.y; gv[2] += zg.z; gv[3] += zg.w;
++        uv[0] += zu.x; uv[1] += zu.y; uv[2] += zu.z; uv[3] += zu.w;
+     }
+     fwht128(gv, lane);
+     fwht128(uv, lane);
++    float hg[4], hu[4], hd[4];
++    load4_h2f(svh_g + (size_t)e * N + n, hg);
++    load4_h2f(svh_u + (size_t)e * N + n, hu);
++    load4_h2f(suh_d + (size_t)e * N + n, hd);
+     float v[4];
+ #pragma unroll
+     for (int j = 0; j < 4; ++j) {
+         float act;
+         if (act_mode == 0) {
+-            float gg = fminf(bf16r(gv[j] * HAD_SCALE * __half2float(svh_g[(size_t)e * N + n + j])), limit);
+-            float uu = fminf(fmaxf(bf16r(uv[j] * HAD_SCALE * __half2float(svh_u[(size_t)e * N + n + j])), -limit),
+-                             limit);
++            float gg = fminf(bf16r(gv[j] * HAD_SCALE * hg[j]), limit);
++            float uu = fminf(fmaxf(bf16r(uv[j] * HAD_SCALE * hu[j]), -limit), limit);
+             act = bf16r(bf16r(gg / (1.f + expf(-gg))) * uu);
+         } else {
+-            float gg = fminf(gv[j] * HAD_SCALE * __half2float(svh_g[(size_t)e * N + n + j]), limit);
+-            float uu = fminf(fmaxf(uv[j] * HAD_SCALE * __half2float(svh_u[(size_t)e * N + n + j]), -limit), limit);
++            float gg = fminf(gv[j] * HAD_SCALE * hg[j], limit);
++            float uu = fminf(fmaxf(uv[j] * HAD_SCALE * hu[j], -limit), limit);
+             act = gg / (1.f + expf(-gg)) * uu;
+         }
+-        v[j] = act * __half2float(suh_d[(size_t)e * N + n + j]);
++        v[j] = act * hd[j];
+     }
+     fwht128(v, lane);
+-    half* o = xd + (size_t)p * N + n;
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
++    store4_f2h(xd + (size_t)p * N + n, v, HAD_SCALE);
+ }
+ 
+ // MODE 0: gate/up + gateup_epilogue; 1: down + down_combine (OutT the combine's output).
+@@ -81,7 +80,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+                                          int SK, int maxm, int slots, const Epi& a) {
+     static_assert(NT == 8, "a CTA's columns are one 128-column Hadamard block");
+     // ---- ld_kernel<CB, NT, PD, LO, HI, 0>, verbatim but for the Z store in MODE 1 ----
+-    const int u = blockIdx.z;
++    const int uz = (int)blockIdx.z;
+     const int MT = (maxm + 15) / 16;
+     const int mtile = blockIdx.y % MT;
+     const int split = (blockIdx.y / MT) % SK;
+@@ -89,11 +88,13 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+ 
+     const int cnt = __ldcg(ucount);
++    if (uz >= cnt) return;
++    const int u = cnt - 1 - uz;
+     const int e = __ldcg(uids + u);
+     const int m = mtile * 16 + threadIdx.x;
+     const int code = threadIdx.x < 16 && m < maxm ? __ldcg(members + u * maxm + m) : -1;
+     const int first = __ldcg(members + u * maxm + mtile * 16);
+-    if (u >= cnt || first < 0) return;
++    if (first < 0) return;
+ 
+     __shared__ int rows_sh[16];
+     __shared__ int last_sh[16];
+@@ -121,7 +122,8 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+ #define DSV41_X3LD_EPI_CASE(K2_)                                                                                  \
+     case K2_:                                                                                                    \
+         if constexpr (K2_ >= LO && K2_ <= HI)                                                                    \
+-            ld_tiles<CB, K2_, NT, PD, 0>(T, NTILES, kt0, per_warp, nt0, X, K, rows_sh, stage, lane, acc);       \
++            ld_tiles<CB, K2_, NT, (((NT == 4 || NT == 8) && K2_ > 8) ? 1 : PD), 0>(                              \
++                T, NTILES, kt0, per_warp, nt0, X, K, rows_sh, stage, lane, acc);                                 \
+         else                                                                                                     \
+             __trap();                                                                                            \
+         break;
+@@ -159,15 +161,22 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+     __syncthreads();
+ 
+     if constexpr (MODE == 0) {
+-        // ---- Z as ld_kernel stores it ----
+-        for (int idx = threadIdx.x; idx < 16 * NT * 16; idx += W * 32) {
+-            const int row = idx / (NT * 16), col = idx % (NT * 16);
++        // ---- Z as ld_kernel stores it, vectorized by float4 in exact warp order (0 -> 1 -> 2 -> 3) ----
++        constexpr int N4 = NT * 4;
++        for (int idx4 = threadIdx.x; idx4 < 16 * N4; idx4 += W * 32) {
++            const int row = idx4 / N4, col = (idx4 % N4) * 4;
+             const int r = rows_sh[row];
+             if (r < 0) continue;
+-            float s = red[0][row][col];
++            float4 s = *reinterpret_cast<const float4*>(&red[0][row][col]);
+ #pragma unroll
+-            for (int w = 1; w < W; ++w) s += red[w][row][col];
+-            Z[(((size_t)mat * SK + split) * P + r) * N + nt0 * 16 + col] = s;
++            for (int w = 1; w < W; ++w) {
++                const float4 v = *reinterpret_cast<const float4*>(&red[w][row][col]);
++                s.x += v.x;
++                s.y += v.y;
++                s.z += v.z;
++                s.w += v.w;
++            }
++            *reinterpret_cast<float4*>(Z + (((size_t)mat * SK + split) * P + r) * N + nt0 * 16 + col) = s;
+         }
+         // ---- the last of the mats x SK CTAs of (u, tile, block): gateup_epilogue for the tile's rows ----
+         __threadfence();
+@@ -208,9 +217,11 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+                 v[j] = s;
+             }
+             fwht128(v, lane);
+-#pragma unroll
+-            for (int j = 0; j < 4; ++j)
+-                a.y[(size_t)p * N + n + j] = v[j] * HAD_SCALE * __half2float(a.sv0[(size_t)ep * N + n + j]);
++            float svd[4];
++            load4_h2f(a.sv0 + (size_t)ep * N + n, svd);
++            *reinterpret_cast<float4*>(a.y + (size_t)p * N + n) = make_float4(
++                v[0] * HAD_SCALE * svd[0], v[1] * HAD_SCALE * svd[1],
++                v[2] * HAD_SCALE * svd[2], v[3] * HAD_SCALE * svd[3]);
+         }
+         // ---- a ticket per (row, block): the arrival of the row's last live slot combines it ----
+         __threadfence();
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index edc8d9e75e..83b47e69b1 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -287,16 +287,16 @@ pub fn moe(e: *E, L: u32) !void {
+         const mt = std.math.divCeil(i64, n, 16) catch unreachable;
+         const ticket = try e.buf("{s}.epi", .{sc}, .i32, &.{@max(nexp * mt * @divExact(I, 128), n * @divExact(D, 128))});
+         try e.ext("tf_dsv41_x3ld_epi_v1.gateup", &.{
+-            xg,          xu,          tp_g,         tp_u,            k2_g,            k2_u,        uids,        ucount,
+-            members,     z,           .{ .i = 2 },  .{ .i = D },     .{ .i = I },     .{ .i = P }, .{ .i = 4 }, .{ .i = slots },
+-            .{ .i = 2 }, .{ .i = 8 }, .{ .i = 1 },  .{ .i = gu[0] }, .{ .i = gu[1] }, pick,        svh_g,       svh_u,
+-            suh_d,       xd,          .{ .i = Et }, limit,           .{ .i = 1 },     ticket,
++            xg,          xu,          tp_g,            tp_u,            k2_g,            k2_u,        uids,        ucount,
++            members,     z,           .{ .i = 2 },     .{ .i = D },     .{ .i = I },     .{ .i = P }, .{ .i = 4 }, .{ .i = slots },
++            .{ .i = 2 }, .{ .i = 8 }, .{ .i = pd_gu }, .{ .i = gu[0] }, .{ .i = gu[1] }, pick,        svh_g,       svh_u,
++            suh_d,       xd,          .{ .i = Et },    limit,           .{ .i = 1 },     ticket,
+         });
+         try e.ext("tf_dsv41_x3ld_epi_v1.down", &.{
+-            xd,          xd,          tp_d,         tp_d,            k2_d,            k2_d,        uids,        ucount,
+-            members,     z,           .{ .i = 1 },  .{ .i = I },     .{ .i = D },     .{ .i = P }, .{ .i = 1 }, .{ .i = slots },
+-            .{ .i = 2 }, .{ .i = 8 }, .{ .i = 1 },  .{ .i = dn[0] }, .{ .i = dn[1] }, pick,        svh_d,       y,
+-            cw,          out,         .{ .i = Et }, ticket,
++            xd,          xd,          tp_d,            tp_d,            k2_d,            k2_d,        uids,        ucount,
++            members,     z,           .{ .i = 1 },     .{ .i = I },     .{ .i = D },     .{ .i = P }, .{ .i = 1 }, .{ .i = slots },
++            .{ .i = 2 }, .{ .i = 8 }, .{ .i = pd_dn }, .{ .i = dn[0] }, .{ .i = dn[1] }, pick,        svh_d,       y,
++            cw,          out,         .{ .i = Et },    ticket,
+         });
+         return;
+     }

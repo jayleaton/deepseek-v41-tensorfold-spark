@@ -1,0 +1,84 @@
+From e83babe3677825e9b4d44e0df59caf3e33db251e Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 23:51:46 +0700
+Subject: [PATCH 80/82] dsv41: wire DSpark main_proj to SM-aware dense3 helpers
+
+Replace hardcoded 48-SM E.dense3Eligible and dense.plan calls in dspark_emit.mainProj with E.dense3EligibleFor(..., e.sms()) and dense.planFor(..., e.sms()), matching block.upstream, block_fused.fusedRot, and block_prefill_moe.
+
+Leaves sms <= 48 verbatim identical and eliminates any eligibility mismatch between mainProj and block_fused. On the default 3-target DSpark shape (K=15360, N=5120), keep_even retains SK=8 at 188 SMs; non-default shapes (e.g. K=10240) scale SK on sms > 48 and size L.ds.z from the planned split count.
+---
+ zig/src/families/deepseek_v41/dspark_emit.zig |  4 +-
+ .../families/deepseek_v41/sm_plan_test.zig    | 38 +++++++++++++++++++
+ 2 files changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/dspark_emit.zig b/zig/src/families/deepseek_v41/dspark_emit.zig
+index 00fb0e7cbb..ed4e15120b 100644
+--- a/zig/src/families/deepseek_v41/dspark_emit.zig
++++ b/zig/src/families/deepseek_v41/dspark_emit.zig
+@@ -92,7 +92,7 @@ const Ds = struct {
+         const K: i64 = @as(i64, @intCast(d.cfg().dspark_targets.items().len)) * D;
+         if (e.o.format == .release_fp8) return @import("release_dense.zig").upstream(e, w, x, K, D, y);
+         const k2: i64 = try e.w.k2(w);
+-        if (e.o.r1 and E.dense3Eligible(K, D, k2)) {
++        if (e.o.r1 and E.dense3EligibleFor(K, D, k2, e.sms())) {
+             if (e.n <= dense.rows_max)
+                 return e.fused("ds_mp", &.{.{ .w = w, .x = x, .y = y, .k = @intCast(K), .n = @intCast(D) }});
+             const total = e.n;
+@@ -109,7 +109,7 @@ const Ds = struct {
+         }
+         const xh = try e.buf("L.{s}.xh", .{w}, .f16, &.{ e.n, K });
+         try e.ext("tensorfold_exl3_linear_v4.rot_in", &.{ x, try e.weight("{s}.suh", .{w}, .f16, &.{K}), xh });
+-        const pl = dense.plan(@intCast(K), @intCast(D));
++        const pl = dense.planFor(@intCast(K), @intCast(D), e.sms());
+         const st = dense.strides(@intCast(K), @intCast(k2));
+         const sk: i64 = @intCast(pl[0]);
+         try e.ext("tensorfold_exl3_linear_v4.linear", &.{
+diff --git a/zig/src/families/deepseek_v41/sm_plan_test.zig b/zig/src/families/deepseek_v41/sm_plan_test.zig
+index a17f6a0b3f..9a1d4a2c5e 100644
+--- a/zig/src/families/deepseek_v41/sm_plan_test.zig
++++ b/zig/src/families/deepseek_v41/sm_plan_test.zig
+@@ -307,6 +307,44 @@ test "x3ldGuSk: default 0 keeps SK=4 and scratch size, overrides scale gate/up a
+     try t.expect(seen_epi_gu);
+ }
+ 
++test "dspark_emit.mainProj uses SM-aware dense3EligibleFor and dense.planFor" {
++    const ds = @import("dspark_emit.zig");
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w = try widths(a);
++    try w.dense.put(a, "dspark.main_proj", 8);
++    const c: Config = .{};
++    // Default 3 targets (K=15360, N=5120): keep_even keeps SK=8 at both 48 and 188 SMs.
++    for ([_]i64{ 48, 188 }) |sms| {
++        const cs = try ds.emitIngestProj(a, &c, &w, .{ .sms = sms, .r1 = false }, 4, 0, "w.taps");
++        var seen = false;
++        for (cs) |call| if (std.mem.eql(u8, call.name, "tensorfold_exl3_linear_v4.linear")) {
++            seen = true;
++            try t.expectEqual(@as(i64, 8), call.args[11].arg.i);
++        };
++        try t.expect(seen);
++    }
++    // 2 targets (K=10240, N=5120): 48 SMs keeps SK=8, 188 SMs scales to SK=16 and sizes L.ds.z.
++    var c2 = c;
++    c2.dspark_targets = @TypeOf(c.dspark_targets).of(&.{ 38, 39 });
++    const cs48 = try ds.emitIngestProj(a, &c2, &w, .{ .sms = 48, .r1 = false }, 4, 0, "w.taps");
++    const cs188 = try ds.emitIngestProj(a, &c2, &w, .{ .sms = 188, .r1 = false }, 4, 0, "w.taps");
++    var sk48: i64 = 0;
++    var sk188: i64 = 0;
++    for (cs48) |call| if (std.mem.eql(u8, call.name, "tensorfold_exl3_linear_v4.linear")) {
++        sk48 = call.args[11].arg.i;
++    };
++    for (cs188) |call| if (std.mem.eql(u8, call.name, "tensorfold_exl3_linear_v4.linear")) {
++        sk188 = call.args[11].arg.i;
++    };
++    try t.expectEqual(@as(i64, 8), sk48);
++    try t.expectEqual(@as(i64, 16), sk188);
++    var bp: buffers.Plan = .{ .a = a };
++    try bp.add(cs188);
++    try t.expect(bp.sizes.get("L.ds.z").? >= 16 * 4 * 5120 * 4);
++}
++
+ test "PfDense.pickFor: 48-SM matches pick(), 188-SM re-prices wave efficiency and emitPrefill threads sms" {
+     const PfDense = @import("knob_types.zig").PfDense;
+     const bp = @import("block_prefill.zig");

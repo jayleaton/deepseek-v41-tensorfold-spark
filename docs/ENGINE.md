@@ -1,7 +1,83 @@
 # Native TensorFold engine
 
 The recipe builds unmodified upstream [TensorFold](https://github.com/ashhart/TensorFold) at the exact commit in
-[`config/tensorfold.rev`](../config/tensorfold.rev) (`f212eeabd`, on upstream `main`), fetched from
+[`config/tensorfold.rev`](../config/tensorfold.rev) (`1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`, tree
+`359ce1f32bcbc15b6f71529b8cb1f83e9dac9451` after patches `0001`–`0147`, including Wave 4B `0033`–`0035`, patch `0036`
+forwarding `-Dsm` into `dsv41_images.zig`, Wave 5A `0037`–`0038`, Wave 5D `0039`–`0045`, Wave 6A–6E `0046`–`0067`,
+clean-room Apache-2.0 Wave 7A–7C `0068`–`0075` (routed-MoE `x3gm_fp8` BF16 down/combine, fused `1x128` gateup E4M3
+quant, pipelined decode + opt-in `BM=128` `TF_DSV41_GM_FP8_V2`, opt-in bit-exact fused/row-sharded prefill mHC
+`TF_DSV41_MHC_PF_FUSED`/`TF_DSV41_MHC_PF_SPLIT`, `pfdense_fp8` `BM=256` + L2 weight caching + `pfd_rot_quant2_e4m3`,
+pre-sized `longpf.evenRows`, and opt-in `TF_DSV41_PF_KEEP_WS`), clean-room Apache-2.0 Wave 8A–8D `0076`–`0083`
+(parallel `router_gemv` select/group + SM-aware wide grid, opt-in `WK=4` split-K `TF_DSV41_ROUTER_SK`, plain `x3ld`
+expert-grouped grid, opt-in `TF_DSV41_X3LD_GU_SK`, SM-aware `dspark_emit.mainProj`, opt-in `dense3` non-power-of-two
+split-K / `min_tiles` `TF_DSV41_DENSE_NON_POW2_SK`/`TF_DSV41_DENSE_MIN_TILES`, opt-in native CUDA BF16 CSA2/SWA
+prefill attention `TF_DSV41_ATTN_PF_CUDA`, and `0083` Wave 8D `x3gm_fp8_*` spill fix replacing nested
+non-`__forceinline__` lambdas and tightening live registers with zero new env flags), clean-room Apache-2.0
+Wave 9A–9C & 9.1 `0084`–`0091` (`x3gm_fp8` `kloop` `undef` `ae0` PHI elimination + `ClaimAhead`/`Loader` scalarization,
+Engram current-layer-first + deferred prefill read-ahead via `shardIndexAll` and `io_uring` full CQ drain + bounded
+2-slot staging-buffer recycling under `TF_DSV41_PREFETCH_AHEAD=1`, decode `x3ld` `nexp` clamp to `min(P, Et)`, `x3ld`
+`uids`/`members` `__ldcg` guard behind `u < cnt`, opt-in `M <= 8` `dense3` `WK=4` 4-CTA/SM kernels
+`TF_DSV41_DENSE3_MINB4`, bounded 8-thread Linux Engram LUT decode across dedup and non-dedup paths, and skipping
+redundant `issueEngramFirst` when `Ahead` already prefetched the next in-slice segment — dropping Wave 9's regressed
+`router_gemv` fallback trims), clean-room Apache-2.0 Wave 10A–10D `0092`–`0106` (`x3gm_fp8_dn_v2` balanced `WM=2` +
+decoupled pipeline + L2-cached `w2`, `pfdense_fp8`/`rot_quant` K-loop `cvta` removal + 32-bit `FastLanes` unpack +
+packed `e4m3x2.f32`, opt-in FP16-accum FP8 MMA kernels `TF_DSV41_FP8_ACC16`, `roce_bulk` 4-slot 1 MiB pipeline +
+16-CTA grid + overlapped self-copy + pinned proxy, 512-thread `mhc_pf::site_finish_kernel` at `98,752 B` dynamic SMEM,
+opt-in per-row FP8 E4M3FN split mHC collectives `TF_DSV41_MHC_PF_FP8_COMM`, interleaved Engram `RecordMap` + shard-only
+`FastMod` hashing + lazy persistent `WorkerPool`/radix sort/SIMD decode/fused settle + `io_uring` `4096` depth probe +
+async bulk `Gate.issue`, and decode `x3ld` LPT reverse-ID dispatch + `PD=2` at `R=1` on `sms >= 128` + `x3ld_epi`
+parity fixes + explicit `TF_DSV41_DENSE3_MINB4` precedence over `LIN2_CLUSTER` at `M <= 8` + bounded `mhc_cuda` parallel
+tail waiters + adaptive non-fused `x3ld` gate/up `SK` at `R >= 8` on `sms >= 128`), clean-room Apache-2.0 Wave 10.1
+Zig-only CPU-affinity fixes `0107`–`0108` (`roce_bulk` proxy CPU selection avoids both `roce_cpu` and resolved
+`TF_TP_PLAN_PIN` with unpinned fallback when fewer cores remain, and Linux Engram `WorkerPool` restores the saved
+pre-pin allowed CPU mask minus recorded `plan`/`roce`/`bulk` pinned cores when at least 2 CPUs remain), clean-room
+Apache-2.0 Unified Wave 11 `0109`–`0119` (`Session.open` `errdefer` `clearPinned(.roce/.bulk)` fix, Wave 11A bit-exact
+`x3gm_fp8_gu_v2` L2-cached weights/spill removal + `pfdense_fp8` interleaved unpack + `x3gm_fp8_dn_v2` wide `BM=128`
+`BN=256` `K_STEP=128` path, Wave 11B `attn_pf` `pf_deq2_ue8m0` + 512-thread `Q`-in-regs `87,296 B` + native CUDA
+`tf_dsv41_stream_topk_rb4` gated by existing `TF_DSV41_ATTN_PF_CUDA` / `TF_DSV41_STREAM_RB=4` + bit-exact
+`top_positions_kernel` `42,016 B` static SMEM key cache, and Wave 11C `roce_bulk` 8-slot ring/dedicated ack QP/cache-line
+ctrl/unrolled copies + bit-exact `mhc_pf::site_finish_kernel` coalesced `fn` loads/balanced warps/42-barrier `POST=1`
+store + opt-in fused FP8 `roce_all_gather_fp8_bf16` under `TF_DSV41_MHC_PF_FP8_COMM`), clean-room Apache-2.0
+Unified Wave 12 `0120`–`0127` (Wave 12A revert of `0114` back to `0113` 256-thread / `88,832 B` `attn_pf` while keeping
+shared PTX helpers for `0115` + `top_positions_kernel` `sm_121` `.usage` refresh to `50r` / `42,016 B`, Wave 12B
+bit-exact `x3gm_fp8_dn_v2` live-range trim `8/8/220 -> 8/4/4 B` + running-pointer double-buffered `x3gm_fp8_gu128.cuh`
+`0/0/0` + register-cached `rot_quant_fast.cuh` `K <= 5120`, and Wave 12C bit-exact `roce_reduce_scatter_f32` spill
+removal + opt-in fused FP8 TP=2 mailbox all-gather `tp_mailbox_gather_fp8_bf16` under `TF_DSV41_MHC_PF_FP8_COMM`
+requiring `tp_mailbox.fatbin` rebuild on bare-metal builds + `common/cp_async.cuh` `ld_nc` wrapper reuse), clean-room
+Apache-2.0 Unified Wave 12.1 `0128`–`0129` (two bit-exact `sm_121` regression reverts with zero `.zig`/`mailbox.cu`
+changes: `0128` reverts `0113` in `attn_pf.cuh` back to pre-`0113` 256-thread / `88,832 B` while keeping the seven
+shared PTX helpers for `0115`, reclaiming `+723.98 ms` in `tf_dsv41_attn_pf_comp`; `0129` reverts `0124` in
+`x3gm_fp8_decode.cuh` only, restoring `tf_dsv41_x3gm_rot_quant_e4m3_bf16` to `40r` / `32 B` / `0-0-0` to reclaim
+`+330.13 ms` while keeping `rot_quant_fast.cuh` in `pfdense_fp8.cuh` for `pfd_rot_quant2_e4m3`), clean-room
+Apache-2.0 Unified Wave 13 `0130`–`0138` (Wave 13A `C1` fused `wo_a.0..3` `rot_quant_e4m3` in `attn_pf_{comp,swa}`
+epilogue at `88,832 B` dynamic SMEM under `TF_DSV41_ATTN_PF_CUDA` + `TF_DSV41_PF_DENSE_FP8` + `C2` native CUDA
+dual-RMSNorm `tf_dsv41_attn_rms2` `128t` / `0 B` SMEM under `TF_DSV41_ATTN_PF_CUDA`; Wave 13B `C3` `route_tc_kernel`
+`64x128x64` `256t` / `49,152 B` SMEM `cp.async.cg` double-buffered with `router_tc_chunk=8064` + 8-warp/CTA
+`select_row_kernel` `256t` + `C4` fused FP32 `swiglu` in `tf_dsv41_pfd_swiglu_rot_quant_e4m3` omitting `L.sh.act` +
+`C6b` `pfdense_fp8` `cs_out` threshold `128 -> 16 MiB` when `0 < L2 <= 24 MiB`; Wave 13C `C5` exact `u128`
+area-balanced `IDX_SPLIT` cut + `C6a` `roce_bulk` `32`-CTA grid / `128t`/row `Fp8GatherOp::stage` + `C6a-opt`
+`default_slot_bytes` `1 -> 2 MiB` + `C6c` deterministic multi-CTA `tf_dsv41_x3gm_plan_{hist,scan,scatter}` with
+`100,352 B` lazy scratch), and clean-room Apache-2.0 Unified Wave 14 `0139`–`0145` (Wave 14A `C7a` BF16 `L.sh.y` via
+`tf_dsv41_x3gm_combine_add_bf16_sy` + `C7b` BF16 `L.sh.g`/`L.sh.u` via `tf_dsv41_pfd_swiglu_rot_quant_e4m3_bf16` under
+existing `TF_DSV41_PF_DENSE_FP8` on eligible `k == 1` shapes, both KL-gated, + `pfdenseSwigluRotQuant` stride/`suh` and
+`Seg.swigluProj` row-shape validation `0141`; Wave 14B `C8` plain FP8 `m16n8k32` MMA in `tf_dsv41_stream_topk_rb4` via
+`common/fp8_mma.cuh` with per-`(row, head)` E4M3 `QI` quantization under existing `TF_DSV41_ATTN_PF_CUDA` +
+`TF_DSV41_STREAM_RB=4`, KL-gated, + `C1-opt` `0-ULP` `attn_pf.cuh` `pf_store_rot_quant` epilogue optimization with
+`cp16`/`cp8` `suh` prefetch, `pf_swz512`, `pf_rot128x2`, register `h_reg[16]`/`max.f16x2`, and hoisted `evict_pol` +
+`router_tc.cuh` explicit `__syncthreads()` before aliasing `as` in `if (a.select)` `0144`; Wave 14C `C9` `0-ULP`
+warp-specialized 2-tile ping-pong `dsv41_mhc_pf::site_finish_kernel` cutting dynamic barriers `42 -> 22` at `98,144 B`
+SMEM; `C10` `wo_a -> wo_b` `pfd_rot_quant_e4m3` intentionally skipped after exact DRAM byte-math proof), and
+clean-room Apache-2.0 Wave 14.1 `0146` (Zig-only VL workspace fix: plans non-FP8 `< 128`-row fallback roles `s.ex.xg`,
+`L.sh.act`, `s.pf.xh` in `planWorkspace` and `planPrograms`, plus `image_rows=0` under `PF_OVERLAP >= 2`, fixing
+`error.Unbound` on mixed multi-page vision PDFs under `TF_DSV41_BIAS_VL=1` + `GM_FP8=1` + `PF_DENSE_FP8=1` with `0 B`
+extra `k4~` workspace under `TF_DSV41_PF_WS_SHARE=1`), and clean-room Apache-2.0 Wave 14.2 `0147` (Zig-only AOT
+prefill tail scan fix: scans 1-row short prefill tails across `[1, limit]` in `aot_needs.enumeratePrefill` so high-context
+`_dtopk` `RATIO=1/2` `MODE=0` and all four `RATIO=1` `MODE=2` variants are enumerated under `TF_DSV41_ATTN_PF_CUDA=1` +
+`TF_DSV41_STREAM_RB=4` + `TF_DSV41_INDEX_BOUND=1`; zero new env flags; zero `.cu`/`mailbox.cu` changes — `0126` stays
+in `0001`–`0147` so pre-Wave-12 bare-metal builds must rebuild
+`tp_mailbox.fatbin`, while Wave 12/12.1/13 hosts can reuse it; verified on `2x DGX Spark` (`sm_121`) and
+`2x NVIDIA RTX PRO 6000 Blackwell Max-Q` (`sm_120`, `TP=2`, `300 W` cap; both summaries below), while `sm_90` remains
+unverified; historical notes below describe the earlier `f212eeabd` pin), fetched from
 [`config/tensorfold.repo`](../config/tensorfold.repo), and applies this recipe's patch series over it:
 [`patches/`](../patches/) `0001` to the number in [`config/tensorfold.patches`](../config/tensorfold.patches), in
 order, with `git am`. The result must be the engine tree in [`config/tensorfold.tree`](../config/tensorfold.tree), or
@@ -11,18 +87,227 @@ the upstream commit as `org.tensorfold.revision` and the tree as `org.tensorfold
 image whose labels differ from the two files. The older native export stays in `engine/zig` solely to preserve the
 existing generator/reference dependencies pending their equivalence audit.
 
+Wave 9.1 release polish promotes the verified engine defaults in the two example profiles while keeping the engine's
+own unset defaults unchanged: both [`config/prod-zig-rtx-pro6000-tp2.env.example`](../config/prod-zig-rtx-pro6000-tp2.env.example)
+and [`config/prod-zig-flash1214.env.example`](../config/prod-zig-flash1214.env.example) enable
+`TF_DSV41_ATTN_PF_CUDA=1` (float64 `KL(P||Q)` pass: `0.024992 <= 0.025` all, McNemar `p=0.155`, `0.001203` assistant,
+`100.000%` top-5 assistant), `TF_DSV41_GM_FP8_V2=1` (bit-identical to `TF_DSV41_GM_FP8`, no-op unless
+`TF_DSV41_GM_FP8=1`), `TF_DSV41_MHC_PF_FUSED=1`, `TF_DSV41_MHC_PF_SPLIT=1`, `TF_DSV41_PREFETCH_AHEAD=1`, and
+`TF_DSV41_STREAM_RB=4`, with `TF_DSV41_PF_OVERLAP=0`, `TF_DSV41_X3LD_EPI=0`, `TF_DSV41_ROUTER_SK=0`, and
+`TF_DSV41_X3LD_GU_SK=0` pinned explicitly. The `2x DGX Spark` profile also sets `TF_DSV41_PF_TBO=0`,
+`TF_TP_ROCE_CPU=auto`, and `TF_DSV41_PF_KEEP_WS=1` (`2,036 MiB`/rank retained at 4K default, `3,002 MiB`/rank at 8K
+in Wave 14 with opt-in FP8/TC [`−114 MiB` vs Wave 13, `−150 MiB` vs Wave 12.1]; safe at `TF_DSV41_POOL_TOKENS=1200000`
+with `~26 GiB` free/rank — disable before raising `POOL_TOKENS` to `4M` without checking headroom). In Wave 14, the
+`2x NVIDIA RTX PRO 6000 Blackwell Max-Q` (`sm_120`, `TP=2`) profile also promotes strictly bit-exact
+`TF_DSV41_MHC_DEFER_AT=0` after ABBA verification across every decode `calib` row count and `32K`/`200K` prefill.
+`TF_DSV41_PF_8K`, `TF_DSV41_DENSE3_MINB4`, lossy FP8 prefill flags (`TF_DSV41_GM_FP8`, `TF_DSV41_PF_DENSE_FP8`,
+`TF_DSV41_RG_TC`), `TF_DSV41_FP8_ACC16` (default OFF), `TF_DSV41_MHC_PF_FP8_COMM` (default OFF in both example profiles;
+verified opt-in on `2x DGX Spark` `sm_121` at `5,664.4 tok/s` @ `131K` with `65K` assistant KL `0.004405` and on
+`2x NVIDIA RTX PRO 6000 Blackwell Max-Q` `sm_120` at `17,481.2` srv @ `32K` / `17,436.8` srv @ `200K` [`17,697.3` srv
+with `DEFER_AT=0`], `64/64` exact `kl_long12k`, `kl_probe` `mean_KL=0.002431`), and `TF_DSV41_PF_KEEP_WS` on
+`2x NVIDIA RTX PRO 6000 Blackwell Max-Q` remain opt-in.
+
+## Verified Wave 14 Spark Results (`2x DGX Spark`, `sm_121`, `0001`–`0145`)
+
+Unified Wave 14 (`0001`–`0145` over upstream TensorFold `1ce28b9630`, tree `096ad4add119600369d4cfd25358fd254f95849a`,
+100% clean-room Apache-2.0 with zero AGPL-3.0-only code) was built with Zig `0.17.0` (`ReleaseFast`, `-Dsm=121`) and
+`nvcc 13.0.88` on `2x NVIDIA DGX Spark` (GB10, 48 SMs, 24 MiB L2, 121 GiB unified LPDDR5x/rank, dual-rail 200GbE
+ConnectX-7 RoCE v2, CUDA 13.3 forward compat, `DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw` + `1214` Engram):
+
+- **Contracts, `ptxas -v`, AOT & cluster health:** `tf-cuda-test kernel-contract-limits` (`sm_121`) passed
+  **`2,745 / 2,745`** (`FAIL=0`, `0` spills on all changed/new Wave 14 kernels); `aot-needs` passed `3/3` against the
+  Wave 6 union AOT bundle (`aot.json` MD5 `480601b7144d023157fd067012f2ece3`). Across all serving, `nsys`, KL, and
+  release-gate runs: **`bad=0 / ew=0 / errors=0`**, `VmSwap=0`, and **`31,551` Engram gate rounds / `0` failed**
+  (`4,621` core + `26,930` release gates).
+- **`speed.py` (`SLOTS=8, ROWS_CAP=64`, `auto/auto` CPU pinning, `2100 MHz` cap; receipts in [`results/wave14-spark/`](../results/wave14-spark/)):**
+  - Default `w14-win` (`TF_DSV41_MHC_PF_FP8_COMM=0`, `ATTN_PF_CUDA=1`, `STREAM_RB=4`, 8K FP8/TC prefill; [`w14-win-speed.json`](../results/wave14-spark/w14-win-speed.json) vs [`w13-win-speed.json`](../results/wave14-spark/w13-win-speed.json)): `8K`
+    **`4,239.2`** (`4,322.1` srv, `1.985 s`), `32K` **`5,367.8`** (`5,416.2` srv, `6.205 s`), `131K` **`5,407.5`**
+    (**`5,437.6`** srv, `24.606 s`, **`+3.21%`** vs Wave 13 / **`+29.46%`** vs Wave 9.1); `decode`
+    `101.41 / 53.91 / 48.47 tok/s` (code/mia/prose); `multi.4` `183.62 / 129.22 / 115.44`; `multi.8`
+    `239.92 / 182.04 / 160.59`; 8K workspace dropped `3,116 -> 3,002 MiB` allocated (**`−114 MiB`** exact from `C7a+C7b`).
+  - Opt-in `w14-fp8comm` (`TF_DSV41_MHC_PF_FP8_COMM=1`; [`w14-fp8comm-speed.json`](../results/wave14-spark/w14-fp8comm-speed.json) vs [`w13-fp8comm-speed.json`](../results/wave14-spark/w13-fp8comm-speed.json)): `8K` **`4,378.0`** (`4,465.9` srv, `1.915 s`), `32K`
+    **`5,600.9`** (`5,653.9` srv, `5.934 s`), `131K` **`5,664.4`** (**`5,697.4`** srv, `23.481 s`, **`+4.75%`** vs
+    `FP8_COMM=0`, **`+3.07%`** vs Wave 13, **`+35.61%`** vs Wave 9.1).
+  - **Decode `ms/rd`, `tok/rd`, and rep spread (`w13-win` vs `w14-win`):** `bench/speed.py` runs `decode` at `T=0`
+    (greedy) with a fresh per-run `--salt` variation tag (`a8a4605d` in W13 vs `849ecdf4` in W14), so each run and rep
+    follows a different 256-token trajectory with different DSpark acceptance (`tok/rd`) and adaptive draft length
+    (`drafted/rd`). Wave 14 (`0139`–`0145`) is prefill-only, and decode `calib` is flat (`v1/v8/v16/draft` `21.944 /
+    39.367 / 62.775 / 3.693 ms` vs W13 `21.905 / 40.174 / 63.095 / 3.761 ms`). The `mia` (`−4.19%`) and `prose`
+    (`−4.47%`) `tok/s` drops track lower salted `tok/rd` (`−4.81%` and `−5.85%`), while `code` rose `+6.03%` on `+5.20%`
+    `tok/rd`. Server per-round latency (`ms/rd = server.seconds * 1000 / server.rounds`) is lower in W14 on all three
+    domains (with `mia`/`prose` also reflecting slightly shorter adaptive draft windows; W12.1 control `ms/rd`: `38.83 /
+    31.20 / 30.56 ms/rd` at `3.981 / 1.600 / 1.529 tok/rd`):
+
+    | Domain | W13 `tok/s` (reps) | W14 `tok/s` (reps) | W13 `tok/rd` (reps, `acc`, `drafted/rd`) | W14 `tok/rd` (reps, `acc`, `drafted/rd`) | W13 `ms/rd` (reps) | W14 `ms/rd` (reps) |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+    | `code` | `95.64` (`94.78 / 96.50`) | `101.41` (`104.90 / 97.92`, `+6.03%`) | `3.633` (`3.556 / 3.710`, `0.691`, `3.81`) | `3.822` (`3.879 / 3.765`, `0.729`, `3.89`, `+5.20%`) | `38.29` (`37.78 / 38.79`) | `38.04` (`37.29 / 38.78`, `−0.65%`) |
+    | `mia` | `56.27` (`58.33 / 54.21`) | `53.91` (`53.58 / 54.24`, `−4.19%`) | `1.758` (`1.842 / 1.673`, `0.456`, `1.66`) | `1.673` (`1.684 / 1.662`, `0.425`, `1.59`, `−4.81%`) | `31.38` (`31.76 / 31.00`) | `31.17` (`31.57 / 30.78`, `−0.67%`) |
+    | `prose` | `50.74` (`53.19 / 48.29`) | `48.47` (`49.72 / 47.23`, `−4.47%`) | `1.547` (`1.631 / 1.463`, `0.378`, `1.44`) | `1.457` (`1.506 / 1.407`, `0.353`, `1.29`, `−5.85%`) | `30.59` (`30.78 / 30.40`) | `30.12` (`30.38 / 29.86`, `−1.54%`) |
+- **1:1 `nsys` `143,624`t cold prefill (`18,724` kernels, `0` throttle):** `w14-fp8comm` GPU kernel sum dropped
+  `26,326.69 -> 25,542.73 ms` (**`−783.96 ms` / `−2.98%`**, `99.45%` busy): `C8` `tf_dsv41_stream_topk_rb4`
+  `−336.11 ms` (`−24.68%`), `C7a+C7b` `−256.72 ms` (`combine_add_bf16_sy` `−106.63 ms`, `pfd_swiglu_rot_quant_e4m3_bf16`
+  `−55.75 ms`, `pfd_fp8_256_k12` `−82.10 ms`, `pfd_fp8_256_lanes_k10` `−12.24 ms`), `C1-opt` `−130.70 ms`, and `C9`
+  `−104.80 ms`. `w14-win` GPU kernel sum dropped `27,623.54 -> 26,790.37 ms` (**`−833.17 ms` / `−3.02%`**).
+- **KL & exactness gates (`C7a`, `C7b`, `C8`) — PASS:** Bit-exact core (`ATTN_PF_CUDA=0, FP8_COMM=0`) matched **`13/13`**
+  against Waves 4B–13 and `4/4` odd/multi-chunk. Autoregressive `21,343`t `long12k` greedy (`RB=4` vs `RB=2`) achieved
+  exact text match (`69` tokens, `aligned_top20_kl = 0.000161`). Dedicated `3 × 12,800`t `long12k` float64 `score-raw` KL
+  (`C8` isolated, `RB=4` vs `RB=2`) measured **`0.000939`** at `pos >= 8192` (`top5 100.00%`, `26×` below `0.025`). Full
+  `65,716 / 42,798`t float64 `score-raw` KL passed on all 9 pairs (`assistant_turn_mask <= 0.025`): `winref vs ref`
+  `0.004017`, `arm2/3 vs ref` `0.004043` (McNemar `p=0.290`), `arm4 vs arm3` **`0.004405`** (McNemar `p=0.086`),
+  `arm4 vs ref` `0.004910`.
+- **Release gates (`w14-win`, `SLOTS=32, ROWS_CAP=128`, `TF_DSV41_MHC_PF_FP8_COMM=0`) — ALL PASS:**
+  - `SLOTS=32` `multi x32` live: `code` **`325.08`** (`299.90` wall), `mia` **`253.51`** (`246.36` wall), `prose`
+    `224.02` (`218.26` wall); parallel tools **`5/5 PASS`**.
+  - `after128k` + `163K` needle: `183K` (`T=0.7`) **`5,286.0 / 5,314.9 tok/s`** (`34.5 s` TTFT), `270K` (`T=0.7`)
+    **`5,204.0 / 5,201.1 tok/s`** (`51.9 s` TTFT), `270K` (`T=0.0`) **`5,204.2 / 5,186.5 tok/s`**; `163K` cold needle
+    retrieval **`3/3 PASS`** (`exact=True` at depths `0.1 / 0.5 / 0.9`, `5,293.1 / 5,335.6 / 5,321.4 tok/s`).
+  - `BetterBench 0.6.1`: **`274/274` OK**; new cold-prefill records at all 6 depths (`2K` `2,728.4`, `8K` `4,459.8`,
+    `16K` `4,824.7`, `32K` `5,231.2`, `64K` `5,403.2`, `131K` **`5,386.0 tok/s`** in `17.865 s`); weighted decode
+    `77.0 tok/s` (`354 ms` TTFT p50, `78.3 ms` update p99); concurrency `c=32` **`153.8 agg tok/s`** (`77.5 s` wall).
+  - Vision multimodal (`scripts/vision/vision_encoder.py`): **`ALL_WAVE4A_CHECKS_PASSED`** (`CAT 111` cold `2.004 s`,
+    warm prefix-cache HIT `0.337 s` / `5.95×` faster, `DOG 999` isolated `1.152 s`).
+- **Unverified / excluded scope:** `sm_90` live build/benchmarks remain **`UNVERIFIED`**; `TF_DSV41_FP8_ACC16=1` and
+  `TF_DSV41_X3LD_EPI=1` remain excluded/off. Pre-Wave-12 bare-metal builds must rebuild `tp_mailbox.fatbin` (for patch
+  `0126`); Wave 12/12.1/13 hosts can reuse it.
+
+## Verified Wave 14 `sm_120` Results (`2x NVIDIA RTX PRO 6000 Blackwell Max-Q`, `TP=2`, `0001`–`0145`)
+
+Unified Wave 14 (`0001`–`0145` over upstream TensorFold `1ce28b9630`, tree `096ad4add119600369d4cfd25358fd254f95849a`)
+was built and verified on `2x NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition` (`sm_120`, `97,887 MiB` VRAM
+each, `300 W` cap, PCIe Gen5 x16 P2P NODE, `DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw`, `D = 5120`, `L = 40`,
+`TF_TP_WORLD=2`, `TF_COMM_BACKEND=mailbox`, `TF_DSV41_CONTEXT=1048576`, `nvcc 13.0`, `cuBLAS 13.6.0.2`, `NCCL 2.28.9`,
+CUDA Driver `610.57.04` / API `13.3`):
+
+- **Build & contracts (`sm_120`):** **`LIBPROOF PASS`**, `aot-needs` = **`495,426` programs / `107` variants** (`0`
+  missing; down from `108` as `0131` replaces Triton `_rms2` with native CUDA `tf_dsv41_attn_rms2`),
+  `kernel-contract-limits` (`sm_120`) = **`1,926 PASS / 0 FAIL / 2 RED`**, **`0 dsv41 stale`**.
+- **Headline prefill speed (`W14-full-8k` & `W14-fp8comm-8k`):**
+  - `W14-full-8k` (`ATTN=1, RB=4, 8K, FP8_COMM=0`): `5K` `12,437.3` srv (`0.437 s` TTFT), `8K` `12,985.5` srv
+    (`0.660 s` TTFT), `32K` **`17,007.1` srv / `16,764.9` wall** (`1.982 s` TTFT, **`+7.7%`** vs Wave 11 `15,792.6`,
+    **`+21.3%`** vs Wave 9.1 `14,018.1`), `200K` **`17,053.3` srv / `16,892.6` wall** (`12.301 s` TTFT, **`+9.6%`** vs
+    Wave 11 `15,556.9`, **`+24.7%`** vs Wave 9.1 `13,674.0`).
+  - `W14-fp8comm-8k` (opt-in `TF_DSV41_MHC_PF_FP8_COMM=1`): `5K` `12,547.8` srv (`0.432 s` TTFT), `8K` `13,460.1` srv
+    (`0.635 s` TTFT), `32K` **`17,481.2` srv / `17,226.5` wall** (`1.932 s` TTFT, **`+2.8%`** vs `W14-full-8k`,
+    **`+10.7%`** vs Wave 11, **`+24.7%`** vs Wave 9.1), `200K` **`17,436.8` srv / `17,264.7` wall** (`12.034 s` TTFT,
+    **`+2.2%`** vs `W14-full-8k`, **`+12.1%`** vs Wave 11, **`+27.5%`** vs Wave 9.1).
+  - ABBA with promoted `TF_DSV41_MHC_DEFER_AT=0` (`B1`/`B2` mean on `W14-fp8comm-8k`): `32K` **`17,505.6` srv**
+    (`+0.47%`), `200K` **`17,697.3` srv / `17,517.4` wall** (`11.86 s` TTFT, peak rep **`17,791.9` srv**).
+- **`0126` fused mailbox FP8 all-gather proof (`sm_120`):** `nsys` kernel trace on `W14-fp8comm-8k` (`8,314`-tok
+  prefill) confirms **`tp_mailbox_gather_fp8_bf16` executed `80` times** (`50.502 ms`, `631.3 µs` avg = `40` layers ×
+  `2` mHC collectives) with **`0` `quant_row_e4m3_kernel`** and **`0` `dequant_row_e4m3_kernel`** launches. In `32K`
+  eager profiling, `glue.mhc_swap` + `glue.mhc_gather_out` dropped from `298.91 ms` (Wave 11) / `296.94 ms`
+  (`W14-full-8k`) to **`209.47 ms`** (**`−87.47 ms` / `−29.5%`** vs `W14-full-8k`; **`−89.44 ms` / `−29.9%`** vs Wave
+  11), raising effective BF16 PCIe bandwidth from `45.77 GB/s` uni (`91.53 GB/s` bi) to **`64.73 GB/s` uni
+  (`129.46 GB/s` bi)** (`32.47 GB/s` uni / `64.93 GB/s` bi wire at `1.994×` compression).
+- **`32K` eager profile (`TF_DSV41_PROFILE`, `GRAPHS=0`, Rank 0) vs Wave 11:**
+  - Total `gpu_ms`: `W11-full-8k` `2,247.44 ms` (`1,987.51 ms` excl. Engram) → `W14-full-8k` `2,170.75 ms`
+    (**`1,835.78 ms`** excl. Engram, **`−151.73 ms` / `−7.6%`** vs W11) → `W14-fp8comm-8k` `2,065.34 ms`
+    (**`1,776.20 ms`** excl. Engram, **`−211.31 ms` / `−10.6%`** vs W11, `−59.58 ms` vs `W14-full-8k` excl. Engram).
+  - Key op deltas (`W11 8K` → `W14-full 8K` → `W14-fp8comm 8K`): `pfdense_v1.gemm_fp8 + gemm_fp8_pre` `443.24` →
+    `420.36` (`−5.2%`) → `425.31 ms`; `tf_dsv41_attn_cuda_v1.pf` `282.86` → `244.41` (`−13.6%`) → `249.77 ms`;
+    `glue.mhc_swap + glue.mhc_gather_out` `298.91` → `296.94` → **`209.47 ms`** (`−29.5%` / `−29.9%`);
+    `tf_dsv41_router_gemv_v2.route` `44.03` → **`19.21 ms`** (`−56.4%`) → `19.76 ms`; `_rms2` → `attn_cuda_v1.rms2`
+    `20.29` → **`2.01 ms`** (`−90.1%`) → `2.07 ms`; `glue.gm_plan` `17.95` → **`1.88 ms`** (`−89.5%`) → `1.95 ms`;
+    `tf_dsv41_attn_cuda_v1.stream_topk` `18.62` → **`14.79 ms`** (`−20.6%`) → `15.15 ms`;
+    `tf_dsv41_x3gm_v1.combine_add_bf16` `40.66` → **`33.43 ms`** (`−17.8%`) → `33.29 ms`;
+    `tf_dsv41_mhc_pf_v1.fused` `105.41` → **`101.31 ms`** (`−3.9%`) → `101.87 ms`;
+    `tf_dsv41_pfdense_v1.rot_quant2` `24.76` → **`20.59 ms`** (`−16.8%`) → `21.09 ms`; `glue.ix_gather` `6.05` →
+    **`2.85 ms`** (`−52.9%`) → `2.77 ms`; `glue.swiglu` → `+ swiglu_rot_quant` `4.25` → **`2.52 ms`** (`−40.7%`) →
+    `2.55 ms`.
+- **Quality & float64 `KL(P||Q)` gates — PASS:**
+  - `kl_probe.py` (`W14-base-4k` vs `W11-base-4k`): `298/299` (`99.7%`) top-1, `299/299` (`100.0%`) top-5,
+    `mean_KL = 0.000688`, `p95_KL = 0.001250`.
+  - `kl_probe.py` (`W14-fp8comm-8k` vs `W14-full-8k`): `238/240` (`99.2%`) top-1, `240/240` (`100.0%`) top-5,
+    `mean_KL = 0.002431`, `p95_KL = 0.014788`; `3/3` `sanity.py` greedy SHAs identical.
+  - `kl_long12k.py` (`12,222` tok, `C8` FP8 MMA `stream_topk_rb4`): **`64/64` (`100.0%`) top-1 exact** on all pairs
+    (`W14-full-8k` vs `W14-base-4k` `mean_KL = 0.000922`; `W14-fp8comm-8k` vs `W14-full-8k` `mean_KL = 0.002319`;
+    `W14-fp8comm-8k` vs `W14-base-4k` `mean_KL = 0.002243`).
+- **Workspace VRAM (`C7a+C7b`):** 8K prefill workspace dropped from `3,989 -> 3,467 MiB` (W11) to **`3,713 -> 3,191 MiB`**
+  (**`−276 MiB`**), runtime allocated **`3,152 -> 3,002 MiB`** (**`−150 MiB`**), `vram_ready = 86,996 MiB` (`−36 MiB`),
+  `fb_max = 90,244 / 90,248 MiB` (**`−152 / −148 MiB`**; ABBA `90,186 MiB`).
+- **Decode `calib` (ms, `min`) & `TF_DSV41_MHC_DEFER_AT=0` ABBA verdict:**
+  - `W14-full-8k`: `v1 7.351 / v2 8.234 / v4 9.386 / v8 12.080 / v12 14.560 / v16 16.565 / draft 1.198` (`dec.code`
+    `350.0`, `dec.mia` `175.1`).
+  - `W14-fp8comm-8k`: `v1 7.338 / v2 8.235 / v4 9.524 / v8 12.211 / v12 14.614 / v16 16.637 / draft 1.197` (`dec.code`
+    `380.5`, `dec.mia` `172.3`).
+  - ABBA `TF_DSV41_MHC_DEFER_AT=0` (`B` mean vs `A` mean on `W14-fp8comm-8k`): strictly bit-exact, wins every row count
+    (**`v1 7.296 [−0.86%] / v2 8.191 [−0.56%] / v4 9.396 [−0.47%] / v8 12.087 [−0.80%] / v12 14.534 [−0.60%] / v16 16.601 [−0.18%] / draft 1.191 [−2.38%]`**),
+    `32K 17,505.6 (+0.47%)`, `200K 17,697.3 (+0.20%)` — promoted to `TF_DSV41_MHC_DEFER_AT=0` in
+    [`config/prod-zig-rtx-pro6000-tp2.env.example`](../config/prod-zig-rtx-pro6000-tp2.env.example).
+
 ## The patch series
 
-Patches `0001`-`0072` are the DeepSeek-V4.1 engine the pair serves (G, `6c4eeccda`) that is not on upstream `main` yet: G's
-first-parent history over its upstream base `f212eeabd`, one patch per commit, each with its author. Two of those
-commits were merges of a side branch holding one commit each, whose diff is exactly that commit's; each is one patch
-carrying that commit's message, author and date, with a note that it came from a merge (`0013`, Flash-Next's compute
-binding in its family; `0010`, engine-owned reply bytes that survive every strip). As this work reaches upstream
-`main`, the pin moves forward and the series gets shorter. Applied to `f212eeabd`, `0001`-`0072` give tree
-`8ea3edd87`, which is the content of `6c4eeccda` except for 24 comment and notes lines in 6 files that named internal
-machines, tools and people (checkout `986206947`). `0073`-`0087` follow, then `0088`, `0089`, `0090`, `0091`, `0092`, `0093`, `0094` and `0095` (all
-below); the whole series gives tree `3dff1b16a`, and the checkout's last commit is `6782defbf` with the fixed
-committer `fetch-source.sh` uses.
+The current Unified Wave 14.2 stack applies [`patches/`](../patches/) `0001`–`0147` (`147` clean-room Apache-2.0 commits,
+zero AGPL-3.0-only code) onto upstream TensorFold [`config/tensorfold.rev`](../config/tensorfold.rev)
+(`1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`), producing the verified tree in
+[`config/tensorfold.tree`](../config/tensorfold.tree) (`359ce1f32bcbc15b6f71529b8cb1f83e9dac9451`):
+
+- **`0001`–`0032`:** Base `1214` Spark serving stack over `1ce28b9630` — EXL3 L2 eviction hints (`0001`), ported
+  `sm_121` `x3gm` v3 defaults / idle RoCE CQ skip / zero-spill `x3ld` / in-place `dense3` (`0002`–`0003`), L2-cached
+  `pfdense` trellis loads (`0004`), `IDX_SPLIT`/`IDX_IOTA`/rotation folds/lifetime-checked scratch (`0005`–`0008`),
+  priced copy-drafter & OpenAI `prediction` copy-drafting (`0009`, `0018`, `0022`), full-vocab Gumbel-max sampler
+  (`0010`, `0019`), dual-HCA `BulkChannel` RoCE (`0011`, `0029`), streaming top-k & BF16 TC router (`0012`, `0016`),
+  `SLOTS=32`/`ROWS_CAP=128` (`0017`, `0020`, `0026`–`0027`), E4M3 TC `pfdense_fp8` (`0021`), `1214` grounding markers,
+  logprobs, `score-raw`, CUDA `image_url` vision bridge, and image-aware prefix caching (`0023`–`0025`, `0028`,
+  `0030`–`0032`).
+- **`0033`–`0036` (Wave 4B):** Zero-spill `pfdense_fp8` L2 hints, 8K prefill workspace, E4M3 TC routed-MoE `x3gm_fp8`,
+  and `-Dsm` forwarding into `dsv41_images.zig`.
+- **`0037`–`0045` (Waves 5A / 5D):** Opt-in Engram decode dedup, tokenizer memo, `TF_TP_ROCE_CPU=auto`, JSON copy
+  line-number stripping, and CUDA/NVFP4 safety guards.
+- **`0046`–`0067` (Waves 6A–6E):** RoCE bulk/plan/graph polish and prefill/decode kernel refinements.
+- **`0068`–`0075` (Waves 7A–7C):** `x3gm_fp8` BF16 down/combine & `BM=128` `TF_DSV41_GM_FP8_V2`, fused/split prefill
+  mHC (`TF_DSV41_MHC_PF_FUSED`/`_SPLIT`), `pfdense_fp8` `BM=256`, and `TF_DSV41_PF_KEEP_WS`.
+- **`0076`–`0083` (Waves 8A–8D):** Parallel `router_gemv` & opt-in split-K, `x3ld` expert-grouped grid, native CUDA
+  prefill attention `TF_DSV41_ATTN_PF_CUDA`, and `x3gm_fp8_*` spill fix.
+- **`0084`–`0091` (Waves 9A–9.1):** `x3gm_fp8` `kloop` scalarization, deferred Engram read-ahead (`TF_DSV41_PREFETCH_AHEAD=1`)
+  & 8-thread LUT decode, `x3ld` guards, and `TF_DSV41_DENSE3_MINB4`.
+- **`0092`–`0108` (Waves 10A–10.1):** `x3gm_fp8_dn_v2`, `pfdense_fp8` 32-bit `FastLanes` unpack, opt-in `TF_DSV41_FP8_ACC16`,
+  `roce_bulk` pipelining, 512-thread `mhc_pf::site_finish_kernel`, opt-in `TF_DSV41_MHC_PF_FP8_COMM`, persistent Engram
+  `WorkerPool`, decode `x3ld` polish, and `auto/auto` CPU-affinity fixes (`0107`–`0108`).
+- **`0109`–`0119` (Wave 11):** `Session.open` pin-cleanup fix, `x3gm_fp8` L2 weights & wide `BM=128/BN=256` `dn_v2`,
+  native CUDA `tf_dsv41_stream_topk_rb4` & `top_positions_kernel` SMEM cache, `roce_bulk` 8-slot ring, coalesced
+  `site_finish_kernel`, and fused FP8 `roce_all_gather_fp8_bf16`.
+- **`0120`–`0129` (Waves 12 / 12.1):** `x3gm_fp8_dn_v2` live-range trim & running-pointer `x3gm_fp8_gu128.cuh`,
+  `roce_reduce_scatter_f32` spill fix, fused FP8 TP=2 mailbox all-gather `tp_mailbox_gather_fp8_bf16` (`0126`, requires
+  `tp_mailbox.fatbin` rebuild on pre-Wave-12 bare-metal hosts), and two `sm_121` regression reverts (`0128`–`0129`).
+- **`0130`–`0138` (Wave 13):** Fused `wo_a.0..3` `rot_quant_e4m3` in `attn_pf`, native CUDA `tf_dsv41_attn_rms2`,
+  `64x128x64` `route_tc_kernel` & vectorized `select_row_kernel`, fused `swiglu_rot_quant_e4m3`, 16 MiB `cs_out`, exact
+  `u128` `IDX_SPLIT`, 32-CTA / 2 MiB-slot `roce_bulk`, and deterministic multi-CTA `x3gm_plan_{hist,scan,scatter}`.
+- **`0139`–`0145` (Wave 14):** BF16 shared-expert `L.sh.y` (`0139`, `C7a`) & `L.sh.g`/`L.sh.u` (`0140`, `C7b`) under
+  `TF_DSV41_PF_DENSE_FP8`, stride/shape validation (`0141`), FP8 `m16n8k32` MMA in `tf_dsv41_stream_topk_rb4` (`0142`,
+  `C8`), `attn_pf` `pf_store_rot_quant` epilogue optimization (`0143`, `C1-opt`), `router_tc` `__syncthreads()` (`0144`),
+  and 2-tile ping-pong `site_finish_kernel` (`0145`, `C9`).
+- **`0146` (Wave 14.1):** Plan non-FP8 `< 128`-row fallback roles (`s.ex.xg`, `L.sh.act`, `s.pf.xh`) in
+  `forward_prefill_k4.planWorkspace` and `forward_prefill.planPrograms` (plus `image_rows=0` under `PF_OVERLAP >= 2`),
+  fixing `error.Unbound` on mixed multi-page vision PDFs under `BIAS_VL=1` + `GM_FP8=1` + `PF_DENSE_FP8=1` (`0 B` extra
+  `k4~` workspace under `TF_DSV41_PF_WS_SHARE=1`, Zig-only).
+- **`0147` (Wave 14.2):** Scan 1-row short prefill tails across `[1, limit]` in `aot_needs.enumeratePrefill` before
+  `promptPasses`, ensuring Wave 14 AOT bundles enumerate every high-context `_dtopk` variant (`RATIO=1/2` `MODE=0` and
+  all four `RATIO=1` `MODE=2` mod-16/128 residues) under `TF_DSV41_ATTN_PF_CUDA=1` + `TF_DSV41_STREAM_RB=4` +
+  `TF_DSV41_INDEX_BOUND=1` (Zig-only).
+
+To get the patched engine source, for example to regenerate the settings list or build by hand:
+
+```bash
+bash docker/zig/fetch-source.sh "$(cat config/tensorfold.rev)" /absolute/new-dir /nonexistent \
+  "$(cat config/tensorfold.repo)" "$PWD/patches" "$(cat config/tensorfold.patches)" "$(cat config/tensorfold.tree)"
+```
+
+### Historical `flash17` patch series (`f212eeabd`, `0001`–`0095`, tree `3dff1b16a`)
+
+The subsections below document the earlier `flash17` patch series (`0001`–`0095` over upstream `f212eeabd`, tree
+`3dff1b16a`), retained for historical provenance. Patches `0092`–`0095` from that series were ported forward into the
+current `1ce28b9630` stack as `0002`–`0003`.
+
+In that earlier `flash17` series, patches `0001`–`0072` were the DeepSeek-V4.1 engine the pair served (G, `6c4eeccda`)
+not yet on upstream `main`: G's first-parent history over its upstream base `f212eeabd`, one patch per commit, each with
+its author. Two of those commits were merges of a side branch holding one commit each, whose diff was exactly that
+commit's; each was one patch carrying that commit's message, author and date, with a note that it came from a merge
+(`0013`, Flash-Next's compute binding in its family; `0010`, engine-owned reply bytes that survive every strip). Applied
+to `f212eeabd`, `0001`–`0072` gave tree `8ea3edd87`, which was the content of `6c4eeccda` except for 24 comment and
+notes lines in 6 files that named internal machines, tools and people (checkout `986206947`). `0073`–`0087` followed,
+then `0088`, `0089`, `0090`, `0091`, `0092`, `0093`, `0094`, and `0095` (all below); that earlier series gave tree
+`3dff1b16a`, and its checkout's last commit was `6782defbf` with the fixed committer `fetch-source.sh` uses.
 
 ### Compute Lanes from the Qwen recipe (`0073`-`0087`)
 
@@ -63,22 +348,15 @@ token budget divided by the active chats, in 256-token pages, between a floor an
 A chat counts as active from its second request within the hold; requests in flight always count. The pool,
 admission, NVMe session tier and the family are unchanged ([OPERATIONS](OPERATIONS.md#adaptive-context-window)).
 
-The knobs are read under the boot's runner prefix (`TF_DSV41_RUNNER_*` in the flash17 profile, `TF_RUNNER_*` for the
-generic names; the S3 lane runner's `TF_DSV41_COMPUTE_LANE_RUNNER_*` are listed too). Not carried over: the Qwen
-recipe's `0085` media fallback (DeepSeek-V4.1 serves images natively and has its own `TF_DSV41_IMAGES=placeholder`),
-its XML tool-cut fix (Qwen markup), and Mia's opt-in lane scheduling commits.
+The knobs in that historical `flash17` series were read under the boot's runner prefix (`TF_DSV41_RUNNER_*` in the
+flash17 profile, `TF_RUNNER_*` for the generic names; the S3 lane runner's `TF_DSV41_COMPUTE_LANE_RUNNER_*` are listed
+too). Not carried over: the Qwen recipe's `0085` media fallback (DeepSeek-V4.1 serves images natively and has its own
+`TF_DSV41_IMAGES=placeholder`), its XML tool-cut fix (Qwen markup), and Mia's opt-in lane scheduling commits.
 
-To get the patched engine source, for example to regenerate the settings list or build by hand:
-
-```bash
-bash docker/zig/fetch-source.sh "$(cat config/tensorfold.rev)" /absolute/new-dir /nonexistent \
-  "$(cat config/tensorfold.repo)" "$PWD/patches" "$(cat config/tensorfold.patches)" "$(cat config/tensorfold.tree)"
-```
-
-The previous recipe engine (`12257eb51`: upstream `0d51120a8` plus `0001`-`0207` of the earlier series, tree
-`1d4482025`) and the engines before it (G `58bece1d3`, F `56200688d`, H `20ad77878`) are prefixes of that earlier
-series, not of this one. To roll back, check out the recipe's previous commit: its `config/` and `patches/` pin it,
-and its ENGINE has the rollback table for the older engines.
+The earlier `flash17` recipe engines (`12257eb51`: upstream `0d51120a8` plus `0001`-`0207` of the earlier series, tree
+`1d4482025`, and the engines before it: G `58bece1d3`, F `56200688d`, H `20ad77878`) are prefixes of that earlier
+series, not of the current `1ce28b9630` stack. To roll back, check out the recipe's previous commit: its `config/` and
+`patches/` pin it, and its ENGINE has the rollback table for the older engines.
 
 ### Replay prefill repeats short prompts (`0090`)
 
@@ -142,7 +420,7 @@ Even with `TF_DSV41_R1=1` and `TF_DSV41_FORMS_INPLACE=1`, three dense EXL3 proje
 
 `0095` (Anothers, an upstream candidate, stacked on `0094`) extracts one shared `Emitter.dense3Eligible(k, n, k2)` helper and routes `block.Emitter.upstream`, prefill `engram.wkv`, and `dspark.mainProj` (chunked at `dense.rows_max` during ingest) onto `dense3` (`lanes`, converted in place over their trellis tiles at zero extra memory), and brings DSpark's `r1` pass onto non-aliasing `mhcInto(..., .boundary, false)` (keeping `x != xout` across CTAs to avoid ashhart/TensorFold#2715), `fusedNorm` (`q_norm`), `qrope=1` (`ATTN_ROPE`), `woFold` (gated on `rot_fold & 1`), and direct `.bf16` `exchange` (supported in both `dspark_gpu_device.zig` and `dspark_slots_device.zig`). Host tests in `block_test.zig` verify `x != xout` on every boundary `tf_dsv41_mhc_cuda_v1.run` in `emitPass` and `n = 200` `emitIngest` chunking. On 2x GB10 TP=2 stacked on `0094` under full CUDA graphs (`TF_DSV41_GRAPHS=1`, `TF_DSV41_DRAFT_GRAPHS=1`), matched ABBA measures `+0.18%` `decode.code` (`92.94 -> 93.11`), `+0.18%` `decode.mia` (`51.79 -> 51.89`), `+0.16%` `decode.prose` (`47.60 -> 47.67`), and `+1.01%` `multi.prose.4.wall` (`96.95 -> 97.92`) with zero extra GPU memory (`101.59 -> 101.58 GiB`), `13/13` `bench/speed.py --suite exact` token-ids equal, and `6/6` `short10` repeats bit-identical for both drafted and `draft: false`.
 
-### This engine against the previous recipe engine
+### Historical `flash17` engine (`f212eeabd`) against earlier pins
 
 `6c4eeccda` sits on upstream `f212eeabd` (2026-11-09), 2,517 commits newer than the previous pin `0d51120a8`.
 Among the upstream changes: tool-call ids keyed over the request (a replay names its calls again;

@@ -30,9 +30,9 @@ sys.exit(37)
 def launchers(tmp_path):
     scripts = tmp_path / 'scripts'
     scripts.mkdir()
-    for name in ('run-zig.sh', 'serve.sh', 'build-native.sh', 'check-zig-image.sh',
-                 'safe_exec.py', 'safe_quote.py', 'safe_output.py', 'redact.py', 'safe_shell.sh', 'watchdog_io.py',
-                 'engine_settings.py'):
+    for name in ('run-zig.sh', 'run-zig-native.sh', 'serve.sh', 'build-native.sh', 'check-zig-image.sh',
+                 'libproof.sh', 'safe_exec.py', 'safe_quote.py', 'safe_output.py', 'redact.py', 'safe_shell.sh',
+                 'watchdog_io.py', 'engine_settings.py'):
         shutil.copyfile(ROOT / 'scripts' / name, scripts / name)
     docker_dir = tmp_path / 'docker/zig'
     docker_dir.mkdir(parents=True)
@@ -47,10 +47,10 @@ def launchers(tmp_path):
     assets.mkdir()
     (assets / 'sigs.json').write_text('{}')
     settings = {
-        'IMAGE': 'fixture', 'TF_TP_MASTER': 'rank0.example', 'NCCL_SOCKET_IFNAME': 'eth0',
-        'NCCL_IB_HCA': 'mlx5_0', 'MODEL_DIR': tmp_path / 'model', 'ENGRAM_DIR': tmp_path / 'engram',
-        'ASSETS_DIR': assets, 'PREPARED_DIR': tmp_path / 'prepared', 'STATE_DIR': tmp_path / 'state',
-        'CACHE_DIR': tmp_path / 'cache',
+        'IMAGE': 'fixture', 'TF_TP_MASTER': 'rank0.example', 'TF_COMM_BACKEND': 'nccl',
+        'NCCL_SOCKET_IFNAME': 'eth0', 'NCCL_IB_HCA': 'mlx5_0', 'MODEL_DIR': tmp_path / 'model',
+        'ENGRAM_DIR': tmp_path / 'engram', 'ASSETS_DIR': assets, 'PREPARED_DIR': tmp_path / 'prepared',
+        'STATE_DIR': tmp_path / 'state', 'CACHE_DIR': tmp_path / 'cache',
     }
     config = config_dir / 'prod-zig.env'
     config.write_text(''.join(f'{name}={shlex.quote(str(value))}\n' for name, value in settings.items()))
@@ -240,3 +240,15 @@ def test_dynamically_loaded_key_cannot_escape_shell_diagnostics(launchers, tmp_p
     leaked = SECRET in result.stdout + result.stderr
     assert not leaked, 'dynamic credential reached shell diagnostics'
     assert result.returncode == (78 if mode == 'directory' else 2)
+
+
+def test_roce_without_dev_infiniband_is_refused(launchers):
+    if Path('/dev/infiniband').is_dir():
+        pytest.skip('host has /dev/infiniband')
+    _, config, _, marker = launchers
+    with config.open('a') as out:
+        out.write('TF_COMM_BACKEND=roce\n')
+    result = invoke(launchers, 'run-zig.sh', '1')
+    assert result.returncode == 2
+    assert '/dev/infiniband' in result.stderr
+    assert not marker.exists()

@@ -1,0 +1,66 @@
+From a06bf210c4c70635be9a6b64babed77cbcb5e5f8 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 07:47:56 +0700
+Subject: [PATCH 14/21] x3gm: vectorize rot_kernel loads and stores with 64-bit
+ uint2
+
+---
+ zig/kernels/cuda/exl3_block/x3gm.cu | 31 ++++++++++++++++++++++-------
+ 1 file changed, 24 insertions(+), 7 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/x3gm.cu b/zig/kernels/cuda/exl3_block/x3gm.cu
+index 748872bbc9..b2f8398aa7 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm.cu
++++ b/zig/kernels/cuda/exl3_block/x3gm.cu
+@@ -259,6 +259,19 @@ template <typename TIN> __device__ __forceinline__ float to_f(TIN v);
+ template <> __device__ __forceinline__ float to_f<__nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
+ template <> __device__ __forceinline__ float to_f<half>(half v) { return __half2float(v); }
+ 
++template <typename TIN>
++__device__ __forceinline__ void load4_vec(const TIN* p, bool aligned8, float (&out)[4]) {
++    if (aligned8) {
++        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(p));
++        const TIN* v = reinterpret_cast<const TIN*>(&raw);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) out[j] = to_f<TIN>(v[j]);
++    } else {
++#pragma unroll
++        for (int j = 0; j < 4; ++j) out[j] = to_f<TIN>(p[j]);
++    }
++}
++
+ template <typename TIN, int MATS>
+ __global__ void __launch_bounds__(256) rot_kernel(const TIN* __restrict__ x, int x_stride, const int* __restrict__ pick,
+                                                   const half* __restrict__ suh0, const half* __restrict__ suh1,
+@@ -268,20 +281,24 @@ __global__ void __launch_bounds__(256) rot_kernel(const TIN* __restrict__ x, int
+     if (item >= items) return;                                // warp-uniform
+     const int KB = K >> 7, p = item / KB, blk = item % KB, lane = threadIdx.x & 31;
+     const int e = pick[p];
+-    const TIN* xr = x + (size_t)(p / slots) * x_stride + blk * 128 + 4 * lane;
++    if (e < 0) return;
++    const int off = blk * 128 + 4 * lane;
++    const TIN* xr = x + (size_t)(p / slots) * x_stride + off;
+     float xv[4];
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) xv[j] = to_f<TIN>(xr[j]);
++    load4_vec<TIN>(xr, (x_stride & 3) == 0, xv);
+ #pragma unroll
+     for (int m = 0; m < MATS; ++m) {
+-        const half* suh = (m ? suh1 : suh0) + (size_t)e * K + blk * 128 + 4 * lane;
++        const half* suh = (m ? suh1 : suh0) + (size_t)e * K + off;
++        const uint2 sraw = __ldg(reinterpret_cast<const uint2*>(suh));
++        const half* sh = reinterpret_cast<const half*>(&sraw);
+         float v[4];
+ #pragma unroll
+-        for (int j = 0; j < 4; ++j) v[j] = xv[j] * __half2float(suh[j]);
++        for (int j = 0; j < 4; ++j) v[j] = xv[j] * __half2float(sh[j]);
+         tf_exl3::fwht128(v, lane);
+-        half* o = (m ? out1 : out0) + (size_t)p * K + blk * 128 + 4 * lane;
++        half oh[4];
+ #pragma unroll
+-        for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD);
++        for (int j = 0; j < 4; ++j) oh[j] = __float2half_rn(v[j] * HAD);
++        *reinterpret_cast<uint2*>((m ? out1 : out0) + (size_t)p * K + off) = *reinterpret_cast<const uint2*>(oh);
+     }
+ }
+ 

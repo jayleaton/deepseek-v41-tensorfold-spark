@@ -1,0 +1,166 @@
+From 1979adf404e4b65b15035b9915f24a16d0764c7c Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:43:46 +0700
+Subject: [PATCH 63/67] dsv41: narrow router_gemv RT=9/10/12 (NW=2)
+ specializations
+
+Instantiate dsv41_rg::narrow_kernel<9/10/12, 2> in router_gemv.cu to
+avoid dead-row slots on R=9..12 verify windows, wire narrow_extra into
+kernels_shapes.zig, kernels_ops.zig (preserving TF_DSV41_RG_TC and the
+600-line lean limit), catalog_geometry.zig, and block_wide.zig
+routerCfg (with unit tests). Add unmeasured pending contract entries
+in dsv41_pending_2.zig.
+
+Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+0064-dsv41-0064-dedicated-narrow-only-router-RT-9-10-12-s.patch
+@ b8e638da979d (Apache-2.0).
+---
+ zig/kernels/cuda/deepseek_v41/router_gemv.cu       |  4 ++++
+ zig/src/core/contract/dsv41_pending_2.zig          |  3 +++
+ zig/src/families/deepseek_v41/block_wide.zig       |  7 +++++++
+ zig/src/families/deepseek_v41/catalog_geometry.zig |  1 +
+ zig/src/families/deepseek_v41/kernels_ops.zig      | 13 +++++--------
+ zig/src/families/deepseek_v41/kernels_shapes.zig   | 14 +++++++++++++-
+ 6 files changed, 33 insertions(+), 9 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv.cu b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+index 693a379013..b2e3d319c5 100644
+--- a/zig/kernels/cuda/deepseek_v41/router_gemv.cu
++++ b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+@@ -518,3 +518,7 @@ template __global__ void dsv41_rg::narrow_kernel<16, 1>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<16, 2>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<16, 4>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<16, 8>(const dsv41_rg::Args);
++// Dedicated narrow-only RT=9/10/12 specializations (NW=2) avoiding dead-row slots at R=9..12.
++template __global__ void dsv41_rg::narrow_kernel<9, 2>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::narrow_kernel<10, 2>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::narrow_kernel<12, 2>(const dsv41_rg::Args);
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index 80b6434f07..7d1ac11885 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -196,6 +196,9 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13narrow_kernelILi16ELi2EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13narrow_kernelILi16ELi2EEEvNS_4ArgsE", .threads = 64, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 196, .static = 10244, .bound = 64 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13narrow_kernelILi16ELi4EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13narrow_kernelILi16ELi4EEEvNS_4ArgsE", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 202, .static = 20484, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13narrow_kernelILi16ELi8EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13narrow_kernelILi16ELi8EEEvNS_4ArgsE", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 204, .static = 40964, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13narrow_kernelILi9ELi2EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13narrow_kernelILi9ELi2EEEvNS_4ArgsE", .threads = 64, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13narrow_kernelILi10ELi2EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13narrow_kernelILi10ELi2EEEvNS_4ArgsE", .threads = 64, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13narrow_kernelILi12ELi2EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13narrow_kernelILi12ELi2EEEvNS_4ArgsE", .threads = 64, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k8 _ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi3EEEEEvNS_4ArgsE", .image = "dsv41_pfdense_k8", .symbol = "_ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi3EEEEEvNS_4ArgsE", .threads = 256, .dynamic = 47104, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 126, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k8 _ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi4EEEEEvNS_4ArgsE", .image = "dsv41_pfdense_k8", .symbol = "_ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi4EEEEEvNS_4ArgsE", .threads = 256, .dynamic = 57344, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 130, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k8 _ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi3EEEEEvNS_4ArgsE", .image = "dsv41_pfdense_k8", .symbol = "_ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi3EEEEEvNS_4ArgsE", .threads = 256, .dynamic = 47104, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/block_wide.zig b/zig/src/families/deepseek_v41/block_wide.zig
+index dc7db0f631..0f9c3a5874 100644
+--- a/zig/src/families/deepseek_v41/block_wide.zig
++++ b/zig/src/families/deepseek_v41/block_wide.zig
+@@ -154,6 +154,9 @@ pub fn decode(e: *E, layer: ?u32, which: []const u8, mode: anytype, in_place: bo
+ /// router_gemv config at `n` rows: (row tile, warps, experts a warp); past 16 rows the prefill config.
+ pub fn routerCfg(n: i64) [3]i64 {
+     if (n > cuda_rows) return .{ 16, 8, 2 };
++    if (n == 9) return .{ 9, 2, 0 };
++    if (n == 10) return .{ 10, 2, 0 };
++    if (n == 11 or n == 12) return .{ 12, 2, 0 };
+     const t = std.math.ceilPowerOfTwo(u64, @intCast(n)) catch unreachable;
+     return .{ @intCast(t), 2, 0 };
+ }
+@@ -161,6 +164,10 @@ pub fn routerCfg(n: i64) [3]i64 {
+ test "wide rows: router config as router_gemv.config / row_tile" {
+     try std.testing.expectEqual([3]i64{ 1, 2, 0 }, routerCfg(1));
+     try std.testing.expectEqual([3]i64{ 8, 2, 0 }, routerCfg(5));
++    try std.testing.expectEqual([3]i64{ 9, 2, 0 }, routerCfg(9));
++    try std.testing.expectEqual([3]i64{ 10, 2, 0 }, routerCfg(10));
++    try std.testing.expectEqual([3]i64{ 12, 2, 0 }, routerCfg(11));
++    try std.testing.expectEqual([3]i64{ 12, 2, 0 }, routerCfg(12));
+     try std.testing.expectEqual([3]i64{ 16, 2, 0 }, routerCfg(16));
+     try std.testing.expectEqual([3]i64{ 16, 8, 2 }, routerCfg(17));
+     try std.testing.expectEqual([3]i64{ 16, 8, 2 }, routerCfg(64));
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index f4d9229951..b8368f12b2 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -23,6 +23,7 @@ pub fn operators(f: dk.ops.Functions) void {
+     for (f.mhc_pf, 0..) |fun, i| note(fun, o.mhc_pf.NT, o.mhc_pf.smem(o.mhc_pf.instances[i].fn32), 1);
+     for (f.gemv) |row| for (row, 0..) |fun, i| note(fun, o.rg.wide[i][0] * 32, 0, 1);
+     for (f.narrow) |row| for (row, 0..) |fun, i| note(fun, o.rg.narrow[i] * 32, 0, 1);
++    for (f.narrow_extra) |fun| note(fun, 2 * 32, 0, 1);
+     for ([_]cuda.Function{ f.rg_tc.route, f.rg_tc.ix_wp }) |fun| note(fun, o.rg.tc_threads, 0, 1);
+     for (f.pfd, 0..) |width, ki| for (width) |row| for (row, 0..) |fun, i| if (fun) |value| {
+         note(value, o.pfd.threads(i), o.pfd.smem(i, o.pfd.k2s[ki]), 1);
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 0835421b1d..1989944bbf 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -36,6 +36,7 @@ pub const Functions = struct {
+     gemv: [rg.rts.len][rg.wide.len]cuda.Function,
+     rg_tc: @import("kernels_rg_tc.zig").Set, // TF_DSV41_RG_TC: router_tc.cuh's route and ix_wp
+     narrow: [rg.rts.len][rg.narrow.len]cuda.Function,
++    narrow_extra: [rg.narrow_extra_rts.len]cuda.Function,
+     pfd: [pfd.k2s.len][2][pfd.cfgs.len]?cuda.Function, // [k2][lanes][cfg]; K2 16 has no lanes kernels
+     pfd_dequant: [pfd.k2s.len][2]?cuda.Function,
+     pfd_fp8: ?@import("kernels_pfd_fp8.zig").Set = null, // TF_DSV41_PF_DENSE_FP8 (Kernels.load, with the knob)
+@@ -103,6 +104,7 @@ pub const Functions = struct {
+             inline for (rg.wide, 0..) |c, j| f.gemv[i][j] = try m_rg.function(rg.gemvSymbol(rt, c[0], c[1]));
+             inline for (rg.narrow, 0..) |nw, j| f.narrow[i][j] = try m_rg.function(rg.narrowSymbol(rt, nw));
+         }
++        inline for (rg.narrow_extra_rts, 0..) |rt, i| f.narrow_extra[i] = try m_rg.function(rg.narrowSymbol(rt, 2));
+         inline for (pfd.k2s, 0..) |k2, ki| inline for (.{ false, true }, 0..) |lanes, li| {
+             inline for (0..pfd.cfgs.len) |c| {
+                 if (lanes and k2 == 16) {
+@@ -364,20 +366,15 @@ pub const Ops = struct {
+         try rg.check(a, rt, nw, ew, lg_len, cnt_len);
+         if (a.R == 0) return;
+         if (rt == rg.tc_rows) return @import("kernels_rg_tc.zig").route(o, a);
+-        const ri = std.mem.indexOfScalar(u32, &rg.rts, rt).?;
+         const E: usize = @intCast(a.E);
+         const R: usize = @intCast(a.R);
+         var args: cuda.Args = .{};
+         args.add(a);
+         if (ew == 0) {
+-            const ni = std.mem.indexOfScalar(u32, &rg.narrow, nw).?;
+-            return o.go(o.f.narrow[ri][ni], .{ (E + nw - 1) / nw, (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
++            const fun = if (nw == 2 and rg.extraIdx(rt) != null) o.f.narrow_extra[rg.extraIdx(rt).?] else o.f.narrow[std.mem.indexOfScalar(u32, &rg.rts, rt).?][std.mem.indexOfScalar(u32, &rg.narrow, nw).?];
++            return o.go(fun, .{ (E + nw - 1) / nw, (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
+         }
+-        var wi: usize = 0;
+-        for (rg.wide, 0..) |c, j| if (c[0] == nw and c[1] == ew) {
+-            wi = j;
+-        };
+-        try o.go(o.f.gemv[ri][wi], .{ (E + nw * ew - 1) / (nw * ew), (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
++        try o.go(o.f.gemv[std.mem.indexOfScalar(u32, &rg.rts, rt).?][rg.wideIdx(nw, ew)], .{ (E + nw * ew - 1) / (nw * ew), (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
+     }
+ 
+     pub const ixWp = @import("kernels_rg_tc.zig").ixWp;
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index 6c1bbaad69..80f1b32fb5 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -327,8 +327,18 @@ pub const rg = struct {
+     pub const KMAX = 8;
+     pub const GE_MAX = 512;
+     pub const rts = [_]u32{ 1, 2, 4, 8, 16 };
++    pub const narrow_extra_rts = [_]u32{ 9, 10, 12 };
+     pub const wide = [_][2]u32{ .{ 8, 1 }, .{ 4, 1 }, .{ 8, 2 }, .{ 4, 2 } };
+     pub const narrow = [_]u32{ 1, 2, 4, 8 };
++
++    pub fn extraIdx(rt: u32) ?usize {
++        return std.mem.indexOfScalar(u32, &narrow_extra_rts, rt);
++    }
++
++    pub fn wideIdx(nw: u32, ew: u32) usize {
++        for (wide, 0..) |c, j| if (c[0] == nw and c[1] == ew) return j;
++        unreachable;
++    }
+     /// router_tc.cuh (TF_DSV41_RG_TC): rt `tc_rows` is route_tc_kernel's 64-row tile of 64 experts (nw / ew unused)
+     pub const tc_rows: u32 = 64;
+     pub const tc_cols: usize = 64;
+@@ -398,7 +408,9 @@ pub const rg = struct {
+         if (rt == tc_rows) return if (a.group != 0) error.Shape else {};
+         const is_wide = (nw == 4 or nw == 8) and (ew == 1 or ew == 2);
+         const is_narrow = ew == 0 and (nw == 1 or nw == 2 or nw == 4 or nw == 8);
+-        if (std.mem.indexOfScalar(u32, &rts, rt) == null or !(is_wide or is_narrow)) return error.Unsupported;
++        const rt_ok = (std.mem.indexOfScalar(u32, &rts, rt) != null and (is_wide or is_narrow)) or
++            (ew == 0 and nw == 2 and std.mem.indexOfScalar(u32, &narrow_extra_rts, rt) != null);
++        if (!rt_ok) return error.Unsupported;
+         if (a.group != 0 and (a.select == 0 or !is_narrow or R > rt or a.GE < 1 or a.GE > GE_MAX)) return error.Shape;
+     }
+ };

@@ -15,13 +15,15 @@ from tree_sitter import Language, Parser
 import tree_sitter_bash
 
 ROOT = Path(__file__).resolve().parents[2]
-# New host shell helpers are audited automatically. The publication scanner is
-# a read-only checker; the central adapter has its own stricter test below.
+# New host shell helpers are audited automatically. The publication scanner and
+# standalone container/prefix library proof are read-only checkers (libproof.sh
+# also runs inside the runtime image where safe_shell.sh is not shipped); the
+# central adapter has its own stricter test below.
 SHELLS = tuple(sorted(p.relative_to(ROOT).as_posix()
                       for folder in ('scripts', 'docker')
                       for p in (ROOT / folder).rglob('*.sh')
                       if p.relative_to(ROOT).as_posix() not in
-                      {'scripts/check-public.sh', 'scripts/safe_shell.sh'}))
+                      {'scripts/check-public.sh', 'scripts/safe_shell.sh', 'scripts/libproof.sh'}))
 
 BUILTINS = {'set', 'unset', 'export', 'readonly', 'local', 'declare',
             'return', 'exit', 'printf', 'echo', 'read', 'cd', 'pwd', 'shift', ':',
@@ -33,6 +35,8 @@ ADAPTERS = {'safe_command', 'safe_capture', 'safe_filter', 'safe_shell', 'safe_m
 SOURCES = {
     'scripts/serve.sh': {'"$safe_dir/safe_shell.sh"', '"$CONFIG"'},
     'scripts/run-zig.sh': {'"$safe_dir/safe_shell.sh"', '"$config"'},
+    'scripts/run-zig-local.sh': {'"$safe_dir/safe_shell.sh"', '"$config"'},
+    'scripts/run-zig-native.sh': {'"$safe_dir/safe_shell.sh"', '"$config"'},
     'scripts/guard-watch-zig.sh': {'"$safe_dir/safe_shell.sh"', '"$config"'},
     'scripts/build-native.sh': {'"$safe_dir/safe_shell.sh"'},
     'scripts/check-zig-image.sh': {'"$safe_dir/safe_shell.sh"'},
@@ -48,6 +52,7 @@ FORWARDING = {
     ('scripts/guard-watch-zig.sh', 'watch_capture'): 'safe_capture "$@"',
     ('scripts/guard-watch-zig.sh', '_watch_alert'): 'watch_run "$WATCH_ALERT" "$message"',
     ('scripts/run-zig.sh', None): 'safe_command "${args[@]}"',
+    ('scripts/run-zig-native.sh', None): 'safe_command "${args[@]}"',
 }
 
 

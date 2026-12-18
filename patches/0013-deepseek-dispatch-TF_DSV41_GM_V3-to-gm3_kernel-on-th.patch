@@ -1,0 +1,146 @@
+From bd86f3ff7cc911c38440795ed74a7a091728e841 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 07:43:57 +0700
+Subject: [PATCH 13/21] deepseek: dispatch TF_DSV41_GM_V3 to gm3_kernel on the
+ x3gm v2 replay
+
+TF_DSV41_GM_V3=1 never reached gm3_kernel: gmV3() had no caller, so
+gateup2 / down2 always launched gm2_kernel. Kernels.load now reads the
+knob once (Kernels.gm_v3, no environment read on the replay path) and
+x3gmExt routes gateup2 to gm3Gateup at v3_default.gu (by shared input) and
+down2 to gm3Down at v3_default.dn; gm3 takes gm2's arguments and bits.
+GU2's 128-member gate / up instance stays on gm2. v3Gateup / v3Down hold
+the choice and a unit test pins it.
+---
+ zig/src/cuda/exl3_block_exl3.zig                 | 16 ++++++++++++++++
+ zig/src/cuda/exl3_block_x3gm.zig                 | 10 ++++++++++
+ zig/src/families/deepseek_v41/kernels.zig        |  3 +++
+ zig/src/families/deepseek_v41/kernels_replay.zig |  2 +-
+ .../deepseek_v41/kernels_replay_experts.zig      | 14 ++++++++++----
+ 5 files changed, 40 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/cuda/exl3_block_exl3.zig b/zig/src/cuda/exl3_block_exl3.zig
+index c88038ac4b..6f463e6803 100644
+--- a/zig/src/cuda/exl3_block_exl3.zig
++++ b/zig/src/cuda/exl3_block_exl3.zig
+@@ -93,6 +93,8 @@ pub const gm3Symbol = gmk.gm3Symbol;
+ pub const v3Of = gmk.v3Of;
+ pub const gmV3 = gmk.gmV3;
+ pub const v3_default = gmk.v3_default;
++pub const v3Gateup = gmk.v3Gateup;
++pub const v3Down = gmk.v3Down;
+ pub const gmTuned2 = gmk.gmTuned2;
+ pub const gm2WidthsOk = gmk.gm2WidthsOk;
+ pub const gm2GuSymbol = gmk.gm2GuSymbol;
+@@ -545,6 +547,20 @@ test "x3gm shapes, fits and tuning as the reference tuner" {
+     }
+ }
+ 
++test "TF_DSV41_GM_V3 on: gateup2 / down2 dispatch v3_default's gm3 variants (GU2 stays v2); off: gm2" {
++    const vs = @import("exl3_block_x3gm.zig").v3_variants;
++    for ([_]bool{ true, false }) |shx| for ([_]usize{ 0, 1, 3, 4 }) |cfg| {
++        const v = v3Gateup(true, cfg, shx).?;
++        try std.testing.expectEqual(v3_default.gu[if (shx) 0 else 1], v);
++        try std.testing.expect(vs[v].mats == 2 and vs[v].xm == @as(u32, if (shx) 1 else 2));
++        try std.testing.expectEqual(@as(?usize, null), v3Gateup(false, cfg, shx));
++    };
++    try std.testing.expectEqual(@as(?usize, null), v3Gateup(true, gu2_cfg, false));
++    try std.testing.expectEqual(v3_default.gu[0], v3Gateup(true, gu2_cfg, true).?);
++    try std.testing.expectEqual(@as(u32, 1), vs[v3Down(true).?].mats);
++    try std.testing.expectEqual(@as(?usize, null), v3Down(false));
++}
++
+ test "x3ld_epi checks" {
+     const g: Grouped = .{ .x0 = 0, .x1 = 0, .tp0 = 0, .tp1 = 0, .k2_0 = 0, .k2_1 = 0, .uids = 0, .ucount = 0, .members = 0, .z = 0, .mats = 2, .K = 5120, .N = 1152, .P = 28, .SK = 4, .slots = 7, .maxm = 4, .nexp = 28, .lo = 4, .hi = 10 };
+     _ = try x3ldEpiCheck(g, .gu, 1);
+diff --git a/zig/src/cuda/exl3_block_x3gm.zig b/zig/src/cuda/exl3_block_x3gm.zig
+index 59f1293582..1f15d13c0d 100644
+--- a/zig/src/cuda/exl3_block_x3gm.zig
++++ b/zig/src/cuda/exl3_block_x3gm.zig
+@@ -99,6 +99,16 @@ pub fn gmV3() !bool {
+ /// v3's default variant of a projection (from per-shape timing).
+ pub const v3_default: struct { gu: [2]usize, dn: usize } = .{ .gu = .{ 5, 3 }, .dn = 9 };
+ 
++/// gateup2's v3 variant with TF_DSV41_GM_V3 on (`v3`), or null for gm2Gateup (off, or its GU2 instance at `cfg`).
++pub fn v3Gateup(v3: bool, cfg: usize, shx: bool) ?usize {
++    return if (v3 and !(cfg == gu2_cfg and !shx)) v3_default.gu[if (shx) 0 else 1] else null;
++}
++
++/// down2's v3 variant with TF_DSV41_GM_V3 on (`v3`), or null for gm2Down.
++pub fn v3Down(v3: bool) ?usize {
++    return if (v3) v3_default.dn else null;
++}
++
+ /// x3gm.tuned2: (gate/up cfg, down cfg) of a v2 block: forced ids where built, else 0 / 1 by rotated inputs; down 0.
+ pub fn gmTuned2(force_gu: ?usize, force_dn: ?usize, shx: bool) [2]usize {
+     const gu = if (force_gu) |f| (if (std.mem.indexOfScalar(usize, &v2_gu, f) != null) f else null) else null;
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index af333b30b2..def256bd86 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -94,6 +94,8 @@ pub const Kernels = struct {
+     ops: ops.Functions,
+     sms: usize,
+     rel: ?Release = null,
++    /// TF_DSV41_GM_V3, read once here: prefill's x3gm v2 launches (gateup2 / down2) on gm3's default variants
++    gm_v3: bool = false,
+ 
+     /// Loads every module and resolves every instance the launches can use.
+     pub fn load(ctx: *const cuda.Context) !Kernels {
+@@ -118,6 +120,7 @@ pub const Kernels = struct {
+         const m = k.mods;
+         k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
+         k.sms = @intCast(try ctx.attribute(.multiprocessor_count));
++        k.gm_v3 = try exl3.gmV3();
+         try k.loadLin2(d, blk: {
+             var lm = try dense.lin2ModeWk(env("TF_DSV41_LIN2"), env("TF_DSV41_LIN2_PF"), env("TF_DSV41_LIN2_WK"));
+             lm.cluster = try dense.lin2Cluster(env("TF_DSV41_LIN2_CLUSTER"));
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index 1876201f67..702fb1cf67 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -194,7 +194,7 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
+     if (is(ext, "tf_dsv41_dense3_v1")) return segExt(k.linears(s), func, args, kwargs, true);
+     if (is(ext, "tensorfold_exl3_experts_v1")) return expertsExt(k.experts(s), func, args, kwargs);
+     if (is(ext, "tf_dsv41_x3ld_v1") or is(ext, "tf_dsv41_x3pf_v1")) return groupedExt(k.experts(s), ext, func, args, kwargs);
+-    if (is(ext, "tf_dsv41_x3gm_v1")) return x3gmExt(k.experts(s), func, args, kwargs);
++    if (is(ext, "tf_dsv41_x3gm_v1")) return x3gmExt(k.experts(s), func, args, kwargs, k.gm_v3);
+     if (is(ext, "tf_dsv41_x3ld_epi_v1")) return x3ldEpiExt(k.experts(s), func, args, kwargs);
+     if (is(ext, "tf_dsv41_attn_cuda_v1")) return attnExt(k.others(s), func, args, kwargs);
+     if (is(ext, "tf_dsv41_topk_b_v1") and is(func, "topk")) return topkCall(k.others(s), args, kwargs, true);
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_experts.zig b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+index 1b4d42e37d..e3c686530e 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_experts.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+@@ -303,8 +303,8 @@ pub fn x3ldEpiExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []co
+     return false;
+ }
+ 
+-// tf_dsv41_x3gm_v1 (x3gm.cpp)
+-pub fn x3gmExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []const Kw) !bool {
++// tf_dsv41_x3gm_v1 (x3gm.cpp); `v3` (TF_DSV41_GM_V3, Kernels.gm_v3): gateup2 / down2 on gm3's default variants
++pub fn x3gmExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []const Kw, v3: bool) !bool {
+     if (is(func, "gateup")) {
+         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xg", "xu", "tg", "tu", "order", "pe", "poff", "pcnt", "npass", "ticket", "svh_g", "svh_u", "suh_d", "xd", "K", "N", "k2", "shx", "cfg", "use_ticket", "limit", "tables" } };
+         try o.gmGateup(try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.ptr(11), try c.ptr(12), try c.ptr(13), try c.usz(14), try c.usz(15), try c.u(16), try c.boolean(17, false), try c.usz(18), try c.boolean(19, true), @floatCast(try c.float(20)), try c.boolean(21, false));
+@@ -317,12 +317,18 @@ pub fn x3gmExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []const
+     }
+     if (is(func, "gateup2")) {
+         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xg", "xu", "tg", "tu", "k2e", "order", "pe", "poff", "pcnt", "npass", "ticket", "svh_g", "svh_u", "suh_d", "xd", "K", "N", "shx", "cfg", "use_ticket", "limit", "tables" } };
+-        try o.gm2Gateup(try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.ptr(11), try c.ptr(12), try c.ptr(13), try c.ptr(14), try c.usz(15), try c.usz(16), try c.boolean(17, false), try c.usz(18), try c.boolean(19, true), @floatCast(try c.float(20)), try c.boolean(21, false));
++        const shx = try c.boolean(17, false);
++        const cfg = try c.usz(18);
++        if (exl3.v3Gateup(v3, cfg, shx)) |v| {
++            try o.gm3Gateup(v, try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.ptr(11), try c.ptr(12), try c.ptr(13), try c.ptr(14), try c.usz(15), try c.usz(16), shx, try c.boolean(19, true), @floatCast(try c.float(20)), try c.boolean(21, false));
++        } else try o.gm2Gateup(try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.ptr(11), try c.ptr(12), try c.ptr(13), try c.ptr(14), try c.usz(15), try c.usz(16), shx, cfg, try c.boolean(19, true), @floatCast(try c.float(20)), try c.boolean(21, false));
+         return true;
+     }
+     if (is(func, "down2")) {
+         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xd", "td", "k2e", "order", "pe", "poff", "pcnt", "npass", "ticket", "svh_d", "y", "K", "N", "cfg", "use_ticket", "tables" } };
+-        try o.gm2Down(try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.usz(11), try c.usz(12), try c.usz(13), try c.boolean(14, true), try c.boolean(15, false));
++        if (exl3.v3Down(v3)) |v| {
++            try o.gm3Down(v, try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.usz(11), try c.usz(12), try c.boolean(14, true), try c.boolean(15, false));
++        } else try o.gm2Down(try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.usz(11), try c.usz(12), try c.usz(13), try c.boolean(14, true), try c.boolean(15, false));
+         return true;
+     }
+     if (is(func, "rot")) {

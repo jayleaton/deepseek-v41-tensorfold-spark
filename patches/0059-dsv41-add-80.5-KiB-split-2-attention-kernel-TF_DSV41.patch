@@ -1,0 +1,829 @@
+From d71a38406a27da9ca53c2d6973b54888b51ccf95 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:39:05 +0700
+Subject: [PATCH 59/67] dsv41: add 80.5 KiB split=2 attention kernel
+ (TF_DSV41_ATTN_SPLIT_P2)
+
+Add the P=2 CTA-per-chunk specialization (Split<2>, 82,432 B dynamic
+SMEM: 64 local full rows + 64 remote slice rows, 8/8 active S warps)
+to attn_split.cuh and attn_cuda.cu, extending split_kernel (full and
+partial-tile P=18) across P in {1, 2, 4}.
+
+Factor split2_partial out of split2_body and extend split_rot_kernel
+in attn_rot.cuh and kernels_attn_rot.zig for P=2 so TF_DSV41_ROT_FOLD
+bit 1 stays functional when split=2 is selected. Gate split=2 at n=2
+behind opt-in TF_DSV41_ATTN_SPLIT_P2 (default off, avoiding a default
+occupancy shift on 188-SM sm_120 and leaving attnSplitFor to the
+separate split-threshold patch). Register the flag in the env table
+and docs, omit unported calibConfigId keys, and add unmeasured pending
+contract entries for the 18 new symbols.
+
+Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+0020-attn-split-p2-80kb.patch @ b8e638da979d (Apache-2.0).
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/kernels/cuda/deepseek_v41/attn_cuda.cu    |  53 ++-
+ zig/kernels/cuda/deepseek_v41/attn_rot.cuh    |  10 +-
+ zig/kernels/cuda/deepseek_v41/attn_split.cuh  |  10 +-
+ zig/kernels/cuda/deepseek_v41/attn_split2.cuh | 325 ++++++++++++++++++
+ zig/src/core/contract/dsv41_pending_2.zig     |  18 +
+ zig/src/core/contract/registry_union.zig      |   4 +-
+ zig/src/families/deepseek_v41/block_index.zig |  11 +-
+ .../deepseek_v41/catalog_geometry.zig         |   8 +-
+ .../deepseek_v41/env_startup_test.zig         |   1 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ .../deepseek_v41/kernels_attn_part.zig        |   6 +-
+ .../deepseek_v41/kernels_attn_rot.zig         |  20 +-
+ zig/src/families/deepseek_v41/kernels_ops.zig |   7 +-
+ .../families/deepseek_v41/kernels_shapes.zig  |   4 +-
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 17 files changed, 424 insertions(+), 58 deletions(-)
+ create mode 100644 zig/kernels/cuda/deepseek_v41/attn_split2.cuh
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 399c233457..ae34f42dab 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -359,6 +359,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_ASSETS` | tool, test | loads |
+ | `TF_DSV41_ATTN_ROPE` | tool, test | other |
+ | `TF_DSV41_ATTN_SPLIT` | tool, test | other |
++| `TF_DSV41_ATTN_SPLIT_P2` | tool, test | other |
+ | `TF_DSV41_ATTN_SPLIT_ROWS` | tool, test | other |
+ | `TF_DSV41_ATTN_SPLIT_SWA_ROWS` | tool, test | other |
+ | `TF_DSV41_BATCH_SHORT` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index ec431cb436..d330260a23 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -697,6 +697,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ATTN_SPLIT` | a whole count 0..18446744073709551615 (default 0) |
+ | `TF_DSV41_ATTN_SPLIT_ROWS` | a whole row count from 0 to 128 (default 2) |
+ | `TF_DSV41_ATTN_SPLIT_SWA_ROWS` | a whole row count from 0 to 128 (default 2) |
++| `TF_DSV41_ATTN_SPLIT_P2` | 0 or 1 (1 enables the 80.5 KiB 2-CTA-per-chunk split attention kernel at 2 rows; default 0) |
+ | `TF_DSV41_ATTN_ROPE` | 0 or 1 |
+ | `TF_DSV41_MHC_TAIL` | 0 or 1 |
+ | `TF_DSV41_MOE_BF16` | 0 or 1 |
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+index fc0e88e258..7c53e0cf8f 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+@@ -460,10 +460,11 @@ template <int P> inline cudaError_t dispatch_split(const Args& a, int kw, bool r
+     }
+ }
+ 
+-// split: 0 attn_kernel (the default launch), 1 / 4 split_kernel with that many CTAs a chunk (the same bits)
++// split: 0 attn_kernel (the default launch), 1 / 2 / 4 split_kernel with that many CTAs a chunk (the same bits)
+ inline cudaError_t dispatch(const Args& a, int kw, bool rows, bool has_hi, cudaStream_t stream, int split = 0) {
+     if (a.R < 1 || a.H % BMQ || a.ring < WINDOW || (a.ring & (a.ring - 1))) return cudaErrorInvalidValue;
+     if (split == 1) return dispatch_split<1>(a, kw, rows, has_hi, stream);
++    if (split == 2) return dispatch_split<2>(a, kw, rows, has_hi, stream);
+     if (split == 4) return dispatch_split<4>(a, kw, rows, has_hi, stream);
+     if (split != 0) return cudaErrorInvalidValue;
+     switch ((kw == 4 ? 4 : 0) + (rows ? 2 : 0) + (has_hi ? 1 : 0)) {
+@@ -548,40 +549,26 @@ template __global__ void dsv41_attn::attn_part_kernel<4, false, true>(dsv41_attn
+ template __global__ void dsv41_attn::attn_part_kernel<4, true, false>(dsv41_attn::Args);
+ template __global__ void dsv41_attn::attn_part_kernel<4, true, true>(dsv41_attn::Args);
+ // dispatch_split's split_kernel<KW, ROWS, HAS_HI, P> at P 1 and 4 (a cluster of 4); P + 16: the partial-tile twins
+-template __global__ void dsv41_attn::split_kernel<2, false, false, 1>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<2, false, true, 1>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<2, true, false, 1>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<2, true, true, 1>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<4, false, false, 1>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<4, false, true, 1>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<4, true, false, 1>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<4, true, true, 1>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<2, false, false, 4>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<2, false, true, 4>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<2, true, false, 4>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<2, true, true, 4>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<4, false, false, 4>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<4, false, true, 4>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<4, true, false, 4>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<4, true, true, 4>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<2, false, false, 17>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<2, false, true, 17>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<2, true, false, 17>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<2, true, true, 17>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<4, false, false, 17>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<4, false, true, 17>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<4, true, false, 17>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<4, true, true, 17>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<2, false, false, 20>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<2, false, true, 20>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<2, true, false, 20>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<2, true, true, 20>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<4, false, false, 20>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<4, false, true, 20>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<4, true, false, 20>(dsv41_attn::Args);
+-template __global__ void dsv41_attn::split_kernel<4, true, true, 20>(dsv41_attn::Args);
++#define DSV41_ATTN_SPLIT_INST(P) \
++    template __global__ void dsv41_attn::split_kernel<2, false, false, P>(dsv41_attn::Args); \
++    template __global__ void dsv41_attn::split_kernel<2, false, true, P>(dsv41_attn::Args); \
++    template __global__ void dsv41_attn::split_kernel<2, true, false, P>(dsv41_attn::Args); \
++    template __global__ void dsv41_attn::split_kernel<2, true, true, P>(dsv41_attn::Args); \
++    template __global__ void dsv41_attn::split_kernel<4, false, false, P>(dsv41_attn::Args); \
++    template __global__ void dsv41_attn::split_kernel<4, false, true, P>(dsv41_attn::Args); \
++    template __global__ void dsv41_attn::split_kernel<4, true, false, P>(dsv41_attn::Args); \
++    template __global__ void dsv41_attn::split_kernel<4, true, true, P>(dsv41_attn::Args)
++DSV41_ATTN_SPLIT_INST(1);
++DSV41_ATTN_SPLIT_INST(2);
++DSV41_ATTN_SPLIT_INST(4);
++DSV41_ATTN_SPLIT_INST(17);
++DSV41_ATTN_SPLIT_INST(18);
++DSV41_ATTN_SPLIT_INST(20);
++#undef DSV41_ATTN_SPLIT_INST
+ // TF_DSV41_ROT_FOLD bit 1's split_rot_kernel<4, ROWS, false, P> (kernels_attn_rot.zig): R1's decode launches
+ template __global__ void dsv41_attn::split_rot_kernel<4, false, false, 1>(dsv41_attn::Args, const dsv41_attn::RotIn);
+ template __global__ void dsv41_attn::split_rot_kernel<4, true, false, 1>(dsv41_attn::Args, const dsv41_attn::RotIn);
++template __global__ void dsv41_attn::split_rot_kernel<4, false, false, 2>(dsv41_attn::Args, const dsv41_attn::RotIn);
++template __global__ void dsv41_attn::split_rot_kernel<4, true, false, 2>(dsv41_attn::Args, const dsv41_attn::RotIn);
+ template __global__ void dsv41_attn::split_rot_kernel<4, false, false, 4>(dsv41_attn::Args, const dsv41_attn::RotIn);
+ template __global__ void dsv41_attn::split_rot_kernel<4, true, false, 4>(dsv41_attn::Args, const dsv41_attn::RotIn);
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_rot.cuh b/zig/kernels/cuda/deepseek_v41/attn_rot.cuh
+index 1427c791c5..dbbb62ca5c 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_rot.cuh
++++ b/zig/kernels/cuda/deepseek_v41/attn_rot.cuh
+@@ -167,8 +167,15 @@ __device__ __forceinline__ void rot_cols(const Args& a, const RotIn& ro, int r,
+ // split_kernel's statements verbatim (attn_split.cuh) on merge_cols_r, then rot_cols over the columns it stored
+ template <int KW, bool ROWS, bool HAS_HI, int P>
+ __global__ void __launch_bounds__(NT, 1) split_rot_kernel(Args a, const RotIn ro) {
+-    using G = Split<P>;
+     extern __shared__ __align__(16) uint8_t sm[];
++    if constexpr (P == 2) {
++        int k, hb, r;
++        if (split2_partial<KW, ROWS, HAS_HI, false>(a, sm, k, hb, r)) {
++            merge_cols_r<ROWS, Split<2>::W>(a, sm, Split<2>::SM_TMAX, r, hb, Split<2>::W * k);
++            rot_cols<Split<2>::W>(a, ro, r, hb, Split<2>::W * k);
++        }
++    } else {
++    using G = Split<P>;
+     const int k = P == 1 ? 0 : static_cast<int>(cl_rank());
+     const int c = blockIdx.x / P, hb = blockIdx.y, r = blockIdx.z;
+     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+@@ -484,4 +491,5 @@ __global__ void __launch_bounds__(NT, 1) split_rot_kernel(Args a, const RotIn ro
+     if (tid == 0) atomicExch(tk, 0);                             // self-cleaning: the next launch / replay
+     merge_cols_r<ROWS, G::W>(a, sm, G::SM_TMAX, r, hb, G::W * k);
+     rot_cols<G::W>(a, ro, r, hb, G::W * k);                     // the fold: its own columns' rows
++    }
+ }
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_split.cuh b/zig/kernels/cuda/deepseek_v41/attn_split.cuh
+index 1e862faa50..8f52a0eb2c 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_split.cuh
++++ b/zig/kernels/cuda/deepseek_v41/attn_split.cuh
+@@ -215,14 +215,19 @@ __device__ void merge_cols(const Args& a, uint8_t* sm, int smt, int r, int hb, i
+     }
+ }
+ 
+-// PP: P (1 or 4) plus PART_TILE when H % 16 != 0; one template, not a wrapper, so P 1 and 4 compile as before.
++#include "attn_split2.cuh"
++
++// PP: P (1, 2 or 4) plus PART_TILE when H % 16 != 0; one template, not a wrapper, so P 1 and 4 compile as before.
+ constexpr int PART_TILE = 16;
+ template <int KW, bool ROWS, bool HAS_HI, int PP>
+ __global__ void __launch_bounds__(NT, 1) split_kernel(Args a) {
+     constexpr int P = PP & ~PART_TILE;
+     constexpr bool PART = (PP & PART_TILE) != 0;
+-    using G = Split<P>;
+     extern __shared__ __align__(16) uint8_t sm[];
++    if constexpr (P == 2) {
++        split2_body<KW, ROWS, HAS_HI, PART>(a, sm);
++    } else {
++    using G = Split<P>;
+     const int k = P == 1 ? 0 : static_cast<int>(cl_rank());
+     const int c = blockIdx.x / P, hb = blockIdx.y, r = blockIdx.z;
+     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+@@ -538,4 +543,5 @@ __global__ void __launch_bounds__(NT, 1) split_kernel(Args a) {
+     __threadfence();
+     if (tid == 0) atomicExch(tk, 0);                             // self-cleaning: the next launch / replay
+     merge_cols<ROWS, G::W, PART>(a, sm, G::SM_TMAX, r, hb, G::W * k);
++    }
+ }
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_split2.cuh b/zig/kernels/cuda/deepseek_v41/attn_split2.cuh
+new file mode 100644
+index 0000000000..39c3a897d5
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/attn_split2.cuh
+@@ -0,0 +1,325 @@
++// P = 2 split attention specialization (82,432 B SMEM, included by attn_split.cuh inside namespace dsv41_attn).
++#pragma once
++
++// P = 2 specialization: local-full (64 x 576 B) + remote-slice (64 x 320 B) = 82,432 B (80.5 KiB), 8/8 active S warps
++template <> struct Split<2> {
++    static constexpr int TPC = 2;
++    static constexpr int KS = 64;
++    static constexpr int W = 256;
++    static constexpr int J = 4;
++    static constexpr int NPW = 1;
++    static constexpr int SLB = 320;
++    static constexpr int SM_Q = 0;                           // 16,384 B
++    static constexpr int SM_LF = 16384;                      // 64 local full rows x 576 B = 36,864 B
++    static constexpr int SM_RS = SM_LF + KS * VB;            // 64 remote slice rows x 320 B = 20,480 B
++    static constexpr int SM_SC = SM_RS + KS * SLB;           // 128 x 8 = 1,024 B
++    static constexpr int SM_P = SM_SC + CH * SB;             // 4,096 B
++    static constexpr int SM_TMAX = SM_P + 4096;
++    static constexpr int SM_WSUM = SM_TMAX + 1024;
++    static constexpr int SM_ROW = SM_WSUM + 1024;
++    static constexpr int SM_PHYS = SM_ROW + 768;
++    static constexpr int SM_MISC = SM_PHYS + 512;
++    static constexpr int SMEM = SM_MISC + 256;               // 82,432 B
++    static_assert(SMEM == 82432 && SMEM <= 101376, "P=2 shared memory");
++};
++
++// P = 2 dequant helpers (local full rows in SM_LF, remote slice rows in SM_RS)
++__device__ __forceinline__ uint32_t spair_k2(const uint8_t* sm, int key, int ck, int k) {
++    using G = Split<2>;
++    if (k < NOPE) {
++        const uint32_t two = *reinterpret_cast<const uint16_t*>(sm + G::SM_LF + swz16(key, k, VB));
++        const float s = pow2b(sm[G::SM_SC + ck * SB + (k >> 6)]);
++        return deq2(two, s, s);
++    }
++    return *reinterpret_cast<const uint32_t*>(sm + G::SM_LF + swz16(key, NOPE + 2 * (k - NOPE), VB));
++}
++
++__device__ __forceinline__ uint32_t spair_n2_local(const uint8_t* sm, int lk0, int lk1, int ck0, int ck1, int n) {
++    using G = Split<2>;
++    if (n < NOPE) {
++        const uint32_t two = sm[G::SM_LF + swz16(lk0, n, VB)] |
++                             (static_cast<uint32_t>(sm[G::SM_LF + swz16(lk1, n, VB)]) << 8);
++        return deq2(two, pow2b(sm[G::SM_SC + ck0 * SB + (n >> 6)]), pow2b(sm[G::SM_SC + ck1 * SB + (n >> 6)]));
++    }
++    const int x = NOPE + 2 * (n - NOPE);
++    return *reinterpret_cast<const uint16_t*>(sm + G::SM_LF + swz16(lk0, x, VB)) |
++           (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(sm + G::SM_LF + swz16(lk1, x, VB))) << 16);
++}
++
++__device__ __forceinline__ uint32_t spair_n2_remote(const uint8_t* sm, int rk0, int rk1, int ck0, int ck1, int n, int x0) {
++    using G = Split<2>;
++    if (n < NOPE) {
++        const int x = n - x0;
++        const uint32_t two = sm[G::SM_RS + swz16(rk0, x, G::SLB)] |
++                             (static_cast<uint32_t>(sm[G::SM_RS + swz16(rk1, x, G::SLB)]) << 8);
++        return deq2(two, pow2b(sm[G::SM_SC + ck0 * SB + (n >> 6)]), pow2b(sm[G::SM_SC + ck1 * SB + (n >> 6)]));
++    }
++    const int x = col2byte(n) - x0;
++    return *reinterpret_cast<const uint16_t*>(sm + G::SM_RS + swz16(rk0, x, G::SLB)) |
++           (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(sm + G::SM_RS + swz16(rk1, x, G::SLB))) << 16);
++}
++
++template <int KW, bool ROWS, bool HAS_HI, bool PART>
++__device__ __forceinline__ bool split2_partial(const Args& a, uint8_t* sm, int& k_out, int& hb_out, int& r_out) {
++    using G = Split<2>;
++    const int k = static_cast<int>(cl_rank());
++    const int c = blockIdx.x >> 1, hb = blockIdx.y, r = blockIdx.z;
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
++    const int H = a.H, R = a.R, HS = PART ? whole_heads(H) : H;
++    if (!chunk_works(a, r, c)) return false;
++    uint4 qv[32 * 32 / NT];
++    {
++        const uint16_t* qb = a.q + (static_cast<long long>(r) * H + hb * BMQ) * D;
++#pragma unroll
++        for (int u = 0; u < 32 * 32 / NT; ++u) {
++            const int i = tid + u * NT, s = i >> 5, ln = i & 31, gg = ln >> 2, tt = ln & 3;
++            const int k0 = klo<KW>(s, tt), k1 = khi<KW>(s, tt);
++            const bool lo = !PART || hb * BMQ + gg < H, hi = !PART || hb * BMQ + gg + 8 < H;
++            qv[u].x = lo ? *reinterpret_cast<const uint32_t*>(qb + gg * D + k0) : 0u;
++            qv[u].y = hi ? *reinterpret_cast<const uint32_t*>(qb + (gg + 8) * D + k0) : 0u;
++            qv[u].z = lo ? *reinterpret_cast<const uint32_t*>(qb + gg * D + k1) : 0u;
++            qv[u].w = hi ? *reinterpret_cast<const uint32_t*>(qb + (gg + 8) * D + k1) : 0u;
++        }
++        if (a.qrope) {
++            const float* csr = a.cs + static_cast<long long>(row_pos<ROWS>(a, r)) * a.csst;
++#pragma unroll
++            for (int u = 0; u < 32 * 32 / NT; ++u) {
++                const int i = tid + u * NT, s = i >> 5, tt = (i & 31) & 3;
++                const int k0 = klo<KW>(s, tt), k1 = khi<KW>(s, tt);
++                if (k0 >= NOPE) {
++                    qv[u].x = rope_word(qv[u].x, csr, (k0 - NOPE) >> 1);
++                    qv[u].y = rope_word(qv[u].y, csr, (k0 - NOPE) >> 1);
++                }
++                if (k1 >= NOPE) {
++                    qv[u].z = rope_word(qv[u].z, csr, (k1 - NOPE) >> 1);
++                    qv[u].w = rope_word(qv[u].w, csr, (k1 - NOPE) >> 1);
++                }
++            }
++        }
++    }
++    int* phys = reinterpret_cast<int*>(sm + G::SM_PHYS);
++    const long long sl = ROWS ? a.sl[r] : 0;
++    if (tid < CH) {
++        int row = -1;
++        if (c < NCOMP) {
++            const int idx = c * CH + tid;
++            if (idx < a.cnt[r]) {
++                const int tk = a.tok[static_cast<long long>(r) * a.ts + idx];
++                if (tk >= 0) {
++                    row = tk;
++                    if (a.psh > 0) {
++                        const int* ptr = a.pt + (ROWS ? sl * a.pts : 0);
++                        row = (ptr[tk >> a.psh] << a.psh) + (tk & ((1 << a.psh) - 1));
++                    }
++                }
++            }
++        } else {
++            const int hi = HAS_HI ? a.hi[r] : row_pos<ROWS>(a, r);
++            const int lo = max(a.lo[r], hi - (WINDOW - 1));
++            const int p = hi - (WINDOW - 1) + tid;
++            if (p >= lo && p >= 0) row = (p % a.ring) + (ROWS ? static_cast<int>(sl) * a.ring : 0);
++        }
++        phys[tid] = row;
++    }
++    __syncthreads();
++    {
++        const bool comp = c < NCOMP;
++        const uint8_t* V = comp ? a.cv : a.sv;
++        const uint8_t* S = comp ? a.csc : a.ssc;
++        const long long vs = comp ? a.cvs : a.svs, ss = comp ? a.css : a.sss;
++        const bool v16 = ((reinterpret_cast<uintptr_t>(V) | static_cast<uintptr_t>(vs)) & 15) == 0;
++        const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
++        const int x0 = col2byte(G::W * k), nsl = (col2byte(G::W * k + G::W) - x0) / 16;
++        const int local_off = G::KS * k;
++        for (int i = tid; i < G::KS * (VB / 16); i += NT) {
++            const int key = i / (VB / 16), pc = i % (VB / 16), row = phys[local_off + key];
++            const long long rr = row >= 0 ? row : 0;
++            stage_piece(base, G::SM_LF, key, VB, pc, V + rr * vs + pc * 16, row >= 0, v16);
++        }
++        const int remote_off = G::KS * (1 - k);
++        for (int i = tid; i < G::KS * nsl; i += NT) {
++            const int key = i / nsl, pc = i % nsl, row = phys[remote_off + key];
++            const long long rr = row >= 0 ? row : 0;
++            stage_piece(base, G::SM_RS, key, G::SLB, pc, V + rr * vs + x0 + pc * 16, row >= 0, v16);
++        }
++        for (int key = tid; key < CH; key += NT) {
++            const int row = phys[key];
++            cp8(base + G::SM_SC + key * SB, S + (row >= 0 ? row : 0) * ss, row >= 0);
++        }
++        asm volatile("cp.async.commit_group;" ::: "memory");
++    }
++#pragma unroll
++    for (int u = 0; u < 32 * 32 / NT; ++u) reinterpret_cast<uint4*>(sm + G::SM_Q)[tid + u * NT] = qv[u];
++    asm volatile("cp.async.wait_group 0;" ::: "memory");
++    __syncthreads();
++    const float NINF = -INFINITY;
++    float* tmax = reinterpret_cast<float*>(sm + G::SM_TMAX);
++    float* wsum = reinterpret_cast<float*>(sm + G::SM_WSUM);
++    float* rowv = reinterpret_cast<float*>(sm + G::SM_ROW);
++    const int n8 = warp & 3;
++    const int ltile = warp >> 2;
++    const int tile = G::TPC * k + ltile;
++    float sv[4] = {0.f, 0.f, 0.f, 0.f};
++    const uint4* qf = reinterpret_cast<const uint4*>(sm + G::SM_Q);
++    const int lk = 32 * ltile + 8 * n8 + g;
++    const int ck = G::KS * k + lk;
++#pragma unroll 4
++    for (int s = 0; s < 32; ++s) {
++        const uint4 af = qf[s * 32 + lane];
++        const int k0 = klo<KW>(s, t), k1 = khi<KW>(s, t);
++        mma(sv, af, spair_k2(sm, lk, ck, k0), spair_k2(sm, lk, ck, k1));
++    }
++    const int kc = 32 * tile + 8 * n8 + 2 * t;
++    const bool v0 = phys[kc] >= 0, v1 = phys[kc + 1] >= 0;
++    sv[0] = v0 ? __fmul_rn(sv[0], __int_as_float(0x3D3504F3)) : NINF;
++    sv[1] = v1 ? __fmul_rn(sv[1], __int_as_float(0x3D3504F3)) : NINF;
++    sv[2] = v0 ? __fmul_rn(sv[2], __int_as_float(0x3D3504F3)) : NINF;
++    sv[3] = v1 ? __fmul_rn(sv[3], __int_as_float(0x3D3504F3)) : NINF;
++    float m0 = fmaxf(sv[0], sv[1]), m1 = fmaxf(sv[2], sv[3]);
++    m0 = fmaxf(m0, __shfl_xor_sync(FULL, m0, 2));
++    m0 = fmaxf(m0, __shfl_xor_sync(FULL, m0, 1));
++    m1 = fmaxf(m1, __shfl_xor_sync(FULL, m1, 2));
++    m1 = fmaxf(m1, __shfl_xor_sync(FULL, m1, 1));
++    if (t == 0) {
++        tmax[(tile * 4 + n8) * 16 + g] = m0;
++        tmax[(tile * 4 + n8) * 16 + g + 8] = m1;
++    }
++    __syncthreads();
++    if (tid < 64 * G::TPC) {
++        const int e = 64 * G::TPC * k + tid;
++        st_peer(tmax + e, 1 - k, __float_as_uint(tmax[e]));
++    }
++    cl_arrive();
++    cl_wait();
++    __syncthreads();
++    if (tid < BMQ) {
++        float m = NINF;
++        for (int tl = 0; tl < 4; ++tl) {
++            const float* tm4 = tmax + tl * 64 + tid;
++            const float tm = fmaxf(fmaxf(tm4[0], tm4[16]), fmaxf(tm4[32], tm4[48]));
++            const bool act = tm != NINF;
++            const float nm = act ? fmaxf(m, tm) : m;
++            const float al = act ? (m == NINF ? 0.f : texp(__fsub_rn(m, nm))) : 1.f;
++            rowv[tl * 16 + tid] = nm;
++            rowv[64 + tl * 16 + tid] = al;
++            rowv[128 + tl * 16 + tid] = act ? 1.f : 0.f;
++            m = nm;
++        }
++        reinterpret_cast<float*>(sm + G::SM_MISC)[tid] = m;
++    }
++    __syncthreads();
++    uint32_t* pf = reinterpret_cast<uint32_t*>(sm + G::SM_P);
++    {
++        float p[4];
++        for (int e = 0; e < 4; ++e) {
++            const int row = g + (e >> 1) * 8;
++            const bool act = rowv[128 + tile * 16 + row] != 0.f;
++            const bool vld = (e & 1) ? v1 : v0;
++            p[e] = (vld && act) ? texp(__fsub_rn(sv[e], rowv[tile * 16 + row])) : 0.f;
++        }
++        float a0 = __fadd_rn(p[0], p[1]), a1 = __fadd_rn(p[2], p[3]);
++        a0 = __fadd_rn(a0, __shfl_xor_sync(FULL, a0, 2));
++        a0 = __fadd_rn(a0, __shfl_xor_sync(FULL, a0, 1));
++        a1 = __fadd_rn(a1, __shfl_xor_sync(FULL, a1, 2));
++        a1 = __fadd_rn(a1, __shfl_xor_sync(FULL, a1, 1));
++        if (t == 0) {
++            wsum[(tile * 4 + n8) * 16 + g] = a0;
++            wsum[(tile * 4 + n8) * 16 + g + 8] = a1;
++        }
++        int step, tq, hi;
++        frag_of<KW>(8 * n8 + 2 * t, step, tq, hi);
++        const __nv_bfloat162 lo2 = __floats2bfloat162_rn(p[0], p[1]), hi2 = __floats2bfloat162_rn(p[2], p[3]);
++        uint32_t* f = pf + ((tile * 2 + step) * 32 + g * 4 + tq) * 4;
++        f[2 * hi] = *reinterpret_cast<const uint32_t*>(&lo2);
++        f[2 * hi + 1] = *reinterpret_cast<const uint32_t*>(&hi2);
++    }
++    __syncthreads();
++    constexpr int NW = G::TPC * (64 + 256);
++    for (int i = tid; i < NW; i += NT) {
++        uint32_t* w = i < 64 * G::TPC ? reinterpret_cast<uint32_t*>(wsum) + 64 * G::TPC * k + i
++                                      : pf + 256 * G::TPC * k + (i - 64 * G::TPC);
++        st_peer(w, 1 - k, *w);
++    }
++    cl_arrive();
++    cl_wait();
++    __syncthreads();
++    if (tid < BMQ) {
++        float l = 0.f;
++        for (int tl = 0; tl < 4; ++tl) {
++            const float* w4 = wsum + tl * 64 + tid;
++            const float sum = __fadd_rn(__fadd_rn(w4[0], w4[32]), __fadd_rn(w4[16], w4[48]));
++            l = __fmaf_rn(l, rowv[64 + tl * 16 + tid], sum);
++        }
++        reinterpret_cast<float*>(sm + G::SM_MISC)[16 + tid] = l;
++    }
++    const int x0 = col2byte(G::W * k);
++    float acc[G::J][4];
++#pragma unroll
++    for (int j = 0; j < G::J; ++j)
++        for (int e = 0; e < 4; ++e) acc[j][e] = 0.f;
++    for (int tl = 0; tl < 4; ++tl) {
++        const float al0 = rowv[64 + tl * 16 + g], al1 = rowv[64 + tl * 16 + g + 8];
++#pragma unroll
++        for (int j = 0; j < G::J; ++j) {
++            acc[j][0] = __fmul_rn(acc[j][0], al0);
++            acc[j][1] = __fmul_rn(acc[j][1], al0);
++            acc[j][2] = __fmul_rn(acc[j][2], al1);
++            acc[j][3] = __fmul_rn(acc[j][3], al1);
++        }
++        const bool is_local = (tl >> 1) == k;
++        const int base_key = (tl & 1) * 32;
++        for (int step = 0; step < 2; ++step) {
++            const uint4 af = reinterpret_cast<const uint4*>(pf)[(tl * 2 + step) * 32 + lane];
++            const int dk0 = klo<KW>(step, t), dk1 = khi<KW>(step, t);
++            const int ck0 = 32 * tl + dk0, ck1 = 32 * tl + dk1;
++            const int rk0 = base_key + dk0, rk1 = base_key + dk1;
++#pragma unroll
++            for (int j = 0; j < G::J; ++j) {
++                const int n = 64 * (G::J * k + j) + 8 * warp + g;
++                if (is_local) {
++                    mma(acc[j], af, spair_n2_local(sm, rk0, rk0 + 1, ck0, ck0 + 1, n),
++                        spair_n2_local(sm, rk1, rk1 + 1, ck1, ck1 + 1, n));
++                } else {
++                    mma(acc[j], af, spair_n2_remote(sm, rk0, rk0 + 1, ck0, ck0 + 1, n, x0),
++                        spair_n2_remote(sm, rk1, rk1 + 1, ck1, ck1 + 1, n, x0));
++                }
++            }
++        }
++    }
++    const long long pbase = (static_cast<long long>(c) * R + r) * HS + hb * BMQ;
++#pragma unroll
++    for (int j = 0; j < G::J; ++j) {
++        const int n = 64 * (G::J * k + j) + 8 * warp + 2 * t;
++        *reinterpret_cast<float2*>(a.po + (pbase + g) * D + n) = make_float2(acc[j][0], acc[j][1]);
++        *reinterpret_cast<float2*>(a.po + (pbase + g + 8) * D + n) = make_float2(acc[j][2], acc[j][3]);
++    }
++    if (tid < BMQ) {
++        a.pm[pbase + tid] = reinterpret_cast<float*>(sm + G::SM_MISC)[tid];
++        a.pl[pbase + tid] = reinterpret_cast<float*>(sm + G::SM_MISC)[16 + tid];
++    }
++    int* flag = reinterpret_cast<int*>(sm + G::SM_MISC) + 32;
++    int* tk = a.ticket + (r * (HS / BMQ) + hb) * MAXP + k;
++    __threadfence();
++    __syncthreads();
++    if (tid == 0) {
++        int need = 0;
++        for (int cc = 0; cc < NCH; ++cc) need += chunk_works(a, r, cc) ? 1 : 0;
++        *flag = atomicAdd(tk, 1) == need - 1;
++    }
++    __syncthreads();
++    if (!*flag) return false;
++    __threadfence();
++    if (tid == 0) atomicExch(tk, 0);
++    k_out = k;
++    hb_out = hb;
++    r_out = r;
++    return true;
++}
++
++template <int KW, bool ROWS, bool HAS_HI, bool PART>
++__device__ __forceinline__ void split2_body(const Args& a, uint8_t* sm) {
++    int k, hb, r;
++    if (split2_partial<KW, ROWS, HAS_HI, PART>(a, sm, k, hb, r)) {
++        merge_cols<ROWS, Split<2>::W, PART>(a, sm, Split<2>::SM_TMAX, r, hb, Split<2>::W * k);
++    }
++}
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index f7fc919034..80b6434f07 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -74,6 +74,14 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb0ELb1ELi1EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb0ELb1ELi1EEEvNS_4ArgsE", .threads = 256, .dynamic = 98816, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 228, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb1ELb0ELi1EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb1ELb0ELi1EEEvNS_4ArgsE", .threads = 256, .dynamic = 98816, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 230, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi1EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi1EEEvNS_4ArgsE", .threads = 256, .dynamic = 98816, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 230, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi2EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi2EEEvNS_4ArgsE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi2EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi2EEEvNS_4ArgsE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi2EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi2EEEvNS_4ArgsE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi2ELb1ELb1ELi2EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi2ELb1ELb1ELi2EEEvNS_4ArgsE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb0ELb0ELi2EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb0ELb0ELi2EEEvNS_4ArgsE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb0ELb1ELi2EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb0ELb1ELi2EEEvNS_4ArgsE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb1ELb0ELi2EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb1ELb0ELi2EEEvNS_4ArgsE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi2EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi2EEEvNS_4ArgsE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi4EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi4EEEvNS_4ArgsE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 88, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi4EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi4EEEvNS_4ArgsE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 88, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi4EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi4EEEvNS_4ArgsE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 90, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+@@ -98,6 +106,14 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb0ELb1ELi17EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb0ELb1ELi17EEEvNS_4ArgsE", .threads = 256, .dynamic = 98816, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 238, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb1ELb0ELi17EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb1ELb0ELi17EEEvNS_4ArgsE", .threads = 256, .dynamic = 98816, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 240, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi17EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi17EEEvNS_4ArgsE", .threads = 256, .dynamic = 98816, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 240, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi18EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi18EEEvNS_4ArgsE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi18EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi18EEEvNS_4ArgsE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi18EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi18EEEvNS_4ArgsE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi2ELb1ELb1ELi18EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi2ELb1ELb1ELi18EEEvNS_4ArgsE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb0ELb0ELi18EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb0ELb0ELi18EEEvNS_4ArgsE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb0ELb1ELi18EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb0ELb1ELi18EEEvNS_4ArgsE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb1ELb0ELi18EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb1ELb0ELi18EEEvNS_4ArgsE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi18EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi18EEEvNS_4ArgsE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi20EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi20EEEvNS_4ArgsE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 88, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi20EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi20EEEvNS_4ArgsE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 88, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi20EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi20EEEvNS_4ArgsE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 88, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+@@ -108,6 +124,8 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi20EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi20EEEvNS_4ArgsE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 88, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn16split_rot_kernelILi4ELb0ELb0ELi1EEEvNS_4ArgsENS_5RotInE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn16split_rot_kernelILi4ELb0ELb0ELi1EEEvNS_4ArgsENS_5RotInE", .threads = 256, .dynamic = 98816, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn16split_rot_kernelILi4ELb1ELb0ELi1EEEvNS_4ArgsENS_5RotInE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn16split_rot_kernelILi4ELb1ELb0ELi1EEEvNS_4ArgsENS_5RotInE", .threads = 256, .dynamic = 98816, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn16split_rot_kernelILi4ELb0ELb0ELi2EEEvNS_4ArgsENS_5RotInE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn16split_rot_kernelILi4ELb0ELb0ELi2EEEvNS_4ArgsENS_5RotInE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn16split_rot_kernelILi4ELb1ELb0ELi2EEEvNS_4ArgsENS_5RotInE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn16split_rot_kernelILi4ELb1ELb0ELi2EEEvNS_4ArgsENS_5RotInE", .threads = 256, .dynamic = 82432, .cluster = 2, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn16split_rot_kernelILi4ELb0ELb0ELi4EEEvNS_4ArgsENS_5RotInE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn16split_rot_kernelILi4ELb0ELb0ELi4EEEvNS_4ArgsENS_5RotInE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn16split_rot_kernelILi4ELb1ELb0ELi4EEEvNS_4ArgsENS_5RotInE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn16split_rot_kernelILi4ELb1ELb0ELi4EEEvNS_4ArgsENS_5RotInE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_topk _ZN10dsv41_topk11topk_kernelENS_4ArgsE", .image = "dsv41_topk", .symbol = "_ZN10dsv41_topk11topk_kernelENS_4ArgsE", .threads = 512, .dynamic = 63488, .cluster = 8, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 64, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/core/contract/registry_union.zig b/zig/src/core/contract/registry_union.zig
+index 66f6f9e8e2..bd06355685 100644
+--- a/zig/src/core/contract/registry_union.zig
++++ b/zig/src/core/contract/registry_union.zig
+@@ -5,7 +5,7 @@ fn has(comptime prior: anytype, comptime record: anytype) bool {
+     return false;
+ }
+ fn count(comptime prior: anytype, comptime additional: anytype) usize {
+-    @setEvalBranchQuota(8000000);
++    @setEvalBranchQuota(16000000);
+     var n: usize = 0;
+     for (additional) |r| if (!has(prior, r)) {
+         n += 1;
+@@ -13,7 +13,7 @@ fn count(comptime prior: anytype, comptime additional: anytype) usize {
+     return n;
+ }
+ pub fn extra(comptime prior: anytype, comptime additional: anytype) [count(prior, additional)]@TypeOf(additional[0]) {
+-    @setEvalBranchQuota(8000000);
++    @setEvalBranchQuota(16000000);
+     var out: [count(prior, additional)]@TypeOf(additional[0]) = undefined;
+     var n: usize = 0;
+     for (additional) |r| if (!has(prior, r)) {
+diff --git a/zig/src/families/deepseek_v41/block_index.zig b/zig/src/families/deepseek_v41/block_index.zig
+index 938f08b89f..6744c83fcf 100644
+--- a/zig/src/families/deepseek_v41/block_index.zig
++++ b/zig/src/families/deepseek_v41/block_index.zig
+@@ -47,7 +47,12 @@ pub fn attnSplitSwaRowsEnv() !u32 {
+     return @import("sys").environment.read(u32, "TF_DSV41_ATTN_SPLIT_SWA_ROWS", default_attn_split_rows);
+ }
+ 
+-/// attn_cuda.split: CTAs a chunk with `r1` (ATTN_SPLIT 4 up to ATTN_SPLIT_ROWS = 2 rows, 1 above)
++/// TF_DSV41_ATTN_SPLIT_P2: opt-in 2-CTA-per-chunk split attention (default off).
++pub fn splitP2Env() !bool {
++    return @import("sys").environment.read(bool, "TF_DSV41_ATTN_SPLIT_P2", false);
++}
++
++/// attn_cuda.split: CTAs a chunk with `r1` (4 for n <= 2, 1 above; 2 at n == 2 with TF_DSV41_ATTN_SPLIT_P2=1).
+ pub fn attnSplit(n: i64) i64 {
+     return attnSplitFor(n, false, default_attn_split_rows, default_attn_split_rows);
+ }
+@@ -55,7 +60,9 @@ pub fn attnSplit(n: i64) i64 {
+ /// attn_cuda.split with separate SWA-only and compressed/full row thresholds (default 2 each).
+ pub fn attnSplitFor(n: i64, swa_only: bool, rows: u32, swa_rows: u32) i64 {
+     const lim: i64 = @intCast(if (swa_only) swa_rows else rows);
+-    return if (n <= lim) 4 else 1;
++    if (n > lim) return 1;
++    if (!swa_only and n == 2 and (splitP2Env() catch false)) return 2;
++    return 4;
+ }
+ 
+ /// The indexer: query projection and rope, scores over the keys, top-k (and a candidate source's blocks).
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 6e3f6636d2..195590980b 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -11,9 +11,10 @@ fn note(f: cuda.Function, threads: u32, shared: u32, cluster: u32) void {
+ pub fn operators(f: dk.ops.Functions) void {
+     const o = dk.ops;
+     for (f.attn) |fun| note(fun, o.attn.NT, o.attn.SMEM, 1);
+-    for (f.attn_split, 0..) |row, pi| for (row) |fun| note(fun, o.attn.NT, o.attn.splitSmem(if (pi == 0) 1 else 4), if (pi == 0) 1 else 4);
++    const split_ps = [_]u32{ 1, 2, 4 };
++    for (f.attn_split, 0..) |row, pi| for (row) |fun| note(fun, o.attn.NT, o.attn.splitSmem(split_ps[pi]), split_ps[pi]);
+     if (f.attn_part) |s| for (s.one) |fun| note(fun, o.attn.NT, o.attn.SMEM, 1);
+-    if (f.attn_part) |s| for (s.split, 0..) |row, pi| for (row) |fun| note(fun, o.attn.NT, o.attn.splitSmem(if (pi == 0) 1 else 4), if (pi == 0) 1 else 4);
++    if (f.attn_part) |s| for (s.split, 0..) |row, pi| for (row) |fun| note(fun, o.attn.NT, o.attn.splitSmem(split_ps[pi]), split_ps[pi]);
+     note(f.topk, o.topk.NT, o.topk.smem(o.topk.MAXEPT), o.topk.MAXCL);
+     note(f.topk_b, o.topk.NT, o.topk.smem(o.topk.MAXEPT), o.topk.MAXCL);
+     note(f.topk_b_stream, o.topk.NT, 0, o.topk.MAXCL);
+@@ -110,7 +111,8 @@ pub fn rot(f: dk.dense.Rot) void {
+     };
+ }
+ pub fn attnRot(f: dk.attn_rot.Rot) void {
+-    for (f.split, 0..) |row, pi| for (row) |fun| note(fun, dk.ops.attn.NT, dk.ops.attn.splitSmem(if (pi == 0) 1 else 4), if (pi == 0) 1 else 4);
++    const split_ps = [_]u32{ 1, 2, 4 };
++    for (f.split, 0..) |row, pi| for (row) |fun| note(fun, dk.ops.attn.NT, dk.ops.attn.splitSmem(split_ps[pi]), split_ps[pi]);
+ }
+ pub fn pfdFp8(f: dk.pfd_fp8.Set) void {
+     const p = dk.ops.pfd;
+diff --git a/zig/src/families/deepseek_v41/env_startup_test.zig b/zig/src/families/deepseek_v41/env_startup_test.zig
+index 356f5479ce..85be8b0325 100644
+--- a/zig/src/families/deepseek_v41/env_startup_test.zig
++++ b/zig/src/families/deepseek_v41/env_startup_test.zig
+@@ -154,6 +154,7 @@ test "DeepSeek strict env: actual flag readers keep defaults, zero, one and name
+         .{ .name = "TF_DSV41_ENGRAM_AIO", .default = false, .read = @import("engram_io.zig").aioEnv },
+         .{ .name = "TF_DSV41_ENGRAM_REAP_BATCH", .default = false, .read = @import("engram_io.zig").reapBatchEnv },
+         .{ .name = "TF_DSV41_ENGRAM_DEDUP", .default = false, .read = @import("engram_rows_linux.zig").dedupEnv },
++        .{ .name = "TF_DSV41_ATTN_SPLIT_P2", .default = false, .read = @import("block_index.zig").splitP2Env },
+         .{ .name = "TF_DSV41_KV_SKIP_CLEAN_SYNC", .default = false, .read = @import("kv").device.skipCleanSyncOn },
+         .{ .name = "TF_DSV41_KV_SPLIT_DEDUP", .default = false, .read = @import("kv").split.dedupOn },
+         .{ .name = "TF_DSV41_KV_SPLIT_EARLY", .default = false, .read = @import("kv").split.earlyOn },
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 6e3df3924a..f34717699e 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 106, 58, 34, 54 }, counts);
++    try t.expectEqual([4]usize{ 107, 58, 34, 54 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels_attn_part.zig b/zig/src/families/deepseek_v41/kernels_attn_part.zig
+index 69b5da3ac5..2416e230d6 100644
+--- a/zig/src/families/deepseek_v41/kernels_attn_part.zig
++++ b/zig/src/families/deepseek_v41/kernels_attn_part.zig
+@@ -3,8 +3,8 @@ const cuda = @import("cuda");
+ const attn = @import("kernels_shapes.zig").attn;
+ const fitShared = @import("cuda").qlinear.block.experts.fitShared;
+ 
+-/// The 8 attention instances and the [P 1, P 4] split ones, in Functions.attn's order (kw 4 | rows | has_hi).
+-pub const Set = struct { one: [8]cuda.Function, split: [2][8]cuda.Function };
++/// The 8 attention instances and the [P 1, P 2, P 4] split ones, in Functions.attn's order (kw 4 | rows | has_hi).
++pub const Set = struct { one: [8]cuda.Function, split: [3][8]cuda.Function };
+ 
+ /// The twins in `m`, or null when its fatbin was built before them.
+ pub fn load(m: cuda.Module, optin: u32) !?Set {
+@@ -14,7 +14,7 @@ pub fn load(m: cuda.Module, optin: u32) !?Set {
+         const name = attn.partSymbol(kw, (i & 2) != 0, (i & 1) != 0);
+         s.one[i] = m.function(name) catch return null;
+         if (!try fitShared(s.one[i], name, attn.SMEM, optin)) return error.SharedMemoryTooSmall;
+-        inline for (.{ 1, 4 }, 0..) |p, pi| {
++        inline for (.{ 1, 2, 4 }, 0..) |p, pi| {
+             const split = attn.splitPartSymbol(kw, (i & 2) != 0, (i & 1) != 0, p);
+             s.split[pi][i] = m.function(split) catch return null;
+             if (!try fitShared(s.split[pi][i], split, attn.splitSmem(p), optin)) return error.SharedMemoryTooSmall;
+diff --git a/zig/src/families/deepseek_v41/kernels_attn_rot.zig b/zig/src/families/deepseek_v41/kernels_attn_rot.zig
+index da1388ff49..39f133d181 100644
+--- a/zig/src/families/deepseek_v41/kernels_attn_rot.zig
++++ b/zig/src/families/deepseek_v41/kernels_attn_rot.zig
+@@ -18,18 +18,18 @@ comptime {
+     std.debug.assert(@sizeOf(RotIn) == 136 and @offsetOf(RotIn, "gk") == 128);
+ }
+ 
+-/// split_rot_kernel<4, ROWS, false, P>: the decode window's KW and no window ends; P 1 and 4 as attn.splitFor.
++/// split_rot_kernel<4, ROWS, false, P>: the decode window's KW and no window ends; P 1, 2 and 4.
+ pub fn symbol(comptime rows: bool, comptime p: u32) [:0]const u8 {
+     return std.fmt.comptimePrint("_ZN10dsv41_attn16split_rot_kernelILi4ELb{d}ELb0ELi{d}EEEvNS_4ArgsENS_5RotInE", .{ @intFromBool(rows), p });
+ }
+ 
+ /// The fold's instances in the attention image (resolved only with the knob: an older image still loads).
+ pub const Rot = struct {
+-    split: [2][2]cuda.Function, // [P 1, P 4][rows]
++    split: [3][2]cuda.Function, // [P 1, P 2, P 4][rows]
+ 
+     pub fn resolve(m_attn: cuda.Module, optin: u32) !Rot {
+         var r: Rot = undefined;
+-        inline for (.{ 1, 4 }, 0..) |p, pi| inline for (.{ false, true }, 0..) |rows, ri| {
++        inline for (.{ 1, 2, 4 }, 0..) |p, pi| inline for (.{ false, true }, 0..) |rows, ri| {
+             const name = symbol(rows, p);
+             r.split[pi][ri] = try m_attn.function(name);
+             if (!try fitShared(r.split[pi][ri], name, attn.splitSmem(p), optin)) return error.SharedMemoryTooSmall;
+@@ -54,7 +54,7 @@ pub fn rotIn(heads: usize, suh: []const u64, gk: usize, xh: u64, offs: []const u
+ 
+ /// A launch the fold admits: `heads` heads' columns covered by the set groups, a built (KW, window ends, P).
+ pub fn admits(ro: RotIn, heads: c_int, kw: u32, has_hi: bool, split: u32) bool {
+-    if (kw != 4 or has_hi or (split != 1 and split != 4) or ro.gk <= 0 or @mod(ro.gk, 128) != 0) return false;
++    if (kw != 4 or has_hi or (split != 1 and split != 2 and split != 4) or ro.gk <= 0 or @mod(ro.gk, 128) != 0) return false;
+     if (@rem(heads, attn.BMQ) != 0) return false; // split_rot_kernel has no partial-tile (PART) twin
+     var groups: i64 = 0;
+     for (ro.xh, ro.suh) |x, s| {
+@@ -74,13 +74,20 @@ pub fn launch(o: ops.Ops, a: attn.Args, ro: RotIn, kw: u32, rows: bool, has_hi:
+     args.add(ro);
+     const hb: usize = @intCast(@divTrunc(a.H, attn.BMQ));
+     const R: usize = @intCast(a.R);
+-    const cluster: ?cuda.Dim3 = if (split == 4) .{ .x = 4 } else null;
+-    try o.go(f.split[@intFromBool(split == 4)][@intFromBool(rows)], .{ attn.NCH * split, hb, R }, attn.NT, attn.splitSmem(split), cluster, &args);
++    const pi: usize = switch (split) {
++        1 => 0,
++        2 => 1,
++        4 => 2,
++        else => return error.Unsupported,
++    };
++    const cluster: ?cuda.Dim3 = if (split > 1) .{ .x = split } else null;
++    try o.go(f.split[pi][@intFromBool(rows)], .{ attn.NCH * split, hb, R }, attn.NT, attn.splitSmem(split), cluster, &args);
+ }
+ 
+ test "attention rot fold: symbols, RotIn's layout and the groups it admits" {
+     const t = std.testing;
+     try t.expectEqualStrings("_ZN10dsv41_attn16split_rot_kernelILi4ELb0ELb0ELi1EEEvNS_4ArgsENS_5RotInE", symbol(false, 1));
++    try t.expectEqualStrings("_ZN10dsv41_attn16split_rot_kernelILi4ELb1ELb0ELi2EEEvNS_4ArgsENS_5RotInE", symbol(true, 2));
+     try t.expectEqualStrings("_ZN10dsv41_attn16split_rot_kernelILi4ELb1ELb0ELi4EEEvNS_4ArgsENS_5RotInE", symbol(true, 4));
+     // TP2's rank: 32 heads, 4 groups of 4,096 columns, rows of 3 at L.o.xh's fusedRot offsets
+     const suh = [_]u64{ 0x1000, 0x3000, 0x5000, 0x7000 };
+@@ -90,6 +97,7 @@ test "attention rot fold: symbols, RotIn's layout and the groups it admits" {
+     try t.expectEqual(@as(u64, 0x5000), ro.suh[2]);
+     try t.expectEqual(@as(u64, 0), ro.xh[4]);
+     try t.expect(admits(ro, 32, 4, false, 1));
++    try t.expect(admits(ro, 32, 4, false, 2));
+     try t.expect(admits(ro, 32, 4, false, 4));
+     try t.expect(!admits(ro, 64, 4, false, 4)); // the groups cover only half of 64 heads' columns
+     try t.expect(!admits(ro, 32, 2, false, 4)); // no KW 2 instance
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 33a707d97c..0835421b1d 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -22,7 +22,7 @@ pub const pfd = shapes.pfd;
+ 
+ pub const Functions = struct {
+     attn: [8]cuda.Function,
+-    attn_split: [2][8]cuda.Function, // [P 1, P 4][instance]
++    attn_split: [3][8]cuda.Function, // [P 1, P 2, P 4][instance]
+     /// the partial-tile twins (heads not a multiple of 16); null in a fatbin built before them
+     attn_part: ?@import("kernels_attn_part.zig").Set = null,
+     attn_rot: ?@import("kernels_attn_rot.zig").Rot = null, // TF_DSV41_ROT_FOLD bit 1 (Kernels.load, with the knob)
+@@ -79,7 +79,7 @@ pub const Functions = struct {
+         inline for (f.attn, 0..) |fun, i| {
+             if (!try fitShared(fun, attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0), attn.SMEM, optin)) return error.SharedMemoryTooSmall;
+         }
+-        inline for (.{ 1, 4 }, 0..) |p, pi| inline for (0..8) |i| {
++        inline for (.{ 1, 2, 4 }, 0..) |p, pi| inline for (0..8) |i| {
+             const name = attn.splitSymbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0, p);
+             f.attn_split[pi][i] = try m_attn.function(name);
+             if (!try fitShared(f.attn_split[pi][i], name, attn.splitSmem(p), optin)) return error.SharedMemoryTooSmall;
+@@ -312,7 +312,8 @@ pub const Ops = struct {
+         switch (split) {
+             0 => try o.go(set.one[i], .{ attn.NCH, hb, R }, attn.NT, attn.SMEM, null, &args),
+             1 => try o.go(set.split[0][i], .{ attn.NCH, hb, R }, attn.NT, attn.splitSmem(1), null, &args),
+-            4 => try o.go(set.split[1][i], .{ attn.NCH * 4, hb, R }, attn.NT, attn.splitSmem(4), .{ .x = 4 }, &args),
++            2 => try o.go(set.split[1][i], .{ attn.NCH * 2, hb, R }, attn.NT, attn.splitSmem(2), .{ .x = 2 }, &args),
++            4 => try o.go(set.split[2][i], .{ attn.NCH * 4, hb, R }, attn.NT, attn.splitSmem(4), .{ .x = 4 }, &args),
+             else => return error.Unsupported,
+         }
+     }
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index 622aecd214..6c1bbaad69 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -84,9 +84,9 @@ pub const attn = struct {
+         return tiles(h) * BMQ;
+     }
+ 
+-    /// Split<P>::SMEM: P 1 the same as attn_kernel's, P 4 the S rows' B pairs beside the PV slice.
++    /// Split<P>::SMEM: P 1 = 98,816 B, P 2 = 82,432 B (80.5 KiB local-full/remote-slice), P 4 = 100,864 B.
+     pub fn splitSmem(p: u32) u32 {
+-        return if (p == 4) 100864 else SMEM;
++        return if (p == 4) 100864 else if (p == 2) 82432 else SMEM;
+     }
+ 
+     /// The ticket's ranks a (row, head tile) once any launch splits: the ticket buffer must hold R tiles(H) * MAXP.
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index eb61f539be..eafb5cd32a 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -16,6 +16,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_VISION_MAX_ROWS", .scope = .dsv41, .kind = .u32, .min = 4, .max = 110000, .forms = "4..110000 max total visual tokens per request (default 40000, or --vision-image-tokens)" },
+     .{ .name = "TF_DSV41_GM_V3", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_RG_TC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ATTN_SPLIT_P2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_DENSE_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GM_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_OWN_PREFILL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

@@ -1,0 +1,428 @@
+From 24fcff5e8adf8e363b15dd3019c8b8de8835c730 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:51:21 +0700
+Subject: [PATCH 093/106] cuda(pfdense_fp8,x3gm_fp8): drop K-loop cvta, 32-bit
+ lanes unpack, pack e4m3x2
+
+Cut K-loop integer/conversion overhead in pfdense_fp8 and pack e4m3x2 conversions in rot_quant (100% bit-exact, 0 new flags, pfdense.cuh and common/ untouched):
+
+- Precompute smem_u32 = tf_common::smem(smem) and per-thread a_ptr/w_ptr/w_stride in fp8_body, issuing tf_common::cp16z and qmm_frag::ldmatrix4 directly with 32-bit shared offsets (eliminating all 15 cvta ops per K-loop across pfd_fp8_256_*).
+- Add local decode2_mul1 using __byte_perm(h0, h1, 0x5410) and 32-bit FastLanes<K2> / e4m3_lanes_tile<K2> for K2 in {10, 12} (exploiting bo in {0, 16} for K2=10 and bo == 0 for K2=12, reading only 3 words and skipping the second uint4 load when off < 2; zero 64-bit shifts or funnel shifts).
+- For BM=256 (TPW=2), schedule the single e4m3_pair decode between kq=0 and kq=1 while af[MT][4] is dead, cutting PTX peak liveness across every pfd_fp8 kernel (256_lanes_k10: 140 -> 124, 256_k12: 145 -> 138, 256_lanes_k12: 137 -> 125; K-loop static ops 397 -> 272 on 256_lanes_k10, 330 -> 261 on 256_k12).
+- Vectorize aligned fp8_body epilogue stores (uint2 for BF16/F16, float4 for F32) with existing 2-pair fallback.
+- Replace four scalar __nv_cvt_float_to_fp8 calls with two packed cvt.rn.satfinite.e4m3x2.f32 (guarded by __CUDA_ARCH__ >= 890, bit-exact to scalar SATFINITE E4M3 with low byte in second float operand) in pfdense_fp8 rot_quant_finish and x3gm_fp8_decode pack_k16_e4m3.
+- Merge the xrow -> xs preload loop into pass m == 0 in x3gm_fp8_decode rot_quant_body (matching pfd_rot_quant2_body), dropping one loop and one barrier (bar.sync 6 -> 5; liveness 51 -> 50).
+---
+ zig/kernels/cuda/exl3_block/pfdense_fp8.cuh   | 248 ++++++++++++++----
+ .../cuda/exl3_block/x3gm_fp8_decode.cuh       |  38 ++-
+ 2 files changed, 215 insertions(+), 71 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh b/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
+index 92011b5f29..657d4b76b1 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
+@@ -59,10 +59,33 @@ __device__ __forceinline__ uint32_t e4m3x4(uint32_t h01, uint32_t h23) {
+ #endif
+ }
+ 
++__device__ __forceinline__ uint32_t e4m3x4_f32(float v0, float v1, float v2, float v3) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++    uint16_t lo, hi;
++    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(lo) : "f"(v0), "f"(v1));
++    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(hi) : "f"(v2), "f"(v3));
++    return (uint32_t)lo | ((uint32_t)hi << 16);
++#else
++    return (uint32_t)__nv_cvt_float_to_fp8(v0, __NV_SATFINITE, __NV_E4M3) |
++           ((uint32_t)__nv_cvt_float_to_fp8(v1, __NV_SATFINITE, __NV_E4M3) << 8) |
++           ((uint32_t)__nv_cvt_float_to_fp8(v2, __NV_SATFINITE, __NV_E4M3) << 16) |
++           ((uint32_t)__nv_cvt_float_to_fp8(v3, __NV_SATFINITE, __NV_E4M3) << 24);
++#endif
++}
++
++__device__ __forceinline__ uint32_t decode2_mul1(uint32_t s0, uint32_t s1) {
++    const uint32_t h0 = __dp4a(s0 * 0x83DCD12Du, 0x01010101u, 0x6400u);
++    const uint32_t h1 = __dp4a(s1 * 0x83DCD12Du, 0x01010101u, 0x6400u);
++    const uint32_t hh = __byte_perm(h0, h1, 0x5410);
++    const half2 r = __hfma2(*reinterpret_cast<const half2*>(&hh), __half2half2(__ushort_as_half(0x1eee)),
++                            __half2half2(__ushort_as_half(0xc931)));
++    return *reinterpret_cast<const uint32_t*>(&r);
++}
++
+ // a lane's 8 states as its e4m3 B fragments: .x the n8 half 0 (k 2t, 2t+1, 2t+8, 2t+9 at column g), .y half 1
+ __device__ __forceinline__ uint2 e4m3_frag(const uint32_t (&s)[8]) {
+-    return make_uint2(e4m3x4(decode2<CB_MUL1>(s[0], s[1]), decode2<CB_MUL1>(s[2], s[3])),
+-                      e4m3x4(decode2<CB_MUL1>(s[4], s[5]), decode2<CB_MUL1>(s[6], s[7])));
++    return make_uint2(e4m3x4(decode2_mul1(s[0], s[1]), decode2_mul1(s[2], s[3])),
++                      e4m3x4(decode2_mul1(s[4], s[5]), decode2_mul1(s[6], s[7])));
+ }
+ 
+ // d += a @ b over k32: a [16 x 32] e4m3 row-major, b [32 x 8] e4m3 col-major
+@@ -81,11 +104,46 @@ __device__ __forceinline__ void mma16832_e4m3(float (&d)[4], const uint32_t (&a)
+ #endif
+ }
+ 
++template <int K2>
++struct FastLanes {
++    uint32_t u_off;
++    uint8_t off;
++    uint8_t bo16;
++    __device__ __forceinline__ FastLanes() = default;
++    __device__ __forceinline__ FastLanes(int ti0, int lane) {
++        const int kk = ti0 >> 3, j = ti0 & 7;
++        const int p = ((kk & 1) * 8 + j) * (4 * K2), wi = p >> 5, c0 = wi >> 2;
++        u_off = (uint32_t)((kk >> 1) * (64 * K2) + (c0 * 32 + lane) * 4) * 4u;
++        off = (uint8_t)(wi & 3);
++        bo16 = (uint8_t)((p & 31) != 0);
++    }
++};
++
++template <int K2>
++__device__ __forceinline__ uint2 e4m3_lanes_tile(uint32_t hi, uint32_t lo, uint32_t p0) {
++    if constexpr (K2 == 10) {
++        return make_uint2(
++            e4m3x4(decode2_mul1((p0 >> 11) & 0xffffu, (p0 >> 6) & 0xffffu),
++                   decode2_mul1((p0 >> 1) & 0xffffu, (hi >> 12) & 0xffffu)),
++            e4m3x4(decode2_mul1((lo >> 15) & 0xffffu, (lo >> 10) & 0xffffu),
++                   decode2_mul1((lo >> 5) & 0xffffu, lo & 0xffffu)));
++    } else {
++        return make_uint2(
++            e4m3x4(decode2_mul1((p0 >> 10) & 0xffffu, (p0 >> 4) & 0xffffu),
++                   decode2_mul1((hi >> 14) & 0xffffu, __byte_perm(hi, 0u, 0x4421))),
++            e4m3x4(decode2_mul1((hi >> 2) & 0xffffu, (lo >> 12) & 0xffffu),
++                   decode2_mul1((lo >> 6) & 0xffffu, lo & 0xffffu)));
++    }
++}
++
+ // warp `warp`'s tile pair ti0, ti0 + 1 of the raw stage W as e4m3 B fragments
+ template <int K2, bool LANES>
+-__device__ __forceinline__ void e4m3_pair(const uint32_t* W, int ti0, int lane, uint2& f0, uint2& f1) {
++__device__ __forceinline__ void e4m3_pair(const unsigned char* Wb, int ti0, const FastLanes<K2>& fl, int lane,
++                                          uint2& f0, uint2& f1) {
+     using L = fp8::Lay<K2>;
+     if constexpr (!LANES) {
++        (void)fl;
++        const uint32_t* W = reinterpret_cast<const uint32_t*>(Wb);
+         uint32_t w[lane_words<K2>()], s[8];
+         load_lane_words<K2>(W + ti0 * L::TW, lane, w);
+         lane_states<K2>(w, lane, s);
+@@ -93,10 +151,49 @@ __device__ __forceinline__ void e4m3_pair(const uint32_t* W, int ti0, int lane,
+         load_lane_words<K2>(W + (ti0 + 1) * L::TW, lane, w);
+         lane_states<K2>(w, lane, s);
+         f1 = e4m3_frag(s);
++    } else if constexpr (K2 == 10 || K2 == 12) {
++        (void)ti0;
++        const uint4 u = *reinterpret_cast<const uint4*>(Wb + fl.u_off);
++        uint32_t x0, x1, x2;
++        if (fl.off == 0) {
++            x0 = u.x; x1 = u.y; x2 = u.z;
++        } else if (fl.off == 1) {
++            x0 = u.y; x1 = u.z; x2 = u.w;
++        } else {
++            const uint4 v = *reinterpret_cast<const uint4*>(Wb + fl.u_off + 512u);
++            if (fl.off == 2) {
++                x0 = u.z; x1 = u.w; x2 = v.x;
++            } else {
++                x0 = u.w; x1 = v.x; x2 = v.y;
++            }
++        }
++        uint32_t hi0, lo0, hi1, lo1;
++        if constexpr (K2 == 10) {
++            if (fl.bo16) {
++                hi0 = __byte_perm(x1, x0, 0x5432);
++                lo0 = __byte_perm(x1, x0, 0x4321);
++                hi1 = __byte_perm(x2, x1, 0x4321);
++                lo1 = x2;
++            } else {
++                hi0 = x0;
++                lo0 = __byte_perm(x1, x0, 0x6543);
++                hi1 = __byte_perm(x2, x1, 0x6543);
++                lo1 = __byte_perm(x2, x1, 0x5432);
++            }
++        } else {
++            hi0 = x0;
++            lo0 = __byte_perm(x1, x0, 0x5432);
++            hi1 = __byte_perm(x2, x1, 0x5432);
++            lo1 = x2;
++        }
++        const uint32_t pre = __shfl_sync(0xffffffffu, __byte_perm(lo0, lo1, 0x5410), (lane + 31) & 31);
++        f0 = e4m3_lanes_tile<K2>(hi0, lo0, __byte_perm(hi0, pre, 0x5432));
++        f1 = e4m3_lanes_tile<K2>(hi1, lo1, __byte_perm(hi1, pre, 0x7632));
+     } else {
++        (void)fl;
+         const int kk = ti0 >> 3, j = ti0 & 7;
+         uint32_t s[2][8];
+-        lanes_pair_states<K2>(W + (kk >> 1) * (64 * K2), kk & 1, j, lane, s);
++        lanes_pair_states<K2>(reinterpret_cast<const uint32_t*>(Wb) + (kk >> 1) * (64 * K2), kk & 1, j, lane, s);
+         f0 = e4m3_frag(s[0]);
+         f1 = e4m3_frag(s[1]);
+     }
+@@ -154,10 +251,7 @@ __device__ __forceinline__ void rot_quant_finish(const half* xh, float* red, flo
+     for (int col = threadIdx.x * 4; col < K; col += fp8::ROT_THREADS * 4) {
+         const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(xh + col));
+         const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(xh + col + 2));
+-        const uint32_t p = (uint32_t)__nv_cvt_float_to_fp8(f0.x * inv, __NV_SATFINITE, __NV_E4M3) |
+-                           ((uint32_t)__nv_cvt_float_to_fp8(f0.y * inv, __NV_SATFINITE, __NV_E4M3) << 8) |
+-                           ((uint32_t)__nv_cvt_float_to_fp8(f1.x * inv, __NV_SATFINITE, __NV_E4M3) << 16) |
+-                           ((uint32_t)__nv_cvt_float_to_fp8(f1.y * inv, __NV_SATFINITE, __NV_E4M3) << 24);
++        const uint32_t p = e4m3x4_f32(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv);
+         const uint32_t pa = __shfl_sync(0xffffffffu, p, base | (q >> 1));        // columns 4 (q / 2) ..
+         const uint32_t pb = __shfl_sync(0xffffffffu, p, base | ((q >> 1) + 2));  // columns 8 + 4 (q / 2) ..
+         *reinterpret_cast<uint32_t*>(orow + col) = __byte_perm(pa, pb, (q & 1) ? 0x7632 : 0x5410);
+@@ -248,27 +342,50 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+     const uint32_t* Tb = a.T + (size_t)pn * a.stride_nb;
+     const uint8_t* x8 = static_cast<const uint8_t*>(a.xh);
+     unsigned char* bdec = smem + L::RING;
+-
+-    auto load_a = [&](int s, int slot) {
+-        uint8_t* A = smem + slot * L::STAGE;
+-        const int k0 = s * K_STEP;
++    const uint32_t smem_u32 = tf_common::smem(smem);
++    constexpr int NA = BM * CPR / THREADS;
++    constexpr int NW_T = (L::W_CHUNKS + THREADS - 1) / THREADS;
++    const uint8_t* a_ptr[NA];
++    const uint32_t* w_ptr[NW_T];
+ #pragma unroll
+-        for (int u = 0; u < BM * CPR / THREADS; ++u) {
+-            const int i = threadIdx.x + u * THREADS, r = i / CPR, c = i % CPR;
+-            const bool ok = m0 + r < M;   // rows past M: zero-filled, no read
+-            cp_async16(A + r * K_STEP + swz<CPR>(r, c) * 16, x8 + (size_t)(ok ? m0 + r : 0) * K + k0 + c * 16, ok);
++    for (int u = 0; u < NA; ++u) {
++        const int i = (int)threadIdx.x + u * THREADS, r = i / CPR, c = i % CPR;
++        a_ptr[u] = x8 + (size_t)(m0 + r < M ? m0 + r : 0) * (size_t)K + c * 16;
++    }
++#pragma unroll
++    for (int u = 0; u < NW_T; ++u) {
++        const int i = (int)threadIdx.x + u * THREADS;
++        const int kk = i / (8 * K2), q = i % (8 * K2);
++        w_ptr[u] = i < L::W_CHUNKS ? Tb + (size_t)kk * (size_t)a.stride_k + q * 4 : Tb;
++    }
++    const size_t w_stride = (size_t)fp8::KT16 * (size_t)a.stride_k;
++    const int ti_base = warp * L::TPW;
++    FastLanes<K2> fl[L::TPW / 2];
++    if constexpr (LANES) {
++#pragma unroll
++        for (int p = 0; p < L::TPW / 2; ++p) fl[p] = FastLanes<K2>(ti_base + 2 * p, lane);
++    }
++    auto issue_a = [&](int s, int slot) {
++        const uint32_t st = smem_u32 + (uint32_t)(slot * L::STAGE);
++        const size_t ko = (size_t)(uint32_t)s * K_STEP;
++#pragma unroll
++        for (int u = 0; u < NA; ++u) {
++            const int i = (int)threadIdx.x + u * THREADS, r = i / CPR, c = i % CPR;
++            tf_common::cp16z(st + (uint32_t)(r * K_STEP + swz<CPR>(r, c) * 16), a_ptr[u] + ko, m0 + r < M);
+         }
+     };
+-    auto load_w = [&](int s, int slot) {
+-        uint32_t* W = reinterpret_cast<uint32_t*>(smem + slot * L::STAGE + L::A_BYTES);
++    auto issue_w = [&](int s, int slot) {
++        const uint32_t st = smem_u32 + (uint32_t)(slot * L::STAGE + L::A_BYTES);
++        const size_t wo = (size_t)(uint32_t)s * w_stride;
+ #pragma unroll
+-        for (int i = threadIdx.x; i < L::W_CHUNKS; i += THREADS) {
+-            const int kk = i / (8 * K2), q = i % (8 * K2);
+-            tf_common::cp16(W + kk * 8 * TW + q * 4, Tb + (size_t)(s * fp8::KT16 + kk) * a.stride_k + q * 4);
++        for (int u = 0; u < NW_T; ++u) {
++            const int i = (int)threadIdx.x + u * THREADS;
++            if (L::W_CHUNKS >= (u + 1) * THREADS || i < L::W_CHUNKS) {
++                const int kk = i / (8 * K2), q = i % (8 * K2);
++                tf_common::cp16z(st + (uint32_t)(kk * 8 * TW + q * 4) * 4u, w_ptr[u] + wo, true);
++            }
+         }
+     };
+-    auto words_of = [&](int slot) { return reinterpret_cast<const uint32_t*>(smem + slot * L::STAGE + L::A_BYTES); };
+-    auto bbuf = [&](int b) { return reinterpret_cast<uint2*>(bdec + b * L::BBUF); };
+ 
+     float acc[MT][2 * NT][4];
+ #pragma unroll
+@@ -279,25 +396,25 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+             for (int c = 0; c < 4; ++c) acc[i][j][c] = 0.f;
+ 
+     // prologue (pfd_kernel's): W(0) in slot NST - 1, then G_s = {A(s), W(s + 1)}; B(0) decoded into buffer 0
+-    load_w(0, NST - 1);
++    issue_w(0, NST - 1);
+     cp_commit();
+ #pragma unroll
+     for (int p = 0; p < NST - 1; ++p) {
+-        if (p < S) load_a(p, p);
+-        if (p + 1 < S) load_w(p + 1, p);
++        if (p < S) issue_a(p, p);
++        if (p + 1 < S) issue_w(p + 1, p);
+         cp_commit();
+     }
+     cp_wait<NST - 1>();
+     bar_sync();
+     {
+-        uint2* D0 = bbuf(0);
++        uint2* D0 = reinterpret_cast<uint2*>(bdec) + ti_base * 32 + lane;
++        const unsigned char* W0 = smem + (NST - 1) * L::STAGE + L::A_BYTES;
+ #pragma unroll
+-        for (int i = 0; i < L::TPW; i += 2) {
+-            const int ti0 = warp * L::TPW + i;
++        for (int p = 0; p < L::TPW / 2; ++p) {
+             uint2 f0, f1;
+-            e4m3_pair<K2, LANES>(words_of(NST - 1), ti0, lane, f0, f1);
+-            D0[ti0 * 32 + lane] = f0;
+-            D0[(ti0 + 1) * 32 + lane] = f1;
++            e4m3_pair<K2, LANES>(W0, ti_base + 2 * p, fl[p], lane, f0, f1);
++            D0[2 * p * 32] = f0;
++            D0[(2 * p + 1) * 32] = f1;
+         }
+     }
+ 
+@@ -307,32 +424,37 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+         cp_wait<NST - 2>();  // G_s landed: A(s), W(s + 1)
+         bar_sync();          // ... for every thread; B(s) decoded; iteration s - 1 done with slot `fill`
+         const int f = s + NST - 1;
+-        if (f < S) load_a(f, fill);
+-        if (f + 1 < S) load_w(f + 1, fill);
++        if (f < S) issue_a(f, fill);
++        if (f + 1 < S) issue_w(f + 1, fill);
+         cp_commit();
+-        const uint8_t* A = smem + cur * L::STAGE;
+-        const uint2* D = bbuf(s & 1);
+-        const uint32_t* Wn = words_of(cur);
+-        uint2* Dn = bbuf((s + 1) & 1);
++        const uint32_t st_u32 = smem_u32 + (uint32_t)(cur * L::STAGE);
++        const uint2* D = reinterpret_cast<const uint2*>(bdec + (s & 1) * L::BBUF) + wn * NT * 32 + lane;
++        const unsigned char* Wn = smem + cur * L::STAGE + L::A_BYTES;
++        uint2* Dn = reinterpret_cast<uint2*>(bdec + ((s + 1) & 1) * L::BBUF) + ti_base * 32 + lane;
+ #pragma unroll
+         for (int kq = 0; kq < fp8::KQ; ++kq) {
++            if (L::TPW == 2 && kq == 1 && s + 1 < S) {
++                uint2 n0, n1;
++                e4m3_pair<K2, LANES>(Wn, ti_base, fl[0], lane, n0, n1);
++                Dn[0] = n0;
++                Dn[32] = n1;
++            }
+             uint32_t af[MT][4];
+ #pragma unroll
+             for (int mt = 0; mt < MT; ++mt) {
+                 const int r = (wm * MT + mt) * 16 + (lane & 15);
+-                ldmatrix4(af[mt], A + r * K_STEP + swz<CPR>(r, 2 * kq + (lane >> 4)) * 16);
++                qmm_frag::ldmatrix4(af[mt], st_u32 + (uint32_t)(r * K_STEP + swz<CPR>(r, 2 * kq + (lane >> 4)) * 16));
+             }
+-            const int ti0 = warp * L::TPW + 2 * kq;
+ #pragma unroll
+             for (int nt = 0; nt < NT; ++nt) {
+-                if (2 * kq < L::TPW && nt == 1 && s + 1 < S) {
++                if (L::TPW > 2 && 2 * kq < L::TPW && nt == 1 && s + 1 < S) {
+                     uint2 n0, n1;
+-                    e4m3_pair<K2, LANES>(Wn, ti0, lane, n0, n1);
+-                    Dn[ti0 * 32 + lane] = n0;
+-                    Dn[(ti0 + 1) * 32 + lane] = n1;
++                    e4m3_pair<K2, LANES>(Wn, ti_base + 2 * kq, fl[L::TPW >= 4 ? kq : 0], lane, n0, n1);
++                    Dn[2 * kq * 32] = n0;
++                    Dn[(2 * kq + 1) * 32] = n1;
+                 }
+-                const uint2 b0 = D[((2 * kq) * 8 + wn * NT + nt) * 32 + lane];
+-                const uint2 b1 = D[((2 * kq + 1) * 8 + wn * NT + nt) * 32 + lane];
++                const uint2 b0 = D[((2 * kq) * 8 + nt) * 32];
++                const uint2 b1 = D[((2 * kq + 1) * 8 + nt) * 32];
+ #pragma unroll
+                 for (int mt = 0; mt < MT; ++mt) {
+                     mma16832_e4m3(acc[mt][2 * nt], af[mt], b0.x, b1.x);
+@@ -390,18 +512,30 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+                 const float s = sv[j] * rs;
+                 v[j] = has_bias ? __fmaf_rn(v[j], s, bb[j]) : __fmul_rn(v[j], s);
+             }
+-            // two column pairs: pfd_kernel's store2 alignment (o_stride even)
++            const long long at0 = row * a.o_stride + col_n;
++            const bool vec4 = (a.o_stride & 3) == 0;
++            if (a.out_type == OUT_BF16 && vec4 && (reinterpret_cast<size_t>(a.out) & 7u) == 0u) {
++                const __nv_bfloat162 p[2] = {__floats2bfloat162_rn(v[0], v[1]), __floats2bfloat162_rn(v[2], v[3])};
++                *reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(a.out) + at0) = *reinterpret_cast<const uint2*>(p);
++            } else if (a.out_type != OUT_F32 && a.out_type != OUT_BF16 && vec4 &&
++                       (reinterpret_cast<size_t>(a.out) & 7u) == 0u) {
++                const half2 p[2] = {__floats2half2_rn(v[0], v[1]), __floats2half2_rn(v[2], v[3])};
++                *reinterpret_cast<uint2*>(static_cast<half*>(a.out) + at0) = *reinterpret_cast<const uint2*>(p);
++            } else if (a.out_type == OUT_F32 && vec4 && (reinterpret_cast<size_t>(a.out) & 15u) == 0u) {
++                *reinterpret_cast<float4*>(static_cast<float*>(a.out) + at0) = make_float4(v[0], v[1], v[2], v[3]);
++            } else {
+ #pragma unroll
+-            for (int h = 0; h < 2; ++h) {
+-                const long long at = row * a.o_stride + col_n + 2 * h;
+-                const float v0 = v[2 * h], v1 = v[2 * h + 1];
+-                if (a.out_type == OUT_F32) {
+-                    *reinterpret_cast<float2*>(static_cast<float*>(a.out) + at) = make_float2(v0, v1);
+-                } else if (a.out_type == OUT_BF16) {
+-                    *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(a.out) + at) =
+-                        __floats2bfloat162_rn(v0, v1);
+-                } else {
+-                    *reinterpret_cast<half2*>(static_cast<half*>(a.out) + at) = __floats2half2_rn(v0, v1);
++                for (int h = 0; h < 2; ++h) {
++                    const long long at = at0 + 2 * h;
++                    const float v0 = v[2 * h], v1 = v[2 * h + 1];
++                    if (a.out_type == OUT_F32) {
++                        *reinterpret_cast<float2*>(static_cast<float*>(a.out) + at) = make_float2(v0, v1);
++                    } else if (a.out_type == OUT_BF16) {
++                        *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(a.out) + at) =
++                            __floats2bfloat162_rn(v0, v1);
++                    } else {
++                        *reinterpret_cast<half2*>(static_cast<half*>(a.out) + at) = __floats2half2_rn(v0, v1);
++                    }
+                 }
+             }
+         }
+diff --git a/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh b/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
+index c4a4535753..795475366b 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
++++ b/zig/kernels/cuda/exl3_block/x3gm_fp8_decode.cuh
+@@ -178,10 +178,18 @@ __device__ __forceinline__ void decode_tile_e4m3(const uint32_t* tile, const Fas
+ }
+ 
+ __device__ __forceinline__ uint32_t pack_k16_e4m3(float v0, float v1, float v2, float v3, float inv, int lane) {
+-    const uint32_t p = (uint32_t)__nv_cvt_float_to_fp8(v0 * inv, __NV_SATFINITE, __NV_E4M3) |
+-                       ((uint32_t)__nv_cvt_float_to_fp8(v1 * inv, __NV_SATFINITE, __NV_E4M3) << 8) |
+-                       ((uint32_t)__nv_cvt_float_to_fp8(v2 * inv, __NV_SATFINITE, __NV_E4M3) << 16) |
+-                       ((uint32_t)__nv_cvt_float_to_fp8(v3 * inv, __NV_SATFINITE, __NV_E4M3) << 24);
++    const float s0 = v0 * inv, s1 = v1 * inv, s2 = v2 * inv, s3 = v3 * inv;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++    uint16_t lo, hi;
++    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(lo) : "f"(s0), "f"(s1));
++    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(hi) : "f"(s2), "f"(s3));
++    const uint32_t p = (uint32_t)lo | ((uint32_t)hi << 16);
++#else
++    const uint32_t p = (uint32_t)__nv_cvt_float_to_fp8(s0, __NV_SATFINITE, __NV_E4M3) |
++                       ((uint32_t)__nv_cvt_float_to_fp8(s1, __NV_SATFINITE, __NV_E4M3) << 8) |
++                       ((uint32_t)__nv_cvt_float_to_fp8(s2, __NV_SATFINITE, __NV_E4M3) << 16) |
++                       ((uint32_t)__nv_cvt_float_to_fp8(s3, __NV_SATFINITE, __NV_E4M3) << 24);
++#endif
+     const int q = lane & 3, base = lane & ~3;
+     const uint32_t pa = __shfl_sync(0xffffffffu, p, base | (q >> 1));
+     const uint32_t pb = __shfl_sync(0xffffffffu, p, base | ((q >> 1) + 2));
+@@ -225,15 +233,6 @@ __device__ __forceinline__ void rot_quant_body(const __nv_bfloat16* __restrict__
+     constexpr int NWR = ROT_THREADS / 32;
+     const __nv_bfloat16* xrow = x + (size_t)(p / slots) * (size_t)x_stride;
+     const bool aligned8 = ((reinterpret_cast<size_t>(x) & 7u) == 0u) && ((x_stride & 3) == 0);
+-    for (int blk = warp; blk < KB; blk += NWR) {
+-        const int col = blk * 128 + 4 * lane;
+-        if (aligned8) {
+-            *reinterpret_cast<uint2*>(xs + col) = __ldg(reinterpret_cast<const uint2*>(xrow + col));
+-        } else {
+-            for (int j = 0; j < 4; ++j) xs[col + j] = xrow[col + j];
+-        }
+-    }
+-    __syncthreads();
+ #pragma unroll
+     for (int m = 0; m < 2; ++m) {
+         if (m > 0) __syncthreads();
+@@ -241,7 +240,18 @@ __device__ __forceinline__ void rot_quant_body(const __nv_bfloat16* __restrict__
+         float amax = 0.f;
+         for (int blk = warp; blk < KB; blk += NWR) {
+             const int col = blk * 128 + 4 * lane;
+-            const uint2 xu = *reinterpret_cast<const uint2*>(xs + col);
++            uint2 xu;
++            if (m == 0) {
++                if (aligned8) {
++                    xu = __ldg(reinterpret_cast<const uint2*>(xrow + col));
++                    *reinterpret_cast<uint2*>(xs + col) = xu;
++                } else {
++                    for (int j = 0; j < 4; ++j) xs[col + j] = xrow[col + j];
++                    xu = *reinterpret_cast<const uint2*>(xs + col);
++                }
++            } else {
++                xu = *reinterpret_cast<const uint2*>(xs + col);
++            }
+             const float2 xa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xu.x));
+             const float2 xb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xu.y));
+             const uint2 su = __ldg(reinterpret_cast<const uint2*>(suh + col));

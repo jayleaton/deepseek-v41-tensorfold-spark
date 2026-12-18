@@ -1,0 +1,820 @@
+From 7db12898e6ac190084b3ffd03d32e5a31d6bccab Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 23:29:01 +0700
+Subject: [PATCH 76/82] dsv41: parallel router_gemv select/group kernels and
+ SM-aware wide grid
+
+Replace the serialized single-CTA last-arrival tail in router_gemv dispatch with dedicated bit-exact parallel selection kernels launched after select=0 GEMV, eliminating 192-CTA fence/atomic contention and 2-warp (64-thread) tail serialization on both sm_120 and sm_121.
+
+- router_gemv_select.cuh / router_gemv.cu: add select_group_kernel<WPR> (WPR in {1,2,4,8,16}, 512 threads, 5,824 B static smem) for grouped R <= 16 calls and select_row_kernel (1 CTA/row, 1 thread/expert, 1,604 B static smem) for ungrouped calls, preserving exact (score desc, id asc) total order, softplus/sqrt/bias ops, prune_pass via shared memory (no global reload), kit rounding, and group_rows output. Pipeline lg/bias loads ahead of softplus in select_row and skip integer division in group_rows when maxm <= 16.
+- router_gemv_ops.zig / kernels_shapes.zig / kernels_ops.zig / kernels.zig: resolve the parallel select kernels optionally (falling back to the fused tail when absent), thread k.sms into ops.Ops, and widen underfilled grids on high-SM GPUs (sms > 48) using existing bit-exact instances (e.g., wide R=17..32 from 48 to 288-384 CTAs, R=33..64 from 72-96 to 288-384 CTAs, and E=128 narrow from nw=2 to nw=1 when not in narrow_extra_rts), leaving <= 48-SM configs verbatim. Keeps kernels_ops.zig at 590 lines (<= 600).
+- catalog_geometry.zig / dsv41_pending_2.zig: register the 6 new 512-thread symbols with pending compiled-usage records for GPU ptxas refresh.
+---
+ zig/kernels/cuda/deepseek_v41/router_gemv.cu  |  29 +-
+ .../cuda/deepseek_v41/router_gemv_select.cuh  | 287 +++++++++++++++++
+ zig/src/core/contract/dsv41_pending_2.zig     |   6 +
+ .../deepseek_v41/catalog_geometry.zig         |   4 +
+ zig/src/families/deepseek_v41/kernels.zig     |   3 +-
+ zig/src/families/deepseek_v41/kernels_ops.zig |  20 +-
+ .../families/deepseek_v41/kernels_shapes.zig  |   7 +
+ .../families/deepseek_v41/router_gemv_ops.zig | 302 ++++++++++++++++++
+ 8 files changed, 634 insertions(+), 24 deletions(-)
+ create mode 100644 zig/kernels/cuda/deepseek_v41/router_gemv_select.cuh
+ create mode 100644 zig/src/families/deepseek_v41/router_gemv_ops.zig
+
+diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv.cu b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+index b2e3d319c5..dd6a6cc1c0 100644
+--- a/zig/kernels/cuda/deepseek_v41/router_gemv.cu
++++ b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+@@ -112,12 +112,15 @@ __device__ __forceinline__ void select_row(const float* lg, const float* __restr
+ #pragma unroll
+     for (int i = 0; i < EPL; ++i) {
+         const int e = lane + 32 * i;
+-        if (e < E) {
+-            s[i] = __fsqrt_rn(softplus(__ldcg(lg + e)));
+-            ch[i] = __fadd_rn(s[i], bias[e]);
+-        } else {
+-            s[i] = 0.0f;
+-            ch[i] = -INFINITY;
++        s[i] = e < E ? __ldcg(lg + e) : 0.0f;
++        ch[i] = e < E ? __ldg(bias + e) : -INFINITY;
++    }
++#pragma unroll
++    for (int i = 0; i < EPL; ++i) {
++        if (lane + 32 * i < E) {
++            const float sv = __fsqrt_rn(softplus(s[i]));
++            ch[i] = __fadd_rn(sv, ch[i]);
++            s[i] = sv;
+         }
+     }
+     float sp[KMAX];
+@@ -223,6 +226,8 @@ __device__ __forceinline__ void group_rows(const Args& a, const int* psh, int* s
+             a.gid[place] = e;
+             gpl[e] = place;
+             cpl[place] = gc[e];
++            if (a.maxm <= 16)
++                for (int j = gc[e]; j < a.maxm; ++j) a.gmem[(size_t)place * a.maxm + j] = -1;
+             ++place;
+         }
+     if (tid == 0) a.gcnt[0] = total;
+@@ -234,8 +239,9 @@ __device__ __forceinline__ void group_rows(const Args& a, const int* psh, int* s
+         for (int q = 0; q < i; ++q) rank += psh[q] == e;
+         if (rank < a.maxm) a.gmem[(size_t)gpl[e] * a.maxm + rank] = (i / a.slots) * 32 + i % a.slots;
+     }
+-    for (int q = tid; q < total * a.maxm; q += T)
+-        if (q % a.maxm >= cpl[q / a.maxm]) a.gmem[q] = -1;
++    if (a.maxm > 16)
++        for (int q = tid; q < total * a.maxm; q += T)
++            if (q % a.maxm >= cpl[q / a.maxm]) a.gmem[q] = -1;
+ }
+ 
+ // Fused tail: the row tile's last CTA selects its rows, groups them (GROUP), resets the counter; sh: TAIL_INTS ints
+@@ -354,6 +360,7 @@ __global__ void __launch_bounds__(NW * 32) gemv_kernel(const Args a) {
+ 
+ #include "router_narrow.cuh"
+ #include "router_tc.cuh"
++#include "router_gemv_select.cuh"
+ 
+ template <int RT, int NW>
+ cudaError_t launch_narrow(const Args& a, cudaStream_t stream) {
+@@ -522,3 +529,9 @@ template __global__ void dsv41_rg::narrow_kernel<16, 8>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<9, 2>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<10, 2>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<12, 2>(const dsv41_rg::Args);
++// Parallel selection/grouping kernels (bit-exact; launched after select=0 GEMV).
++template __global__ void dsv41_rg::select_group_kernel<1>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::select_group_kernel<2>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::select_group_kernel<4>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::select_group_kernel<8>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::select_group_kernel<16>(const dsv41_rg::Args);
+diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv_select.cuh b/zig/kernels/cuda/deepseek_v41/router_gemv_select.cuh
+new file mode 100644
+index 0000000000..7c63dd0d0f
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/router_gemv_select.cuh
+@@ -0,0 +1,287 @@
++// Parallel router selection and grouping kernels for router_gemv.cu, inside namespace dsv41_rg.
++#pragma once
++
++constexpr int GROUP16_INTS = 2 * GE_MAX + PICKS_MAX + 16;
++
++// Finalizes one row's normalized (and optionally pruned / fp16-rounded) picks and weights on lane 0.
++__device__ __forceinline__ void select_finalize(const Args& a, int r, const float (&sp)[KMAX], const int (&ip)[KMAX],
++                                                float total, int* psh_row, float* wsh_row) {
++    int* pick_out = a.pick + (size_t)r * a.slots;
++    float* wts_out = a.wts + (size_t)r * a.slots;
++    const float denom = __fadd_rn(total, a.eps);
++    if (a.prune.on) {
++#pragma unroll
++        for (int t = 0; t < KMAX; ++t) {
++            if (t >= a.K) break;
++            psh_row[t] = ip[t];
++            wsh_row[t] = __fmul_rn(a.scale, __fdiv_rn(sp[t], denom));
++        }
++        prune_pass(a.prune, a.K, a.kit, psh_row, wsh_row, psh_row);
++#pragma unroll
++        for (int t = 0; t < KMAX; ++t) {
++            if (t >= a.K) break;
++            pick_out[t] = psh_row[t];
++            wts_out[t] = wsh_row[t];
++        }
++    } else {
++#pragma unroll
++        for (int t = 0; t < KMAX; ++t) {
++            if (t >= a.K) break;
++            float w = __fmul_rn(a.scale, __fdiv_rn(sp[t], denom));
++            if (a.kit) w = __half2float(__float2half_rn(w));
++            pick_out[t] = ip[t];
++            wts_out[t] = w;
++            psh_row[t] = ip[t];
++        }
++    }
++    if (a.slots > a.K) {
++        pick_out[a.K] = a.E;
++        wts_out[a.K] = 1.0f;
++        psh_row[a.K] = a.E;
++    }
++}
++
++// Extracts one warp's top-K under strict total order (score desc, id asc), storing into (out_ch, out_s, out_e).
++template <int PER>
++__device__ __forceinline__ void warp_topk_slice(const float* lg, const float* __restrict__ bias, int E, int K, int rw,
++                                                int lane, float* out_ch, float* out_s, int* out_e) {
++    float s[PER], ch[PER];
++#pragma unroll
++    for (int i = 0; i < PER; ++i) {
++        const int e = (rw * PER + i) * 32 + lane;
++        s[i] = e < E ? __ldcg(lg + e) : 0.0f;
++        ch[i] = e < E ? __ldg(bias + e) : -INFINITY;
++    }
++#pragma unroll
++    for (int i = 0; i < PER; ++i) {
++        if ((rw * PER + i) * 32 + lane < E) {
++            const float sv = __fsqrt_rn(softplus(s[i]));
++            ch[i] = __fadd_rn(sv, ch[i]);
++            s[i] = sv;
++        }
++    }
++#pragma unroll
++    for (int t = 0; t < KMAX; ++t) {
++        if (t >= K) break;
++        float bv = -INFINITY, bs = 0.0f;
++        int bi = 0x7fffffff;
++#pragma unroll
++        for (int i = 0; i < PER; ++i) {
++            const int e = (rw * PER + i) * 32 + lane;
++            if (ch[i] > bv) { bv = ch[i]; bs = s[i]; bi = e; }
++        }
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
++            const float os = __shfl_xor_sync(0xffffffffu, bs, o);
++            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
++            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bs = os; bi = oi; }
++        }
++#pragma unroll
++        for (int i = 0; i < PER; ++i)
++            if ((rw * PER + i) * 32 + lane == bi) ch[i] = -INFINITY;
++        if (lane == 0) { out_ch[t] = bv; out_s[t] = bs; out_e[t] = bi; }
++    }
++}
++
++// Merges nc <= 32 * CM per-warp top-K candidates in one warp under strict total order (score desc, id asc).
++template <int CM>
++__device__ __forceinline__ void warp_merge_cands(const float* cch, const float* cs, const int* ce, int nc, int K,
++                                                 int lane, float (&sp)[KMAX], int (&ip)[KMAX], float& total) {
++    float bv_arr[CM], bs_arr[CM];
++    int bi_arr[CM];
++#pragma unroll
++    for (int i = 0; i < CM; ++i) {
++        const int c = lane + 32 * i;
++        if (c < nc) {
++            bv_arr[i] = cch[c];
++            bs_arr[i] = cs[c];
++            bi_arr[i] = ce[c];
++        } else {
++            bv_arr[i] = -INFINITY;
++            bs_arr[i] = 0.0f;
++            bi_arr[i] = 0x7fffffff;
++        }
++    }
++    total = 0.0f;
++#pragma unroll
++    for (int t = 0; t < KMAX; ++t) {
++        if (t >= K) break;
++        float bv = -INFINITY, bs = 0.0f;
++        int bi = 0x7fffffff;
++#pragma unroll
++        for (int i = 0; i < CM; ++i)
++            if (bv_arr[i] > bv || (bv_arr[i] == bv && bi_arr[i] < bi)) {
++                bv = bv_arr[i]; bs = bs_arr[i]; bi = bi_arr[i];
++            }
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
++            const float os = __shfl_xor_sync(0xffffffffu, bs, o);
++            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
++            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bs = os; bi = oi; }
++        }
++#pragma unroll
++        for (int i = 0; i < CM; ++i)
++            if (bi_arr[i] == bi) { bv_arr[i] = -INFINITY; bi_arr[i] = 0x7fffffff; }
++        sp[t] = bs;
++        ip[t] = bi;
++        total = __fadd_rn(total, bs);
++    }
++}
++
++// Single-CTA 16-warp selection + optional grouping for R <= 16 (WPR warps a row, exact total order).
++template <int WPR>
++__global__ void __launch_bounds__(512) select_group_kernel(const Args a) {
++    constexpr int PER = EPL / WPR;
++    constexpr int CM = (WPR * KMAX + 31) / 32;
++    static_assert(EPL % WPR == 0 && WPR >= 1 && WPR <= 16, "WPR divides 16");
++    __shared__ union {
++        struct {
++            float ch[16 * KMAX];
++            float s[16 * KMAX];
++            int e[16 * KMAX];
++        } cand;
++        int gsh[GROUP16_INTS];
++    } sh;
++    __shared__ int psh[PICKS_MAX];
++    __shared__ float wsh[16][KMAX];
++
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const int r = warp / WPR, rw = warp % WPR;
++    if constexpr (WPR == 1) {
++        if (r < a.R) {
++            const float* lg = a.lg + (size_t)r * a.E;
++            float s[EPL], ch[EPL];
++#pragma unroll
++            for (int i = 0; i < EPL; ++i) {
++                const int e = lane + 32 * i;
++                s[i] = e < a.E ? __ldcg(lg + e) : 0.0f;
++                ch[i] = e < a.E ? __ldg(a.bias + e) : -INFINITY;
++            }
++#pragma unroll
++            for (int i = 0; i < EPL; ++i) {
++                if (lane + 32 * i < a.E) {
++                    const float sv = __fsqrt_rn(softplus(s[i]));
++                    ch[i] = __fadd_rn(sv, ch[i]);
++                    s[i] = sv;
++                }
++            }
++            float sp[KMAX];
++            int ip[KMAX];
++            float total = 0.0f;
++#pragma unroll
++            for (int t = 0; t < KMAX; ++t) {
++                if (t >= a.K) break;
++                float bv = -INFINITY, bs = 0.0f;
++                int bi = 0x7fffffff;
++#pragma unroll
++                for (int i = 0; i < EPL; ++i)
++                    if (ch[i] > bv) { bv = ch[i]; bs = s[i]; bi = lane + 32 * i; }
++#pragma unroll
++                for (int o = 16; o > 0; o >>= 1) {
++                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
++                    const float os = __shfl_xor_sync(0xffffffffu, bs, o);
++                    const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
++                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bs = os; bi = oi; }
++                }
++#pragma unroll
++                for (int i = 0; i < EPL; ++i)
++                    if (lane + 32 * i == bi) ch[i] = -INFINITY;
++                sp[t] = bs;
++                ip[t] = bi;
++                total = __fadd_rn(total, bs);
++            }
++            if (lane == 0) select_finalize(a, r, sp, ip, total, psh + r * a.slots, wsh[r]);
++        }
++    } else {
++        const int base = r * WPR * KMAX;
++        if (r < a.R) {
++            const int off = base + rw * a.K;
++            warp_topk_slice<PER>(a.lg + (size_t)r * a.E, a.bias, a.E, a.K, rw, lane,
++                                 sh.cand.ch + off, sh.cand.s + off, sh.cand.e + off);
++        }
++        __syncthreads();
++        if (r < a.R && rw == 0) {
++            float sp[KMAX];
++            int ip[KMAX];
++            float total = 0.0f;
++            warp_merge_cands<CM>(sh.cand.ch + base, sh.cand.s + base, sh.cand.e + base,
++                                 WPR * a.K, a.K, lane, sp, ip, total);
++            if (lane == 0) select_finalize(a, r, sp, ip, total, psh + r * a.slots, wsh[r]);
++        }
++    }
++    if (a.group) {
++        __syncthreads();
++        group_rows<16>(a, psh, sh.gsh, tid);
++    }
++}
++
++// One-CTA-per-row selection for group == 0: 1 thread per expert (blockDim.x = ceil(E / 32) * 32 <= 512).
++__global__ void __launch_bounds__(512) select_row_kernel(const Args a) {
++    __shared__ float cand_ch[16 * KMAX];
++    __shared__ float cand_s[16 * KMAX];
++    __shared__ int cand_e[16 * KMAX];
++    __shared__ int psh_row[KMAX + 1];
++    __shared__ float wsh_row[KMAX];
++
++    const int r = blockIdx.x;
++    if (r >= a.R) return;
++    const int e = threadIdx.x, lane = e & 31, warp = e >> 5, nwarps = blockDim.x >> 5;
++    float s = e < a.E ? __ldcg(a.lg + (size_t)r * a.E + e) : 0.0f;
++    float ch = e < a.E ? __ldg(a.bias + e) : -INFINITY;
++    if (e < a.E) {
++        s = __fsqrt_rn(softplus(s));
++        ch = __fadd_rn(s, ch);
++    }
++    if (nwarps == 1) {
++        float sp[KMAX];
++        int ip[KMAX];
++        float total = 0.0f;
++#pragma unroll
++        for (int t = 0; t < KMAX; ++t) {
++            if (t >= a.K) break;
++            const bool valid = ch > -INFINITY;
++            float bv = valid ? ch : -INFINITY, bs = valid ? s : 0.0f;
++            int bi = valid ? e : 0x7fffffff;
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) {
++                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
++                const float os = __shfl_xor_sync(0xffffffffu, bs, o);
++                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
++                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bs = os; bi = oi; }
++            }
++            if (e == bi) ch = -INFINITY;
++            sp[t] = bs;
++            ip[t] = bi;
++            total = __fadd_rn(total, bs);
++        }
++        if (lane == 0) select_finalize(a, r, sp, ip, total, psh_row, wsh_row);
++        return;
++    }
++    const int off = warp * a.K;
++#pragma unroll
++    for (int t = 0; t < KMAX; ++t) {
++        if (t >= a.K) break;
++        const bool valid = ch > -INFINITY;
++        float bv = valid ? ch : -INFINITY, bs = valid ? s : 0.0f;
++        int bi = valid ? e : 0x7fffffff;
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
++            const float os = __shfl_xor_sync(0xffffffffu, bs, o);
++            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
++            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bs = os; bi = oi; }
++        }
++        if (e == bi) ch = -INFINITY;
++        if (lane == 0) { cand_ch[off + t] = bv; cand_s[off + t] = bs; cand_e[off + t] = bi; }
++    }
++    __syncthreads();
++    if (warp == 0) {
++        float sp[KMAX];
++        int ip[KMAX];
++        float total = 0.0f;
++        warp_merge_cands<4>(cand_ch, cand_s, cand_e, nwarps * a.K, a.K, lane, sp, ip, total);
++        if (lane == 0) select_finalize(a, r, sp, ip, total, psh_row, wsh_row);
++    }
++}
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index 402378b6f8..572c2d2bba 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -205,6 +205,12 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13narrow_kernelILi9ELi2EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13narrow_kernelILi9ELi2EEEvNS_4ArgsE", .threads = 64, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13narrow_kernelILi10ELi2EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13narrow_kernelILi10ELi2EEEvNS_4ArgsE", .threads = 64, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg13narrow_kernelILi12ELi2EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg13narrow_kernelILi12ELi2EEEvNS_4ArgsE", .threads = 64, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg19select_group_kernelILi1EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg19select_group_kernelILi1EEEvNS_4ArgsE", .threads = 512, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg19select_group_kernelILi2EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg19select_group_kernelILi2EEEvNS_4ArgsE", .threads = 512, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg19select_group_kernelILi4EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg19select_group_kernelILi4EEEvNS_4ArgsE", .threads = 512, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg19select_group_kernelILi8EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg19select_group_kernelILi8EEEvNS_4ArgsE", .threads = 512, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg19select_group_kernelILi16EEEvNS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg19select_group_kernelILi16EEEvNS_4ArgsE", .threads = 512, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_router_gemv _ZN8dsv41_rg17select_row_kernelENS_4ArgsE", .image = "dsv41_router_gemv", .symbol = "_ZN8dsv41_rg17select_row_kernelENS_4ArgsE", .threads = 512, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k8 _ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi3EEEEEvNS_4ArgsE", .image = "dsv41_pfdense_k8", .symbol = "_ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi3EEEEEvNS_4ArgsE", .threads = 256, .dynamic = 47104, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 126, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k8 _ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi4EEEEEvNS_4ArgsE", .image = "dsv41_pfdense_k8", .symbol = "_ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi4EEEEEvNS_4ArgsE", .threads = 256, .dynamic = 57344, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 130, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k8 _ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi3EEEEEvNS_4ArgsE", .image = "dsv41_pfdense_k8", .symbol = "_ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi3EEEEEvNS_4ArgsE", .threads = 256, .dynamic = 47104, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 615c8bbd06..002a1c5665 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -30,6 +30,10 @@ pub fn operators(f: dk.ops.Functions) void {
+     for (f.narrow) |row| for (row, 0..) |fun, i| note(fun, o.rg.narrow[i] * 32, 0, 1);
+     for (f.narrow_extra) |fun| note(fun, 2 * 32, 0, 1);
+     for ([_]cuda.Function{ f.rg_tc.route, f.rg_tc.ix_wp }) |fun| note(fun, o.rg.tc_threads, 0, 1);
++    if (f.rg_sel) |s| {
++        for (s.group) |fun| note(fun, o.rg.select_threads, 0, 1);
++        note(s.row, o.rg.select_threads, 0, 1);
++    }
+     for (f.pfd, 0..) |width, ki| for (width) |row| for (row, 0..) |fun, i| if (fun) |value| {
+         note(value, o.pfd.threads(i), o.pfd.smem(i, o.pfd.k2s[ki]), 1);
+     };
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 94436d67a7..3ec7914246 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -205,7 +205,7 @@ pub const Kernels = struct {
+ 
+     /// Attention, top-k, mHC, router, pfdense, Engram gate and L2 launches on one stream.
+     pub fn others(k: *const Kernels, s: cuda.Stream) ops.Ops {
+-        return .{ .f = &k.ops, .s = s };
++        return .{ .f = &k.ops, .s = s, .sms = k.sms };
+     }
+ 
+     pub fn kvStore(k: *const Kernels, s: cuda.Stream) kv_glue.Ops {
+@@ -247,6 +247,7 @@ test {
+     _ = @import("release_split.zig");
+     std.testing.refAllDecls(@import("kernels_replay_release.zig"));
+     _ = @import("kernels_shapes.zig");
++    _ = @import("router_gemv_ops.zig");
+     _ = attn_rot;
+     _ = pfd_fp8;
+     _ = gm_fp8;
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index e713273bc9..6149ee5e68 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -37,6 +37,7 @@ pub const Functions = struct {
+     mhc_pf_fused: ?@import("kernels_mhc_pf.zig").Set = null,
+     gemv: [rg.rts.len][rg.wide.len]cuda.Function,
+     rg_tc: @import("kernels_rg_tc.zig").Set, // TF_DSV41_RG_TC: router_tc.cuh's route and ix_wp
++    rg_sel: ?@import("router_gemv_ops.zig").SelectSet = null, // parallel select/group kernels (router_gemv_select.cuh)
+     narrow: [rg.rts.len][rg.narrow.len]cuda.Function,
+     narrow_extra: [rg.narrow_extra_rts.len]cuda.Function,
+     pfd: [pfd.k2s.len][2][pfd.cfgs.len]?cuda.Function, // [k2][lanes][cfg]; K2 16 has no lanes kernels
+@@ -109,6 +110,7 @@ pub const Functions = struct {
+             inline for (rg.narrow, 0..) |nw, j| f.narrow[i][j] = try m_rg.function(rg.narrowSymbol(rt, nw));
+         }
+         inline for (rg.narrow_extra_rts, 0..) |rt, i| f.narrow_extra[i] = try m_rg.function(rg.narrowSymbol(rt, 2));
++        f.rg_sel = @import("router_gemv_ops.zig").SelectSet.resolve(m_rg) catch null;
+         inline for (pfd.k2s, 0..) |k2, ki| inline for (.{ false, true }, 0..) |lanes, li| {
+             inline for (0..pfd.cfgs.len) |c| {
+                 if (lanes and k2 == 16) {
+@@ -301,6 +303,7 @@ pub const topk_keys = struct {
+ pub const Ops = struct {
+     f: *const Functions,
+     s: cuda.Stream,
++    sms: usize = 48,
+ 
+     pub fn go(o: Ops, f: cuda.Function, grid: [3]usize, block: usize, shared: u32, cluster: ?cuda.Dim3, a: *cuda.Args) !void {
+         try cuda.launch.launch(f, .{ .grid = .{ .x = dim(grid[0]), .y = dim(grid[1]), .z = dim(grid[2]) }, .block = .{ .x = dim(block) }, .shared = shared, .cluster = cluster }, o.s, a);
+@@ -365,21 +368,8 @@ pub const Ops = struct {
+         try o.go(o.f.mhc_pf[i], .{ mhc_pf.NB, (R + mhc_pf.BM - 1) / mhc_pf.BM, 1 }, mhc_pf.NT, mhc_pf.smem(mhc_pf.instances[i].fn32), null, &args);
+     }
+ 
+-    /// dsv41_rg_route_cuda: (rt, nw, ew) a wide instance, or ew 0 the narrow kernel (default carveout).
+-    pub fn route(o: Ops, a: rg.Args, rt: u32, nw: u32, ew: u32, lg_len: usize, cnt_len: usize) !void {
+-        try rg.check(a, rt, nw, ew, lg_len, cnt_len);
+-        if (a.R == 0) return;
+-        if (rt == rg.tc_rows) return @import("kernels_rg_tc.zig").route(o, a);
+-        const E: usize = @intCast(a.E);
+-        const R: usize = @intCast(a.R);
+-        var args: cuda.Args = .{};
+-        args.add(a);
+-        if (ew == 0) {
+-            const fun = if (nw == 2 and rg.extraIdx(rt) != null) o.f.narrow_extra[rg.extraIdx(rt).?] else o.f.narrow[std.mem.indexOfScalar(u32, &rg.rts, rt).?][std.mem.indexOfScalar(u32, &rg.narrow, nw).?];
+-            return o.go(fun, .{ (E + nw - 1) / nw, (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
+-        }
+-        try o.go(o.f.gemv[std.mem.indexOfScalar(u32, &rg.rts, rt).?][rg.wideIdx(nw, ew)], .{ (E + nw * ew - 1) / (nw * ew), (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
+-    }
++    /// dsv41_rg_route_cuda: GEMV (widened on high-SM GPUs) plus parallel select/group when resolved.
++    pub const route = @import("router_gemv_ops.zig").route;
+ 
+     pub const ixWp = @import("kernels_rg_tc.zig").ixWp;
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index 0f2914fcb6..63935c5848 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -335,6 +335,9 @@ pub const rg = struct {
+     pub const narrow_extra_rts = [_]u32{ 9, 10, 12 };
+     pub const wide = [_][2]u32{ .{ 8, 1 }, .{ 4, 1 }, .{ 8, 2 }, .{ 4, 2 } };
+     pub const narrow = [_]u32{ 1, 2, 4, 8 };
++    pub const select_wprs = [_]u32{ 1, 2, 4, 8, 16 };
++    pub const select_threads: u32 = 512;
++    pub const select_row_symbol: [:0]const u8 = "_ZN8dsv41_rg17select_row_kernelENS_4ArgsE";
+ 
+     pub fn extraIdx(rt: u32) ?usize {
+         return std.mem.indexOfScalar(u32, &narrow_extra_rts, rt);
+@@ -403,6 +406,10 @@ pub const rg = struct {
+         return std.fmt.comptimePrint("_ZN8dsv41_rg13narrow_kernelILi{d}ELi{d}EEEvNS_4ArgsE", .{ rt, nw });
+     }
+ 
++    pub fn selectGroupSymbol(comptime wpr: u32) [:0]const u8 {
++        return std.fmt.comptimePrint("_ZN8dsv41_rg19select_group_kernelILi{d}EEEvNS_4ArgsE", .{wpr});
++    }
++
+     /// dsv41_rg_route_cuda's checks (row stride / alignment of x and the buffer sizes are the caller's).
+     pub fn check(a: Args, rt: u32, nw: u32, ew: u32, lg_len: usize, cnt_len: usize) Error!void {
+         const E: usize = @intCast(a.E);
+diff --git a/zig/src/families/deepseek_v41/router_gemv_ops.zig b/zig/src/families/deepseek_v41/router_gemv_ops.zig
+new file mode 100644
+index 0000000000..20b95c0faf
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/router_gemv_ops.zig
+@@ -0,0 +1,302 @@
++//! router_gemv dispatch helpers: bit-exact parallel selection/grouping and SM-aware grid widening.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const rg = @import("kernels_shapes.zig").rg;
++const Ops = @import("kernels_ops.zig").Ops;
++
++pub const SelectSet = struct {
++    group: [rg.select_wprs.len]cuda.Function,
++    row: cuda.Function,
++
++    pub fn resolve(m: cuda.Module) !SelectSet {
++        var s: SelectSet = undefined;
++        inline for (rg.select_wprs, 0..) |wpr, i| s.group[i] = try m.function(rg.selectGroupSymbol(wpr));
++        s.row = try m.function(rg.select_row_symbol);
++        return s;
++    }
++};
++
++/// Index into `rg.select_wprs` (`{1, 2, 4, 8, 16}`) assigning 16 / ceil_pow2(R) warps per row for R <= 16.
++pub fn selectWprIdx(R: usize) usize {
++    if (R <= 1) return 4;
++    if (R == 2) return 3;
++    if (R <= 4) return 2;
++    if (R <= 8) return 1;
++    return 0;
++}
++
++/// Block size for `select_row_kernel`: one thread per expert rounded up to a full warp (32..512).
++pub fn selectRowThreads(E: usize) usize {
++    return ((E + 31) / 32) * 32;
++}
++
++/// Bit-exact SM-aware widening when a high-SM GPU is underfilled (preserves <= 48-SM configs verbatim).
++pub fn planGemv(E: usize, R: usize, rt: u32, nw: u32, ew: u32, sms: usize, can_widen: bool) [3]u32 {
++    if (sms <= 48 or !can_widen) return .{ rt, nw, ew };
++    const gy = (R + rt - 1) / rt;
++    if (ew == 0) {
++        if (nw > 1 and rg.extraIdx(rt) == null and ((E + nw - 1) / nw) * gy < sms) return .{ rt, 1, 0 };
++        return .{ rt, nw, 0 };
++    }
++    const cur = ((E + nw * ew - 1) / (nw * ew)) * gy;
++    if (cur >= sms) return .{ rt, nw, ew };
++    const wide_rt: u32 = if (R <= 32) 8 else 16;
++    const next_gy = (R + wide_rt - 1) / wide_rt;
++    const next = ((E + 3) / 4) * next_gy;
++    if (next > cur) return .{ wide_rt, 4, 1 };
++    return .{ rt, nw, ew };
++}
++
++fn launchSelect(o: Ops, s: SelectSet, a: rg.Args, E: usize, R: usize) !void {
++    var args: cuda.Args = .{};
++    args.add(a);
++    if (a.group != 0) {
++        return o.go(s.group[selectWprIdx(R)], .{ 1, 1, 1 }, rg.select_threads, 0, null, &args);
++    }
++    return o.go(s.row, .{ R, 1, 1 }, selectRowThreads(E), 0, null, &args);
++}
++
++/// dsv41_rg_route_cuda: launches GEMV (widened on high-SM GPUs) plus parallel select/group when resolved.
++pub fn route(o: Ops, a: rg.Args, rt: u32, nw: u32, ew: u32, lg_len: usize, cnt_len: usize) !void {
++    try rg.check(a, rt, nw, ew, lg_len, cnt_len);
++    if (a.R == 0) return;
++    const E: usize = @intCast(a.E);
++    const R: usize = @intCast(a.R);
++    const sel = if (a.select != 0) o.f.rg_sel else null;
++    var ga = a;
++    if (sel != null) ga.select = 0;
++    if (rt == rg.tc_rows) {
++        try @import("kernels_rg_tc.zig").route(o, ga);
++    } else {
++        const cfg = planGemv(E, R, rt, nw, ew, o.sms, a.select == 0 or sel != null);
++        var args: cuda.Args = .{};
++        args.add(ga);
++        if (cfg[2] == 0) {
++            const fun = if (cfg[1] == 2 and rg.extraIdx(cfg[0]) != null)
++                o.f.narrow_extra[rg.extraIdx(cfg[0]).?]
++            else
++                o.f.narrow[std.mem.indexOfScalar(u32, &rg.rts, cfg[0]).?][std.mem.indexOfScalar(u32, &rg.narrow, cfg[1]).?];
++            try o.go(fun, .{ (E + cfg[1] - 1) / cfg[1], (R + cfg[0] - 1) / cfg[0], 1 }, cfg[1] * 32, 0, null, &args);
++        } else {
++            const fun = o.f.gemv[std.mem.indexOfScalar(u32, &rg.rts, cfg[0]).?][rg.wideIdx(cfg[1], cfg[2])];
++            try o.go(fun, .{ (E + cfg[1] * cfg[2] - 1) / (cfg[1] * cfg[2]), (R + cfg[0] - 1) / cfg[0], 1 }, cfg[1] * 32, 0, null, &args);
++        }
++    }
++    if (sel) |s| try launchSelect(o, s, a, E, R);
++}
++
++test "router_gemv_ops: select geometry covers R=1..16 and E=1..512" {
++    const t = std.testing;
++    try t.expectEqual(@as(u32, 16), rg.select_wprs[selectWprIdx(1)]);
++    try t.expectEqual(@as(u32, 8), rg.select_wprs[selectWprIdx(2)]);
++    try t.expectEqual(@as(u32, 4), rg.select_wprs[selectWprIdx(3)]);
++    try t.expectEqual(@as(u32, 4), rg.select_wprs[selectWprIdx(4)]);
++    try t.expectEqual(@as(u32, 2), rg.select_wprs[selectWprIdx(5)]);
++    try t.expectEqual(@as(u32, 2), rg.select_wprs[selectWprIdx(8)]);
++    try t.expectEqual(@as(u32, 1), rg.select_wprs[selectWprIdx(9)]);
++    try t.expectEqual(@as(u32, 1), rg.select_wprs[selectWprIdx(16)]);
++    try t.expectEqual(@as(usize, 32), selectRowThreads(1));
++    try t.expectEqual(@as(usize, 32), selectRowThreads(32));
++    try t.expectEqual(@as(usize, 64), selectRowThreads(33));
++    try t.expectEqual(@as(usize, 128), selectRowThreads(128));
++    try t.expectEqual(@as(usize, 384), selectRowThreads(384));
++    try t.expectEqual(@as(usize, 512), selectRowThreads(512));
++}
++
++test "router_gemv_ops: planGemv preserves 48-SM and widens underfilled 188-SM grids" {
++    const t = std.testing;
++    try t.expectEqual([3]u32{ 16, 8, 2 }, planGemv(384, 32, 16, 8, 2, 48, true));
++    try t.expectEqual([3]u32{ 4, 2, 0 }, planGemv(128, 4, 4, 2, 0, 48, true));
++    try t.expectEqual([3]u32{ 16, 8, 2 }, planGemv(384, 32, 16, 8, 2, 188, false));
++    try t.expectEqual([3]u32{ 8, 2, 0 }, planGemv(384, 8, 8, 2, 0, 188, true));
++    try t.expectEqual([3]u32{ 10, 2, 0 }, planGemv(128, 10, 10, 2, 0, 188, true));
++    try t.expectEqual([3]u32{ 4, 1, 0 }, planGemv(128, 4, 4, 2, 0, 188, true));
++    try t.expectEqual([3]u32{ 8, 4, 1 }, planGemv(384, 20, 16, 8, 2, 188, true));
++    try t.expectEqual([3]u32{ 8, 4, 1 }, planGemv(384, 32, 16, 8, 2, 188, true));
++    try t.expectEqual([3]u32{ 16, 4, 1 }, planGemv(384, 48, 16, 8, 2, 188, true));
++    try t.expectEqual([3]u32{ 16, 4, 1 }, planGemv(384, 64, 16, 8, 2, 188, true));
++    try t.expectEqual([3]u32{ 16, 4, 1 }, planGemv(384, 112, 16, 8, 2, 188, true));
++    try t.expectEqual([3]u32{ 16, 8, 2 }, planGemv(384, 128, 16, 8, 2, 188, true));
++    try t.expectEqual([3]u32{ 16, 8, 2 }, planGemv(384, 2048, 16, 8, 2, 188, true));
++}
++
++test "router_gemv_ops: route dispatches GEMV + parallel select and falls back cleanly" {
++    const t = std.testing;
++    const Rec = struct { tag: usize, gx: u32, gy: u32, bx: u32, sel: c_int, grp: c_int };
++    const Mock = struct {
++        var recs: [8]Rec = undefined;
++        var n: usize = 0;
++        fn launch(f: cuda.abi.Function, gx: c_uint, gy: c_uint, _: c_uint, bx: c_uint, _: c_uint, _: c_uint, _: c_uint, _: cuda.abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) cuda.abi.Result {
++            const a = @as(*const rg.Args, @ptrCast(@alignCast(args.?[0].?))).*;
++            recs[n] = .{ .tag = @intFromPtr(f.?), .gx = gx, .gy = gy, .bx = bx, .sel = a.select, .grp = a.group };
++            n += 1;
++            return 0;
++        }
++    };
++    var d: cuda.Driver = undefined;
++    d.api.cuLaunchKernel = Mock.launch;
++    const mk = struct {
++        fn fn_(drv: *const cuda.Driver, id: usize) cuda.Function {
++            return .{ .d = drv, .handle = @ptrFromInt(id) };
++        }
++    }.fn_;
++    var fns: @import("kernels_ops.zig").Functions = undefined;
++    var next_id: usize = 1;
++    for (&fns.gemv) |*row| for (row) |*slot| {
++        slot.* = mk(&d, next_id);
++        next_id += 1;
++    };
++    for (&fns.narrow) |*row| for (row) |*slot| {
++        slot.* = mk(&d, next_id);
++        next_id += 1;
++    };
++    for (&fns.narrow_extra) |*slot| {
++        slot.* = mk(&d, next_id);
++        next_id += 1;
++    }
++    fns.rg_tc = .{ .route = mk(&d, 500), .ix_wp = mk(&d, 501) };
++    fns.rg_sel = .{
++        .group = .{ mk(&d, 600), mk(&d, 601), mk(&d, 602), mk(&d, 603), mk(&d, 604) },
++        .row = mk(&d, 610),
++    };
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++    const o188: Ops = .{ .f = &fns, .s = stream, .sms = 188 };
++    const o48: Ops = .{ .f = &fns, .s = stream, .sms = 48 };
++
++    Mock.n = 0;
++    try route(o188, .{ .R = 1, .E = 384, .K = 6, .slots = 7, .select = 1, .group = 1, .GE = 385 }, 1, 2, 0, 384, 1);
++    try t.expectEqual(@as(usize, 2), Mock.n);
++    try t.expectEqual(@as(u32, 192), Mock.recs[0].gx);
++    try t.expectEqual(@as(c_int, 0), Mock.recs[0].sel);
++    try t.expectEqual(@as(usize, 604), Mock.recs[1].tag);
++    try t.expectEqual(@as(u32, 1), Mock.recs[1].gx);
++    try t.expectEqual(@as(u32, 512), Mock.recs[1].bx);
++    try t.expectEqual(@as(c_int, 1), Mock.recs[1].grp);
++
++    Mock.n = 0;
++    try route(o188, .{ .R = 12, .E = 384, .K = 6, .slots = 7, .select = 1, .group = 1, .GE = 385 }, 12, 2, 0, 12 * 384, 1);
++    try t.expectEqual(@as(usize, 2), Mock.n);
++    try t.expectEqual(@intFromPtr(fns.narrow_extra[2].handle.?), Mock.recs[0].tag);
++    try t.expectEqual(@as(usize, 600), Mock.recs[1].tag);
++
++    Mock.n = 0;
++    try route(o188, .{ .R = 32, .E = 384, .K = 6, .slots = 7, .select = 1 }, 16, 8, 2, 32 * 384, 2);
++    try t.expectEqual(@as(usize, 2), Mock.n);
++    try t.expectEqual(@as(u32, 96), Mock.recs[0].gx);
++    try t.expectEqual(@as(u32, 4), Mock.recs[0].gy);
++    try t.expectEqual(@as(u32, 128), Mock.recs[0].bx);
++    try t.expectEqual(@as(usize, 610), Mock.recs[1].tag);
++    try t.expectEqual(@as(u32, 32), Mock.recs[1].gx);
++    try t.expectEqual(@as(u32, 384), Mock.recs[1].bx);
++
++    Mock.n = 0;
++    try route(o48, .{ .R = 32, .E = 384, .K = 6, .slots = 7, .select = 1 }, 16, 8, 2, 32 * 384, 2);
++    try t.expectEqual(@as(usize, 2), Mock.n);
++    try t.expectEqual(@as(u32, 24), Mock.recs[0].gx);
++    try t.expectEqual(@as(u32, 2), Mock.recs[0].gy);
++    try t.expectEqual(@as(u32, 256), Mock.recs[0].bx);
++    try t.expectEqual(@as(usize, 610), Mock.recs[1].tag);
++
++    Mock.n = 0;
++    try route(o188, .{ .R = 64, .E = 384, .K = 6, .slots = 7, .select = 1 }, rg.tc_rows, 0, 0, 64 * 384, 1);
++    try t.expectEqual(@as(usize, 2), Mock.n);
++    try t.expectEqual(@as(usize, 500), Mock.recs[0].tag);
++    try t.expectEqual(@as(c_int, 0), Mock.recs[0].sel);
++    try t.expectEqual(@as(usize, 610), Mock.recs[1].tag);
++
++    fns.rg_sel = null;
++    Mock.n = 0;
++    try route(o188, .{ .R = 32, .E = 384, .K = 6, .slots = 7, .select = 1 }, 16, 8, 2, 32 * 384, 2);
++    try t.expectEqual(@as(usize, 1), Mock.n);
++    try t.expectEqual(@as(u32, 24), Mock.recs[0].gx);
++    try t.expectEqual(@as(c_int, 1), Mock.recs[0].sel);
++
++    Mock.n = 0;
++    try route(o188, .{ .R = 0, .E = 384, .K = 6, .slots = 7, .select = 1 }, 1, 2, 0, 0, 0);
++    try t.expectEqual(@as(usize, 0), Mock.n);
++}
++
++test "router_gemv_ops: two-level top-K matches flat single-warp total order including ties and NaN" {
++    const t = std.testing;
++    const neg_inf = -std.math.inf(f32);
++    const nan = std.math.nan(f32);
++    const sent: i32 = 0x7fffffff;
++    var prng = std.Random.DefaultPrng.init(0x5eed_d541);
++    const rnd = prng.random();
++    for ([_]usize{ 1, 6, 31, 32, 33, 35, 128, 384, 512 }) |E| {
++        var ch: [512]f32 = @splat(neg_inf);
++        var s: [512]f32 = @splat(0);
++        for (0..E) |e| {
++            const pick = rnd.uintLessThan(u8, 12);
++            ch[e] = if (pick == 0) 0.5 else if (pick == 1) -0.25 else if (pick == 2) neg_inf else if (pick == 3) nan else @as(f32, @floatFromInt(rnd.intRangeAtMost(i8, -4, 4))) * 0.25;
++            s[e] = @as(f32, @floatFromInt(e)) * 0.001;
++        }
++        const K = @min(E, 8);
++        var ref_i: [8]i32 = @splat(sent);
++        var ref_s: [8]f32 = @splat(0);
++        var used: [512]bool = @splat(false);
++        for (0..K) |k| {
++            var bv: f32 = neg_inf;
++            var bi: i32 = sent;
++            for (0..E) |e| {
++                if (!used[e] and ch[e] > bv) {
++                    bv = ch[e];
++                    bi = @intCast(e);
++                }
++            }
++            if (bi != sent) {
++                used[@intCast(bi)] = true;
++                ref_s[k] = s[@intCast(bi)];
++            }
++            ref_i[k] = bi;
++        }
++        for (rg.select_wprs) |wpr| {
++            if (wpr == 1) continue;
++            const per = 16 / wpr;
++            var c_ch: [128]f32 = @splat(neg_inf);
++            var c_s: [128]f32 = @splat(0);
++            var c_e: [128]i32 = @splat(sent);
++            var wused: [512]bool = @splat(false);
++            for (0..wpr) |rw| {
++                const lo = rw * per * 32;
++                const hi = lo + per * 32;
++                for (0..K) |k| {
++                    var bv: f32 = neg_inf;
++                    var bs: f32 = 0;
++                    var bi: i32 = sent;
++                    for (lo..hi) |e| {
++                        if (e < E and !wused[e] and ch[e] > bv) {
++                            bv = ch[e];
++                            bs = s[e];
++                            bi = @intCast(e);
++                        }
++                    }
++                    if (bi != sent) wused[@intCast(bi)] = true;
++                    c_ch[rw * K + k] = bv;
++                    c_s[rw * K + k] = bs;
++                    c_e[rw * K + k] = bi;
++                }
++            }
++            const nc = wpr * K;
++            var cused: [128]bool = @splat(false);
++            for (0..K) |k| {
++                var bv: f32 = neg_inf;
++                var bs: f32 = 0;
++                var bi: i32 = sent;
++                for (0..nc) |c| {
++                    if (!cused[c] and (c_ch[c] > bv or (c_ch[c] == bv and c_e[c] < bi))) {
++                        bv = c_ch[c];
++                        bs = c_s[c];
++                        bi = c_e[c];
++                    }
++                }
++                for (0..nc) |c| if (c_e[c] == bi) {
++                    cused[c] = true;
++                };
++                try t.expectEqual(ref_i[k], bi);
++                try t.expectEqual(@as(u32, @bitCast(ref_s[k])), @as(u32, @bitCast(bs)));
++            }
++        }
++    }
++}

@@ -1,0 +1,277 @@
+From 14c5a7afe06d43f437fa35daa605ababaf70b36e Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 13:08:15 +0700
+Subject: [PATCH 25/27] deepseek: add tf-dsv41 score-raw full-vocabulary fp16
+ logit dump
+
+---
+ .../deepseek_v41/device_host_test.zig         |   1 +
+ .../families/deepseek_v41/score_raw_cli.zig   | 195 ++++++++++++++++++
+ zig/src/families/deepseek_v41/serve_cli.zig   |   9 +-
+ zig/src/families/deepseek_v41/tool_main.zig   |   8 +
+ 4 files changed, 211 insertions(+), 2 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/score_raw_cli.zig
+
+diff --git a/zig/src/families/deepseek_v41/device_host_test.zig b/zig/src/families/deepseek_v41/device_host_test.zig
+index 06d3e1e297..da6b0b15c3 100644
+--- a/zig/src/families/deepseek_v41/device_host_test.zig
++++ b/zig/src/families/deepseek_v41/device_host_test.zig
+@@ -9,6 +9,7 @@ test {
+     _ = @import("staging_owner_test.zig");
+     _ = @import("cuda_model.zig");
+     _ = @import("serve_cli.zig");
++    _ = @import("score_raw_cli.zig");
+     _ = @import("serve_lanes.zig");
+     if (@import("builtin").os.tag == .linux) inline for (.{ @import("cuda_model.zig").Model, @import("serve_engine.zig").Served, @import("serve_cli.zig") }) |m| std.testing.refAllDecls(m);
+     _ = @import("slot_transactions_test.zig");
+diff --git a/zig/src/families/deepseek_v41/score_raw_cli.zig b/zig/src/families/deepseek_v41/score_raw_cli.zig
+new file mode 100644
+index 0000000000..fbc97c1dbf
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/score_raw_cli.zig
+@@ -0,0 +1,195 @@
++//! `tf-dsv41 score-raw PACK ASSETS SEQS_JSON OUT_RAW`: full-vocabulary raw logits as fp16 rows.
++const std = @import("std");
++const builtin = @import("builtin");
++const pf = @import("forward_prefill.zig");
++const lp = @import("logprob_gpu.zig");
++const serve_cli = @import("serve_cli.zig");
++
++pub const Mode = enum { full, last };
++
++pub const Seqs = struct {
++    mode: Mode,
++    ids: []const []const u32,
++};
++
++fn parseIds(a: std.mem.Allocator, value: std.json.Value) ![]const u32 {
++    if (value != .array) return error.BadSeqs;
++    const items = value.array.items;
++    const out = try a.alloc(u32, items.len);
++    for (items, out) |item, *id| {
++        if (item != .integer or item.integer < 0 or item.integer > std.math.maxInt(u32)) return error.BadSeqs;
++        id.* = @intCast(item.integer);
++    }
++    return out;
++}
++
++fn parseList(a: std.mem.Allocator, value: std.json.Value, mode: Mode) !Seqs {
++    if (value != .array) return error.BadSeqs;
++    const rows = try a.alloc([]const u32, value.array.items.len);
++    for (value.array.items, rows) |row, *ids| {
++        ids.* = try parseIds(a, row);
++        if (ids.len == 0) return error.EmptySequence;
++    }
++    return .{ .mode = mode, .ids = rows };
++}
++
++pub fn parseSeqs(a: std.mem.Allocator, text: []const u8) !Seqs {
++    const root = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
++    switch (root) {
++        .array => return parseList(a, root, .full),
++        .object => |o| {
++            var mode: Mode = .full;
++            if (o.get("mode")) |m| {
++                if (m != .string) return error.BadMode;
++                mode = if (std.mem.eql(u8, m.string, "full")) .full else if (std.mem.eql(u8, m.string, "last")) .last else return error.BadMode;
++            }
++            const seqs = o.get("seqs") orelse return error.BadSeqs;
++            return parseList(a, seqs, mode);
++        },
++        else => return error.BadSeqs,
++    }
++}
++
++/// Converts a finite (or -inf) logit to f16, clamping overflow to f16 bounds; rejects NaN/+inf like logprob_pipe.
++pub fn toF16(v: f32) error{NonFiniteLogit}!f16 {
++    if (std.math.isNan(v) or v == std.math.inf(f32)) return error.NonFiniteLogit;
++    return @floatCast(std.math.clamp(v, -65504.0, 65504.0));
++}
++
++const vec_len = 16;
++const F32Vec = @Vector(vec_len, f32);
++const F16Vec = @Vector(vec_len, f16);
++
++pub fn convertRows(src: []const f32, dst: []f16) error{NonFiniteLogit}!void {
++    std.debug.assert(src.len == dst.len);
++    var i: usize = 0;
++    const lo: F32Vec = @splat(-65504.0);
++    const hi: F32Vec = @splat(65504.0);
++    const pinf: F32Vec = @splat(std.math.inf(f32));
++    while (i + vec_len <= src.len) : (i += vec_len) {
++        const v: F32Vec = src[i..][0..vec_len].*;
++        if (@reduce(.Or, v != v) or @reduce(.Or, v == pinf)) return error.NonFiniteLogit;
++        const c = @min(@max(v, lo), hi);
++        const h: F16Vec = @floatCast(c);
++        dst[i..][0..vec_len].* = h;
++    }
++    while (i < src.len) : (i += 1) dst[i] = try toF16(src[i]);
++}
++
++const chunk_rows = 64;
++
++fn writeRows(io: std.Io, file: std.Io.File, f: *@import("forward.zig").Forward, vocab: usize, row0: u32, n: usize, dst: []f16, offset: *u64) !void {
++    try lp.capture(f, row0, n);
++    const values = f.logprobs.captured.values.items;
++    if (values.len != n * vocab) return error.LogprobRow;
++    try convertRows(values, dst[0 .. n * vocab]);
++    const bytes = std.mem.sliceAsBytes(dst[0 .. n * vocab]);
++    try file.writePositionalAll(io, bytes, offset.*);
++    if (builtin.os.tag == .linux) _ = std.os.linux.fadvise(file.handle, @intCast(offset.*), @intCast(bytes.len), std.os.linux.POSIX_FADV.DONTNEED);
++    offset.* += bytes.len;
++}
++
++pub fn main(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []const u8, seqs_json: []const u8, out_raw: []const u8) !void {
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const text = try std.Io.Dir.cwd().readFileAlloc(io, seqs_json, a, .limited(1 << 30));
++    const parsed = try parseSeqs(a, text);
++
++    const m = try serve_cli.openModel(gpa, io, pack, assets);
++    defer m.close();
++    if (m.rank() != 0) return error.RankZeroScores;
++    @import("model_supervisor.zig").installStopSignals();
++    defer m.f.stop() catch {};
++    const f = &m.f;
++    if (!m.gt.own_prefill) return error.OwnPrefillRequired;
++    if (f.front_stage or f.stage_rank != null) return error.StageUnsupported;
++    if (parsed.mode == .full and pf.state(f).mode != .full) return error.FullPrefillRequired;
++    const vocab: usize = f.cfg.vocab;
++    for (parsed.ids) |ids| for (ids) |t| if (t >= vocab) return error.TokenOutOfRange;
++    if (m.slot_set) |ss| try ss.activate(0);
++
++    const log = std.log.scoped(.dsv41);
++    const total_rows = if (parsed.mode == .last) parsed.ids.len else blk: {
++        var n: usize = 0;
++        for (parsed.ids) |ids| n += ids.len;
++        break :blk n;
++    };
++    log.info("score-raw: mode {t}, {d} sequences, {d} rows, vocab {d}, prefill rows {d}", .{ parsed.mode, parsed.ids.len, total_rows, vocab, pf.segmentRows(f) });
++
++    const file = try std.Io.Dir.cwd().createFile(io, out_raw, .{ .truncate = true });
++    defer file.close(io);
++    const dst = try gpa.alloc(f16, chunk_rows * vocab);
++    defer gpa.free(dst);
++    var offset: u64 = 0;
++    const seg_rows: usize = pf.segmentRows(f);
++    for (parsed.ids, 0..) |ids, si| {
++        try f.release();
++        if (parsed.mode == .full) {
++            var at: usize = 0;
++            while (at < ids.len) {
++                const n = @min(seg_rows, ids.len - at);
++                try f.prefill(ids[at .. at + n]);
++                var r: u32 = 0;
++                while (r < n) {
++                    const c: usize = @min(chunk_rows, n - r);
++                    try writeRows(io, file, f, vocab, r, c, dst, &offset);
++                    r += @intCast(c);
++                }
++                at += n;
++            }
++        } else {
++            if (ids.len == 0) return error.EmptySequence;
++            try f.prefill(ids[0 .. ids.len - 1]);
++            try f.finishPrompt();
++            try f.window(ids[ids.len - 1 .. ids.len]);
++            try writeRows(io, file, f, vocab, 0, 1, dst, &offset);
++        }
++        log.info("score-raw: sequence {d}/{d}: {d} tokens, {d} bytes total", .{ si + 1, parsed.ids.len, ids.len, offset });
++    }
++    if (parsed.ids.len > 0) try f.release();
++    log.info("score-raw: wrote {d} fp16 rows ({d} bytes) to {s}", .{ total_rows, offset, out_raw });
++}
++
++test "score-raw: sequence JSON accepts object and array forms with full and last modes" {
++    const a = std.testing.allocator;
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    const aa = arena.allocator();
++    const full = try parseSeqs(aa, "{\"seqs\": [[1, 2, 3], [4]], \"mode\": \"full\"}");
++    try std.testing.expectEqual(Mode.full, full.mode);
++    try std.testing.expectEqual(@as(usize, 2), full.ids.len);
++    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, full.ids[0]);
++    const last = try parseSeqs(aa, "{\"seqs\": [[9, 8]], \"mode\": \"last\"}");
++    try std.testing.expectEqual(Mode.last, last.mode);
++    const bare = try parseSeqs(aa, "[[7, 6]]");
++    try std.testing.expectEqual(Mode.full, bare.mode);
++    try std.testing.expectEqualSlices(u32, &.{ 7, 6 }, bare.ids[0]);
++    try std.testing.expectError(error.BadMode, parseSeqs(aa, "{\"seqs\": [[1]], \"mode\": \"tail\"}"));
++    try std.testing.expectError(error.BadSeqs, parseSeqs(aa, "{\"mode\": \"full\"}"));
++    try std.testing.expectError(error.BadSeqs, parseSeqs(aa, "[[1, -1]]"));
++    try std.testing.expectError(error.BadSeqs, parseSeqs(aa, "[[1, 1.5]]"));
++    try std.testing.expectError(error.EmptySequence, parseSeqs(aa, "{\"seqs\": [[]], \"mode\": \"full\"}"));
++}
++
++test "score-raw: fp16 conversion clamps finite overflow and -inf, rejects NaN and +inf" {
++    const a = std.testing.allocator;
++    const src = try a.alloc(f32, 35);
++    defer a.free(src);
++    const dst = try a.alloc(f16, src.len);
++    defer a.free(dst);
++    for (src, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) - 17.0 + 0.5;
++    src[0] = -std.math.inf(f32);
++    src[1] = 1e9;
++    src[2] = -1e9;
++    try convertRows(src, dst);
++    for (src, dst) |v, h| try std.testing.expectEqual(try toF16(v), h);
++    try std.testing.expectEqual(@as(f16, -65504.0), dst[0]);
++    try std.testing.expectEqual(@as(f16, 65504.0), dst[1]);
++    try std.testing.expectEqual(@as(f16, -65504.0), dst[2]);
++    src[3] = std.math.nan(f32);
++    try std.testing.expectError(error.NonFiniteLogit, convertRows(src, dst));
++    src[3] = 0.0;
++    src[34] = std.math.inf(f32);
++    try std.testing.expectError(error.NonFiniteLogit, convertRows(src, dst));
++}
+diff --git a/zig/src/families/deepseek_v41/serve_cli.zig b/zig/src/families/deepseek_v41/serve_cli.zig
+index ced9b0d277..2d4d1e8a93 100644
+--- a/zig/src/families/deepseek_v41/serve_cli.zig
++++ b/zig/src/families/deepseek_v41/serve_cli.zig
+@@ -9,9 +9,14 @@ fn drafts() !bool {
+     return @import("sys").environment.read(bool, "TF_DSV41_DRAFTS", true);
+ }
+ 
+-pub fn follow(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []const u8) !u8 {
++/// The model as the served CLI and follower open it: the same options on every rank.
++pub fn openModel(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []const u8) !*model.Model {
+     const front = try model.frontStageEnv();
+-    const m = try model.Model.open(gpa, io, pack, assets, .{ .drafts = if (front) false else try drafts(), .own_prefill = (try model.ownPrefillEnv()), .layers = if (front) null else try model.layersEnv(gpa), .front_stage = front });
++    return model.Model.open(gpa, io, pack, assets, .{ .drafts = if (front) false else try drafts(), .own_prefill = (try model.ownPrefillEnv()), .layers = if (front) null else try model.layersEnv(gpa), .front_stage = front });
++}
++
++pub fn follow(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []const u8) !u8 {
++    const m = try openModel(gpa, io, pack, assets);
+     defer m.close();
+     @import("model_supervisor.zig").installStopSignals();
+     return followLoaded(m, followStartup) catch |err| {
+diff --git a/zig/src/families/deepseek_v41/tool_main.zig b/zig/src/families/deepseek_v41/tool_main.zig
+index e926f37a77..01841b2385 100644
+--- a/zig/src/families/deepseek_v41/tool_main.zig
++++ b/zig/src/families/deepseek_v41/tool_main.zig
+@@ -41,6 +41,7 @@ const usage =
+     \\       tf-dsv41 follow PACK ASSETS (a served model's rank > 0: rank 0's forward operations until it stops)
+     \\       tf-dsv41 front-serve PACK ASSETS LINK_JSON (disaggregated CUDA front stage layers 0..31 over MCDMA RoCE)
+     \\       tf-dsv41 generate PACK ASSETS TRACE (rank 0: TRACE's prompts through the served engine, ids == recorded)
++    \\       tf-dsv41 score-raw PACK ASSETS SEQS_JSON OUT_RAW (rank 0: full-vocab fp16 logits for SEQS_JSON's token rows)
+     \\       tf-dsv41 slot-drafts PACK ASSETS TRACE... (rank 0: drafts over several live slots, batched == alone == recorded)
+     \\  PACK     the EXL3 pack (config.json, index, shards)
+     \\  CAPTURE  recipe/dsv41_triton_capture.py's output (ops.jsonl, blobs/, weights.json, aot/, meta.json)
+@@ -120,6 +121,13 @@ pub fn main(init: std.process.Init) !u8 {
+             std.debug.print("FAIL tf-dsv41 generate: {t}\n", .{e});
+             return 1;
+         };
++    if (args.len == 6 and std.mem.eql(u8, args[1], "score-raw")) {
++        @import("score_raw_cli.zig").main(init.gpa, init.io, args[2], args[3], args[4], args[5]) catch |e| {
++            std.debug.print("FAIL tf-dsv41 score-raw: {t}\n", .{e});
++            return 1;
++        };
++        return 0;
++    }
+     if (args.len == 3 and std.mem.eql(u8, args[1], "dcheck")) {
+         var buf: [4096]u8 = undefined;
+         var out = std.Io.File.stdout().writer(init.io, &buf);
+-- 
+2.56.0
+
