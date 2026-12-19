@@ -112,7 +112,7 @@ float64 KL gate at `0.0263` with a `0.116` tool-prompt outlier, so it stays opt-
   top-1 / **`299/299`** top-5 (`mean_KL = 0.000688`); `W14-fp8comm-8k` vs `W14-full-8k` **`238/240`** (`99.2%`) top-1 /
   **`240/240`** top-5 (`mean_KL = 0.002431`, `p95_KL = 0.014788`, `3/3` greedy SHAs identical); `12,222`-tok
   `kl_long12k.py` (`C8`) **`64/64` (`100.0%`) exact** on all pairs (`mean_KL = 0.000922` / `0.002319` / `0.002243`).
-- **Batch-invariant concurrent decode:** [`config/prod-zig-rtx-pro6000-tp2.env.example`](config/prod-zig-rtx-pro6000-tp2.env.example) pins `TF_DSV41_X3LD_DOWN_SK=1` and `TF_DSV41_X3LD_GU_SK=4` for 100% batch-invariant concurrent decode (`exact.intra_equal = 5/5`, `0.0000` concurrent-vs-solo logprob delta, matching `2x DGX Spark`).
+- **Batch-invariant concurrent serving:** [`config/prod-zig-rtx-pro6000-tp2.env.example`](config/prod-zig-rtx-pro6000-tp2.env.example) pins `TF_DSV41_X3LD_DOWN_SK=1`, `TF_DSV41_X3LD_GU_SK=4`, `TF_DSV41_PIECE_RUNS=0`, and `TF_DSV41_REPLAY_RUNS=0` for 100% batch-invariant concurrent serving (verified `exact.intra_equal = 5/5`, `0.0000` concurrent-vs-solo logprob delta, matching `2x DGX Spark`, `14,254.9` srv @ `200K`).
 
 > **Hardware scope:** Verified on `2x NVIDIA DGX Spark` (`sm_121`) and `2x NVIDIA RTX PRO 6000 Blackwell Max-Q`
 > (`sm_120`, `TP=2`, `300 W` cap; the same `sm_120` 96 GiB profile targets `600 W` Workstation/Server editions as well).
