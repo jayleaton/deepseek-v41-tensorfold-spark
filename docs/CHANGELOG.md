@@ -3,6 +3,10 @@
 The production engine went `767ad9f` (G13) -> `356a188` (G14) -> `7954c1d` (G15a) -> `da5ae43` (G16) -> `cd4245a`
 (G18) -> **`7bd2d67`** (G19). Each window's write-up is in [`docs/campaign/`](campaign/README.md).
 
+## Engine: Unified Wave 14.2 (`1ce28b9630`, `patches/0001`–`0148`)
+
+- **Opt-in non-displacing linear tail extension after DSpark MTP** (`patches/0148`, `TF_DSV41_TAIL_RECYCLE`). Default-off (`0`) is bit-exact with Wave 14.2 `0147` (13/13 `bench/speed.py --suite exact` equal, `5/5` intra-equal). When opted in (`1` rejection-recycled draft suffix ring buffer; `2` recycled + 4K context suffix fallback up to 15 drafts without displacing head drafts or disabling `TF_DSV41_SPEC_DRAFT=1`), verbatim continuation improves `+28.0%` on `1214` (`145.74 -> 186.56 tok/s`, `draft: false` SHA-256 identical; [`results/tail-recycle-0148-wave142/`](../results/tail-recycle-0148-wave142/README.md)). See [ENGINE](ENGINE.md#the-patch-series).
+
 ## Engine: the engine G serves (pin `6c4eeccda`)
 
 - **Full `dense3` (`lanes`) routing and `r1` DSpark pass fusions** (`patches/0095`). Under `TF_DSV41_R1=1`, `head` (`K2=12`), prefill `engram.wkv` (`K2=10`), and `dspark.main_proj` (`K2=8`) share `Emitter.dense3Eligible` and run on `dense3` (`0` remaining `linear_v4` calls, zero extra GPU memory under `TF_DSV41_FORMS_INPLACE=1`), and DSpark folds non-aliasing `mhcInto(..., .boundary, false)`, `fusedNorm` `q_norm`, `qrope=1`, `woFold` (gated on `rot_fold & 1`), and direct `.bf16` TP exchanges (13/13 `bench/speed.py --suite exact` equal, 6/6 `short10` repeatable drafted and `draft: false`). See [ENGINE](ENGINE.md#in-place-dense3-routing-and-dspark-r1-pass-fusions-0095).

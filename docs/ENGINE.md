@@ -2,7 +2,7 @@
 
 The recipe builds unmodified upstream [TensorFold](https://github.com/ashhart/TensorFold) at the exact commit in
 [`config/tensorfold.rev`](../config/tensorfold.rev) (`1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`, tree
-`359ce1f32bcbc15b6f71529b8cb1f83e9dac9451` after patches `0001`–`0147`, including Wave 4B `0033`–`0035`, patch `0036`
+`8da246841d226411e3a6a626b20264acfaaa8de3` after patches `0001`–`0148`, including Wave 4B `0033`–`0035`, patch `0036`
 forwarding `-Dsm` into `dsv41_images.zig`, Wave 5A `0037`–`0038`, Wave 5D `0039`–`0045`, Wave 6A–6E `0046`–`0067`,
 clean-room Apache-2.0 Wave 7A–7C `0068`–`0075` (routed-MoE `x3gm_fp8` BF16 down/combine, fused `1x128` gateup E4M3
 quant, pipelined decode + opt-in `BM=128` `TF_DSV41_GM_FP8_V2`, opt-in bit-exact fused/row-sharded prefill mHC
@@ -285,6 +285,7 @@ zero AGPL-3.0-only code) onto upstream TensorFold [`config/tensorfold.rev`](../c
   `promptPasses`, ensuring Wave 14 AOT bundles enumerate every high-context `_dtopk` variant (`RATIO=1/2` `MODE=0` and
   all four `RATIO=1` `MODE=2` mod-16/128 residues) under `TF_DSV41_ATTN_PF_CUDA=1` + `TF_DSV41_STREAM_RB=4` +
   `TF_DSV41_INDEX_BOUND=1` (Zig-only).
+- **`0148` (opt-in `TF_DSV41_TAIL_RECYCLE`):** Non-displacing linear tail extension after DSpark's 5-draft MTP chain (`0` off [default, bit-identical to `0147`], `1` rejection-recycled 8-slot draft suffix ring buffer, `2` recycled + 4K context suffix match fallback up to 15 drafts without displacing head drafts or disabling `TF_DSV41_SPEC_DRAFT=1`; Zig-only). On Wave 14.2 (`DeepSeek-V4.1-Flash-1214`, 2x DGX Spark): `0148` default-off matches `0147` 13/13 token-id exact (`5/5` intra-equal); `TF_DSV41_TAIL_RECYCLE=2` matches 13/13 exact + `draft: false` parity and speeds up verbatim continuation `+28.0%` (`145.74 -> 186.56 tok/s`, [`results/tail-recycle-0148-wave142/`](../results/tail-recycle-0148-wave142/README.md); historical `flash17` ABBA `+34.81%` verbatim / `-3.22%` C4 wall tradeoff in [`results/tail-recycle-0096-20261208/`](../results/tail-recycle-0096-20261208/README.md)).
 
 To get the patched engine source, for example to regenerate the settings list or build by hand:
 
