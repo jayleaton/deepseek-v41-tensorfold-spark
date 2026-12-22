@@ -18,3 +18,14 @@ Measured on `2x NVIDIA DGX Spark` (`GB10 sm_121`, TP=2 over 200GbE RoCE, `DeepSe
 | Cold prefill (`~6.3K–6.7K` tok, `SHA 565339bc4d33d728`) | 2,309.9 tok/s (`2.732s`) | 1,794.9 tok/s (`3.750s`, cold graph) | **2,405.7 tok/s** (`2.711s`) |
 
 *(Historical `flash17` matched alternating ABBA receipts from the initial review remain in [`results/tail-recycle-0096-20261208/`](../tail-recycle-0096-20261208/README.md).)*
+
+## Same-Session Warm `pf4k` Follow-Up (`0147` vs `0148` default-off)
+
+Re-ran `pf4k` (`~6.7K` prompt tokens, `max_tokens=8`, `temperature=0`, `reasoning_effort=none`, 1 discarded warm-up followed by 3 cold-prompt reps on `2x DGX Spark` `sm_121`, `KV_SPLIT=1`, `PF_4K=1`, `TF_DSV41_TAIL_RECYCLE=0` on `0148`) in the same session:
+
+| Arm | Warm-up (discarded) | Rep 1 | Rep 2 | Rep 3 | Median `pf4k` (TTFT) | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `0147` (`main`) | `2,426.9 tok/s` (`2.763s`) | `2,240.5` | `2,379.3` | `2,605.8` | **`2,379.3 tok/s`** (`2.819s`) | `565339bc4d33d728` |
+| `0148` default-off (`TAIL_RECYCLE=0`) | `2,345.4 tok/s` (`2.860s`) | `2,590.8` | `2,580.1` | `2,593.6` | **`2,590.8 tok/s`** (`2.589s`) | `565339bc4d33d728` |
+
+All 3 warm reps on `0148` default-off match `0147` by SHA-256 and confirm zero prefill regression (`+8.9%` vs `0147` median; within steady-state variance, confirming the earlier single-run `1,794.9 tok/s` figure was first-run cold setup). Raw JSON arrays are stored under `pf4k_warm_followup` in `w142_0147_extra.json` and `w142_0148_off_extra.json`.
