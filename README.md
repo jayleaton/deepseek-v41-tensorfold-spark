@@ -8,7 +8,7 @@ A recipe for serving **DeepSeek-V4.1-Flash-1214** (and 1017 `flash17`) on **2x N
 RoCE v2) or **2x NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 300 W Max-Q & 600 W Workstation/Server, single-host TP=2)
 behind an OpenAI- and Anthropic-compatible API, built over pinned upstream
 [TensorFold](https://github.com/ashhart/TensorFold) (`1ce28b9630`) plus this recipe's 100% clean-room Apache-2.0 patch
-stack (**Unified Wave 14.2**, `patches/0001`–`0147`, zero AGPL-3.0-only code).
+stack (**Unified Wave 14.2**, `patches/0001`–`0147`, plus opt-in `0148` `TF_DSV41_TAIL_RECYCLE`, zero AGPL-3.0-only code).
 
 | | |
 | --- | --- |
@@ -225,7 +225,7 @@ The earlier `DeepSeek-V4.1-Flash-1017` (`flash17`, EXL3 2.8 bpw) and `q28-v2` pr
 
 | | |
 | --- | --- |
-| [ENGINE](docs/ENGINE.md) | upstream pin `1ce28b9630`, patches `0001`–`0147`, verified Wave 14 `sm_121` & `sm_120` summaries, build checks |
+| [ENGINE](docs/ENGINE.md) | upstream pin `1ce28b9630`, patches `0001`–`0148`, verified Wave 14 `sm_121` & `sm_120` summaries, build checks |
 | [ZIG-SERVE](docs/ZIG-SERVE.md) / [ZIG-RESULTS](docs/ZIG-RESULTS.md) | Zig build (Spark `sm_121` & RTX `sm_120`), TP=2/TP=X launch, exact settings |
 | [INSTALL](docs/INSTALL.md) | native requirements, weights and Engram shards |
 | [API](docs/API.md) / [IMAGES](docs/IMAGES.md) | endpoints, thinking and effort, image input & vision sidecar |
