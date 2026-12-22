@@ -128,7 +128,7 @@ scripts/run-zig.sh 0 --check-aot   # writes STATE_DIR/aot-needs-r0.json; reports
 (cd engine/zig && python tools/zig/triton_fill.py compile --py "$PY_SOURCE" --needs "$STATE_DIR/aot-needs-r0.json" \
   --options tools/zig/dsv41_triton_options.json --arch "${CUDA_SM:-121}" --have "$ASSETS_DIR/aot" --out "$ASSETS_DIR/aot")
 PYTHONPATH="$PY_SOURCE" python engine/zig/tools/zig/dsv41_rope_tables.py --config "$MODEL_DIR/config.json" \
-  --out "$ASSETS_DIR/rope.bin"   # rows: TF_DSV41_CONTEXT + 2048
+  --out "$ASSETS_DIR/rope.bin"   # rows: TF_DSV41_CONTEXT + 2048 (pass --rows 1052672 for 1M + PF_4K)
 ```
 
 The `set -a` line leaves the profile's settings exported in that shell, and `scripts/run-zig.sh` forwards engine
