@@ -18,7 +18,7 @@
   `patches/0001`.
   Two settings in the release candidate G profile come from Mia's work: the indexer row split
   (`TF_DSV41_IDX_SPLIT`), from their recipe, and the D4 port of patch 0035's check for a too-short Engram table in
-  their [1017 kit](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/tree/0e7d421eb4797d98dc781dad764b8f86d34118ae)
+  their [1017 kit](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/tree/0e7d421eb4797d98dc781dad764b8f86d34118ae)
   at `0e7d421`. The engine adapts that check to packed per-rank shards as `TF_DSV41_ENGRAM_VALIDATE`, which validates
   before CUDA and TP start.
 - [dealignai](https://huggingface.co/dealignai/DeepSeek-V4.1-Flash-UNCENSORED-EXL3-2.9bpw): the uncensored 2.9 bpw
